@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+_smoke/
+*.jsonl
+*.jsonl.gz
+venv/

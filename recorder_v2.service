@@ -1,0 +1,32 @@
+# recorder_v2.service — systemd unit for the AWS/Linux box (the ≥7-day restart mechanism).
+#
+# Install (edit the two paths marked EDIT ME, then):
+#   sudo cp recorder_v2.service /etc/systemd/system/recorder_v2.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now recorder_v2
+# Monitor:   systemctl status recorder_v2   |   journalctl -u recorder_v2 -f
+# Stop:      sudo systemctl stop recorder_v2       (disable to stop starting at boot)
+
+[Unit]
+Description=recorder_v2 — event-driven sub-second PM book + BTC spot capture (T1)
+After=network-online.target time-sync.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# EDIT ME: user to run as (a non-root user is fine; it only reads public websockets)
+User=ubuntu
+# EDIT ME: absolute path to this folder on the box
+WorkingDirectory=/opt/recorder_v2
+Environment=REC_OUT_DIR=/var/lib/polybot_recorder/raw
+# ExecStart runs the supervisor loop (which itself restarts recorder.py on any exit);
+# systemd is the outer layer that survives reboots and restarts the whole thing.
+ExecStart=/usr/bin/env bash /opt/recorder_v2/run_recorder.sh
+Restart=always
+RestartSec=5
+# Never kill for running "too long" — this is a long-running capture.
+TimeoutStopSec=20
+KillSignal=SIGINT
+
+[Install]
+WantedBy=multi-user.target

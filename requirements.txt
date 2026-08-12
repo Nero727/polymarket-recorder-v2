@@ -1,0 +1,5 @@
+# recorder_v2 — the ONLY third-party dependency.
+# Everything else (book maintenance, market discovery, resampler, verifier) is
+# stdlib and vendored into this folder. No API keys / credentials are needed:
+# the recorder reads only PUBLIC market + spot websockets (no auth, no orders).
+websocket-client>=1.6,<2
