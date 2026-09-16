@@ -1,0 +1,67 @@
+Resume with the QMS #80 r11 package. Preserve /home/ubuntu/rv3_r9_pkg and the failed
+/tmp/rv3-test-tcmfici8 as evidence; do not rewrite their verdict. No backup/cutover has
+occurred. Read ONBOX_ACCEPTANCE_PROCEDURE.md completely before acting.
+
+REPORTED STATE, to recheck: old production build still capturing, recorder_v2 MainPID 654
+(wrapper), child recorder 689, sidecar 656; zero deployment gap; 9.9 G free. These historical
+PIDs are not acceptance requirements. Record fresh PIDs/start ticks, versions, clock and disk.
+Never touch the sidecar, delete/truncate any capture, or modify production before its gate.
+Dune remains on hold. Preserve all old reports and captures, including failed/partial ones.
+
+1. Stage the entire finalized package from Windows in a NEW directory. Verify SHA256SUMS
+   and FILE_PINS_R12.md against Astra's final self-pins, then sha256sum -c SHA256SUMS.
+   All entries must pass. Set RV3_PACKAGE to this directory, RV3_PY to
+   /opt/recorder_v2/venv/bin/python3 and RV3_VERIFY to the pinned verify_capture.py path.
+   Re-run section 1 preflight, pins, current NTP synchronization, process identities and disk.
+   Run "$RV3_PY" "$RV3_PACKAGE/test_onbox_gate_properties.py"; require all 119 tests PASS.
+   These fixtures are pure; they do not substitute for Linux execution tests.
+
+2. Preserve /tmp/rv3-acceptance-ubuntu.lock. Existence does not mean the flock is held.
+   Have the previous session release/close its own lock descriptor. If acquisition fails,
+   identify the holder and HOLD; never unlink the lock or kill an unknown holder.
+   Do not hold the cutover lock while launching the isolated tests, which acquire it.
+
+3. Reuse the successful capture recheck at /tmp/rv3-capture-o9spmt_e: preserve PASS.json
+   and complete outputs and confirm unchanged capture/checker/verifier pins and the
+   documented 16 args/3 acceptance/18 smoke booleans. No repeat of this passed recheck
+   or the 25-minute capture is required. Copy/preserve evidence as section 2 directs.
+
+4. Rerun ALL five isolated systemd tests with the new driver:
+   cd "$RV3_PACKAGE" && bash ./onbox_unit_tests.sh
+   Run as ubuntu, not sudo bash. Require exit0, new verdict PASS/errors empty/current pins,
+   and complete cleanup. Recorded T1 is accepted, but T2-T5 never ran; T1 alone does not
+   authorize gate 5. One fresh full-suite run validates the integrated repair, without
+   manually splicing verdicts. Preserve the fresh test directory.
+
+5. Before cutover, take the shared lock and follow section 4.1. Capture systemctl cat and
+   show --all, full contents/names/modes/owners/hashes of EVERY drop-in and both wrappers
+   (including run_recorder_100ms.sh), effective ExecStart, and the live recorder child's
+   full /proc/PID/cmdline, cgroup/start ticks and current session_start.args. Back up all.
+
+   Explicit authorization: the direct unit absorbs the live profile. Removal is allowed
+   ONLY for regular .conf drop-ins in /etc/systemd/system/recorder_v2.service.d whose
+   operative content consists solely of [Service] and ExecStart reset/selection of the
+   identified profile wrapper. Require no other settings, paths, symlinks, nested/hidden
+   files, or unaccounted wrapper behavior. Otherwise HOLD and return full evidence.
+   Astra accepts the reported override.conf content-shape inspection for those same
+   bytes; no new review round is required. Still archive contents/hashes and verify all
+   remaining directory, backup, wrapper, profile and stop/empty conditions on-box.
+
+   Run profile-save as section 4.1 specifies: require exact live argv equality to the
+   proposed unit, not just selected flags. Preserve snapshot/hash and compare defaults.
+   Only AFTER old-service stop and verified-empty checks may the audited drop-in directory
+   be moved intact into the fresh backup as retired-profile-dropins. Both wrappers stay
+   unchanged. Never remove the drop-in while the old recorder/wrapper is running.
+
+6. Install/reload only after verified empty. Run onbox_gate.py effective with the saved
+   live-profile.json BEFORE start. After start run profile-compare with the SAME snapshot;
+   require the new process argv and recorded defaults equal the old capture profile.
+   Validate the first complete window, streams, trade counters, clock and sidecar continuity.
+
+On the first failed gate STOP and report; no threshold changes, retries or improvisation.
+If rollback is required, use section 5 only: stop and verify empty, restore saved recorder
+and unit, restore the original drop-in directory, verify both unchanged wrappers and the
+original effective configuration, then start old once. If restoration cannot be verified,
+leave stopped and report. Never merge unexpected configuration or overwrite a live process.
+Return deployed / rolled back / HOLD, evidence/backup paths, pins, UTC gap and complete-window
+checks. This is author-reviewed work; do not claim that Astra executed the AWS tests.

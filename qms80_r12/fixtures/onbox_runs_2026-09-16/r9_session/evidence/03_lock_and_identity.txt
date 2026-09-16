@@ -1,0 +1,8 @@
+### precise process count (argv[0]+argv[1] exact, no self-match possible)
+  recorder PIDs=['689']  sidecar PIDs=['656']  wrapper PIDs=['654']
+  EXACTLY ONE recorder: True | EXACTLY ONE sidecar: True
+
+### lock file: exists (keep), and is flock ACQUIRABLE? (prev session released?)
+-rw------- 1 ubuntu ubuntu 0 Sep 15 23:49 /tmp/rv3-acceptance-ubuntu.lock
+  flock -n: ACQUIRED (previous descriptor released) -> releasing immediately
+  holders per fuser (empty = none):

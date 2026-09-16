@@ -1,0 +1,159 @@
+RV3_PACKAGE=/home/ubuntu/rv3_r9_pkg
+RV3_PY=/opt/recorder_v2/venv/bin/python3
+RV3_VERIFY=/home/ubuntu/rv3-r9-evidence-zgM4Lky9/verify_capture.py
+
+### date -u
+Wed Sep 16 01:35:11 UTC 2026
+
+### timedatectl
+               Local time: Wed 2026-09-16 01:35:11 UTC
+           Universal time: Wed 2026-09-16 01:35:11 UTC
+                 RTC time: Wed 2026-09-16 01:35:11
+                Time zone: Etc/UTC (UTC, +0000)
+System clock synchronized: yes
+              NTP service: active
+          RTC in local TZ: no
+
+### systemctl --version
+systemd 255 (255.4-1ubuntu8.17)
+
+### RV3_PY --version
+Python 3.12.3
+
+### pip show websocket-client
+Name: websocket-client
+Version: 1.9.0
+Summary: WebSocket client for Python with low level API options
+
+### pins
+  verify_capture (need 6b10d5f5...): 6b10d5f5d7ab3fdd4ee3d225f7ed2cf96c4135d897a57fe2688e642d651f4e42
+  /opt recorder.py (need da118e1c...): da118e1c7de35dd49e22a5c6feb3037950c0a455dce5884f4680fcfe261065ed
+
+### process identities (/proc scan, current)
+  PID 654 starttick=825 :: bash /opt/recorder_v2/run_recorder_100ms.sh 
+  PID 656 starttick=825 :: /opt/recorder_v2/venv/bin/python3 /opt/recorder_v2/trades_sidecar.py --out-dir /var/lib/polybot_recorder/trades_raw 
+  PID 689 starttick=845 :: /opt/recorder_v2/venv/bin/python3 /opt/recorder_v2/recorder.py --out-dir /var/lib/polybot_recorder/raw --pm-throttle-ms 100 --spot-throttle-ms 50 --depth-n 999 --book-keepalive-s 1 --staleness-s 30 --gzip-rotate 
+  PID 9731 starttick=3719402 :: /bin/bash -c source /home/ubuntu/.claude/shell-snapshots/snapshot-bash-1789507320300-lf6w23.sh 2>/dev/null || true && shopt -u extglob 2>/dev/null || true && { \builtin unalias -- 'unsetenv'; \builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'set -u
+export RV3_PACKAGE=/home/ubuntu/rv3_r9_pkg
+export RV3_PY=/opt/recorder_v2/venv/bin/python3
+EV=$(mktemp -d /home/ubuntu/rv3-r9-evidence-XXXXXXXX); echo "RV3_EVIDENCE=$EV"
+install -m 0444 /home/ubuntu/V3-6/v10/recorder_v2/verify_capture.py "$EV/verify_capture.py"
+export RV3_VERIFY="$EV/verify_capture.py"
+echo "EVIDENCE_DIR=$EV" > /tmp/rv3_r9_ev
+{
+echo "RV3_PACKAGE=$RV3_PACKAGE"; echo "RV3_PY=$RV3_PY"; echo "RV3_VERIFY=$RV3_VERIFY"
+echo; echo "### date -u"; date -u
+echo; echo "### timedatectl"; timedatectl
+echo; echo "### systemctl --version"; systemctl --version | head -1
+echo; echo "### RV3_PY --version"; "$RV3_PY" --version
+echo; echo "### pip show websocket-client"; "$RV3_PY" -m pip show websocket-client 2>&1 | head -3
+echo; echo "### pins"
+echo -n "  verify_capture (need 6b10d5f5...): "; sha256sum "$RV3_VERIFY" | cut -d'"'"' '"'"' -f1
+echo -n "  /opt recorder.py (need da118e1c...): "; sha256sum /opt/recorder_v2/recorder.py | cut -d'"'"' '"'"' -f1
+echo; echo "### process identities (/proc scan, current)"
+for p in $(ls /proc | grep -E '"'"'^[0-9]+$'"'"'); do
+  c=$(tr '"'"'\0'"'"' '"'"' '"'"' < /proc/$p/cmdline 2>/dev/null)
+  case "$c" in *"/opt/recorder_v2/recorder.py"*|*"/opt/recorder_v2/trades_sidecar.py"*|*run_recorder_100ms*)
+    echo "  PID $p starttick=$(awk '"'"'{print $22}'"'"' /proc/$p/stat 2>/dev/null) :: $c" ;; esac
+done
+echo "  counts: recorder=$(ps -eo args | grep -c '"'"'[/]opt/recorder_v2/recorder\.py'"'"')  sidecar=$(ps -eo args | grep -c '"'"'[/]opt/recorder_v2/trades_sidecar\.py'"'"')"
+echo; echo "### systemctl show (key)"
+systemctl show recorder_v2.service -p ActiveState,SubState,MainPID,NRestarts,FragmentPath,DropInPaths,ExecStart,ControlGroup
+systemctl show trades_sidecar.service -p ActiveState,SubState,MainPID,NRestarts
+echo; echo "### disk (need >=2GiB)"; df -h / | tail -1; echo "  avail_bytes=$(df --output=avail -B1 / | tail -1)"
+echo; echo "### Drive sync cron"; crontab -l 2>/dev/null | grep -E '"'"'^[^#]'"'"' | sed '"'"'s/^/  /'"'"'
+echo; echo "### tooling"
+sudo -n true && echo "  sudo -n OK"; echo "  cgroup: $(stat -fc %T /sys/fs/cgroup)"
+"$RV3_PY" -c "import websocket;print('"'"'  websocket'"'"',websocket.__version__)"
+for t in bash flock systemctl journalctl systemd-analyze; do command -v $t >/dev/null && echo "  $t OK"; done
+echo; echo "### syntax"
+bash -n "$RV3_PACKAGE/onbox_unit_tests.sh" && echo "  bash -n: OK(0)"
+"$RV3_PY" -m py_compile "$RV3_PACKAGE/onbox_gate.py" "$RV3_PACKAGE/recorder_v3_proposed.py" "$RV3_PACKAGE/smoke_check_pm_trade.py" && echo "  py_compile: OK(0)"
+} 2>&1 | tee "$EV/01_preflight.txt"
+echo
+echo "########## NEW: property regression tests (need 11/11) ##########"
+"$RV3_PY" "$RV3_PACKAGE/test_onbox_gate_properties.py" 2>&1 | tee "$EV/02_property_tests.txt"
+echo "[exit code: ${PIPESTATUS[0]}]"' && pwd -P >| /tmp/claude-b123-cwd 
+  PID 9735 starttick=3719403 :: /bin/bash -c source /home/ubuntu/.claude/shell-snapshots/snapshot-bash-1789507320300-lf6w23.sh 2>/dev/null || true && shopt -u extglob 2>/dev/null || true && { \builtin unalias -- 'unsetenv'; \builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'set -u
+export RV3_PACKAGE=/home/ubuntu/rv3_r9_pkg
+export RV3_PY=/opt/recorder_v2/venv/bin/python3
+EV=$(mktemp -d /home/ubuntu/rv3-r9-evidence-XXXXXXXX); echo "RV3_EVIDENCE=$EV"
+install -m 0444 /home/ubuntu/V3-6/v10/recorder_v2/verify_capture.py "$EV/verify_capture.py"
+export RV3_VERIFY="$EV/verify_capture.py"
+echo "EVIDENCE_DIR=$EV" > /tmp/rv3_r9_ev
+{
+echo "RV3_PACKAGE=$RV3_PACKAGE"; echo "RV3_PY=$RV3_PY"; echo "RV3_VERIFY=$RV3_VERIFY"
+echo; echo "### date -u"; date -u
+echo; echo "### timedatectl"; timedatectl
+echo; echo "### systemctl --version"; systemctl --version | head -1
+echo; echo "### RV3_PY --version"; "$RV3_PY" --version
+echo; echo "### pip show websocket-client"; "$RV3_PY" -m pip show websocket-client 2>&1 | head -3
+echo; echo "### pins"
+echo -n "  verify_capture (need 6b10d5f5...): "; sha256sum "$RV3_VERIFY" | cut -d'"'"' '"'"' -f1
+echo -n "  /opt recorder.py (need da118e1c...): "; sha256sum /opt/recorder_v2/recorder.py | cut -d'"'"' '"'"' -f1
+echo; echo "### process identities (/proc scan, current)"
+for p in $(ls /proc | grep -E '"'"'^[0-9]+$'"'"'); do
+  c=$(tr '"'"'\0'"'"' '"'"' '"'"' < /proc/$p/cmdline 2>/dev/null)
+  case "$c" in *"/opt/recorder_v2/recorder.py"*|*"/opt/recorder_v2/trades_sidecar.py"*|*run_recorder_100ms*)
+    echo "  PID $p starttick=$(awk '"'"'{print $22}'"'"' /proc/$p/stat 2>/dev/null) :: $c" ;; esac
+done
+echo "  counts: recorder=$(ps -eo args | grep -c '"'"'[/]opt/recorder_v2/recorder\.py'"'"')  sidecar=$(ps -eo args | grep -c '"'"'[/]opt/recorder_v2/trades_sidecar\.py'"'"')"
+echo; echo "### systemctl show (key)"
+systemctl show recorder_v2.service -p ActiveState,SubState,MainPID,NRestarts,FragmentPath,DropInPaths,ExecStart,ControlGroup
+systemctl show trades_sidecar.service -p ActiveState,SubState,MainPID,NRestarts
+echo; echo "### disk (need >=2GiB)"; df -h / | tail -1; echo "  avail_bytes=$(df --output=avail -B1 / | tail -1)"
+echo; echo "### Drive sync cron"; crontab -l 2>/dev/null | grep -E '"'"'^[^#]'"'"' | sed '"'"'s/^/  /'"'"'
+echo; echo "### tooling"
+sudo -n true && echo "  sudo -n OK"; echo "  cgroup: $(stat -fc %T /sys/fs/cgroup)"
+"$RV3_PY" -c "import websocket;print('"'"'  websocket'"'"',websocket.__version__)"
+for t in bash flock systemctl journalctl systemd-analyze; do command -v $t >/dev/null && echo "  $t OK"; done
+echo; echo "### syntax"
+bash -n "$RV3_PACKAGE/onbox_unit_tests.sh" && echo "  bash -n: OK(0)"
+"$RV3_PY" -m py_compile "$RV3_PACKAGE/onbox_gate.py" "$RV3_PACKAGE/recorder_v3_proposed.py" "$RV3_PACKAGE/smoke_check_pm_trade.py" && echo "  py_compile: OK(0)"
+} 2>&1 | tee "$EV/01_preflight.txt"
+echo
+echo "########## NEW: property regression tests (need 11/11) ##########"
+"$RV3_PY" "$RV3_PACKAGE/test_onbox_gate_properties.py" 2>&1 | tee "$EV/02_property_tests.txt"
+echo "[exit code: ${PIPESTATUS[0]}]"' && pwd -P >| /tmp/claude-b123-cwd 
+/bin/bash: line 60: /proc/9749/cmdline: No such file or directory
+/bin/bash: line 60: /proc/9750/cmdline: No such file or directory
+/bin/bash: line 60: /proc/9751/cmdline: No such file or directory
+/bin/bash: line 60: /proc/9752/cmdline: No such file or directory
+  counts: recorder=5  sidecar=5
+
+### systemctl show (key)
+MainPID=654
+NRestarts=0
+ExecStart={ path=/usr/bin/env ; argv[]=/usr/bin/env bash /opt/recorder_v2/run_recorder_100ms.sh ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+ControlGroup=/system.slice/recorder_v2.service
+ActiveState=active
+SubState=running
+FragmentPath=/etc/systemd/system/recorder_v2.service
+DropInPaths=/etc/systemd/system/recorder_v2.service.d/override.conf
+MainPID=656
+NRestarts=0
+ActiveState=active
+SubState=running
+
+### disk (need >=2GiB)
+/dev/root        48G   37G   11G  78% /
+  avail_bytes=11258736640
+
+### Drive sync cron
+  15 0 * * * /home/ubuntu/.config/gdrive/sync_recorder.sh
+  15 4,10,16,22 * * * /home/ubuntu/.config/gdrive/sync_intraday.sh
+  30 1 * * * /home/ubuntu/.config/gdrive/prune_csv.sh
+
+### tooling
+  sudo -n OK
+  cgroup: cgroup2fs
+  websocket 1.9.0
+  bash OK
+  flock OK
+  systemctl OK
+  journalctl OK
+  systemd-analyze OK
+
+### syntax
+  bash -n: OK(0)
+  py_compile: OK(0)

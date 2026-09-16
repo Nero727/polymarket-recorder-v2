@@ -1,0 +1,11 @@
+{
+  "verdict": "FAIL",
+  "errors": [
+    "RuntimeError('T1 clean stop/status/time failed')"
+  ],
+  "report_directory": "/tmp/rv3-test-tcmfici8",
+  "recorder_sha256": "7ecf436beab48094ae7fc2087daca9e641101a7598afb324b118be4bf64418e6",
+  "unit_sha256": "6d871d69d1cec42aed0162a0edce7d41e0ed75f288800b5d97c2527e92bac5da",
+  "driver_sha256": "6bc953a5148271b7d512f2d9fae31d709245600dd9e5d3c49f88111bae4c83ab",
+  "overlap": "No overlap observed at sampled times"
+}

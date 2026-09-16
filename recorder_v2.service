@@ -1,32 +1,37 @@
-# recorder_v2.service — systemd unit for the AWS/Linux box (the ≥7-day restart mechanism).
+# recorder_v3.service — PROPOSED production unit for the AWS box: systemd supervises the venv Python
+# recorder DIRECTLY (Astra QMS #80 r6 recommendation). No shell wrapper, no tee, no second supervisor:
+# signals and cleanup are contained within the unit cgroup; systemd replaces the bash restart loop,
+# and stdout/stderr go to the journal.
 #
-# Install (edit the two paths marked EDIT ME, then):
-#   sudo cp recorder_v2.service /etc/systemd/system/recorder_v2.service
-#   sudo systemctl daemon-reload
-#   sudo systemctl enable --now recorder_v2
-# Monitor:   systemctl status recorder_v2   |   journalctl -u recorder_v2 -f
-# Stop:      sudo systemctl stop recorder_v2       (disable to stop starting at boot)
+# Replaces recorder_v2.service + run_recorder.sh (whose stop path relaunched the recorder mid-shutdown
+# and was SIGKILLed after 20 s — journal 2026-07-30 21:52). Installed under the SAME unit name
+# (recorder_v2.service) during the cutover in ONBOX_ACCEPTANCE_PROCEDURE.md section 4, in the order
+# Astra r6 requires: pin live config → stop old → verify empty cgroup → install → daemon-reload → start.
+#
+# Arguments = the production profile observed on the box (pgrep 2026-09-15).
+# StartLimitIntervalSec=0 disables start-rate limiting; it does not guarantee recovery from every fault.
+# TimeoutStopSec=30 is the production stop bound. The 10 s stubborn-process test checks
+# escalation semantics, not the production 30 s bound; clean-stop tests use 30 s.
 
 [Unit]
-Description=recorder_v2 — event-driven sub-second PM book + BTC spot capture (T1)
+Description=recorder_v2 — event-driven sub-second PM book + BTC spot capture (v3: PM_TRADE)
 After=network-online.target time-sync.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-# EDIT ME: user to run as (a non-root user is fine; it only reads public websockets)
 User=ubuntu
-# EDIT ME: absolute path to this folder on the box
 WorkingDirectory=/opt/recorder_v2
-Environment=REC_OUT_DIR=/var/lib/polybot_recorder/raw
-# ExecStart runs the supervisor loop (which itself restarts recorder.py on any exit);
-# systemd is the outer layer that survives reboots and restarts the whole thing.
-ExecStart=/usr/bin/env bash /opt/recorder_v2/run_recorder.sh
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/recorder_v2/venv/bin/python3 /opt/recorder_v2/recorder.py --out-dir /var/lib/polybot_recorder/raw --pm-throttle-ms 100 --spot-throttle-ms 50 --depth-n 999 --book-keepalive-s 1 --staleness-s 30 --gzip-rotate
 Restart=always
 RestartSec=5
-# Never kill for running "too long" — this is a long-running capture.
-TimeoutStopSec=20
 KillSignal=SIGINT
+KillMode=control-group
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
 
 [Install]
 WantedBy=multi-user.target

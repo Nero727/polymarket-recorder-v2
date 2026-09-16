@@ -1,0 +1,98 @@
+  [PASS] single_session: session_start records=1
+  [PASS] session_schema_3: schema_version=3
+  [PASS] session_ntp_block_present: ntp=present (presence only; sync is the on-box check)
+  [PASS] lifecycle_consistent: stop_marker=1789491935.6738398 last_row_t=1789491936.197978 session_start_t=1789490435.543661 first_row_t=1789490435.543661
+  [PASS] discovery_subscription_consistent: feed_starts=3 bad=[] subs_without_feed_start=[]
+  [PASS] receipt_stamps_valid: rows with invalid t/m by src: none
+  [PASS] trade_rows_match_discovery: bad=[]
+  [PASS] pm_trade_rows_normalized_from_raw: trades=761 with_tx=761 inv=0 bad=[]
+  [PASS] reject_rows_justified_by_raw: rejects=0 bad=[]
+  [PASS] window_reaps_complete: expected=2 tail=1 reaps_present=2 slack=20.0 bad=[]
+  [PASS] heartbeat_snapshots_have_trades: 50/50
+  [PASS] pm_book_mandatory_keys_no_extras: rows=27423 missing={} extra={}
+  [PASS] pm_book_rows_match_discovery: cids=3 bad=[]
+  [PASS] reconnect_evidence: drop_fire=1 forced=3 ws_reconnect=3
+  [PASS] window_boundary_crossed: windows_seen=3
+  [PASS] trades_observed: trades=761
+  [PASS] no_malformed_lines: malformed=0
+  [PASS] no_wall_clock_step: wall-minus-mono range=0.561 s steps=0 (rows with valid stamps only)
+{
+ "files": [
+  "proposed_2026-09-15/fixtures/smoke_local_2026-09-15/runC_clean/recorder_1789490435_20260915.jsonl.gz"
+ ],
+ "checks": {
+  "single_session": {
+   "PASS": true,
+   "detail": "session_start records=1"
+  },
+  "session_schema_3": {
+   "PASS": true,
+   "detail": "schema_version=3"
+  },
+  "session_ntp_block_present": {
+   "PASS": true,
+   "detail": "ntp=present (presence only; sync is the on-box check)"
+  },
+  "lifecycle_consistent": {
+   "PASS": true,
+   "detail": "stop_marker=1789491935.6738398 last_row_t=1789491936.197978 session_start_t=1789490435.543661 first_row_t=1789490435.543661"
+  },
+  "discovery_subscription_consistent": {
+   "PASS": true,
+   "detail": "feed_starts=3 bad=[] subs_without_feed_start=[]"
+  },
+  "receipt_stamps_valid": {
+   "PASS": true,
+   "detail": "rows with invalid t/m by src: none"
+  },
+  "trade_rows_match_discovery": {
+   "PASS": true,
+   "detail": "bad=[]"
+  },
+  "pm_trade_rows_normalized_from_raw": {
+   "PASS": true,
+   "detail": "trades=761 with_tx=761 inv=0 bad=[]"
+  },
+  "reject_rows_justified_by_raw": {
+   "PASS": true,
+   "detail": "rejects=0 bad=[]"
+  },
+  "window_reaps_complete": {
+   "PASS": true,
+   "detail": "expected=2 tail=1 reaps_present=2 slack=20.0 bad=[]"
+  },
+  "heartbeat_snapshots_have_trades": {
+   "PASS": true,
+   "detail": "50/50"
+  },
+  "pm_book_mandatory_keys_no_extras": {
+   "PASS": true,
+   "detail": "rows=27423 missing={} extra={}"
+  },
+  "pm_book_rows_match_discovery": {
+   "PASS": true,
+   "detail": "cids=3 bad=[]"
+  },
+  "reconnect_evidence": {
+   "PASS": true,
+   "detail": "drop_fire=1 forced=3 ws_reconnect=3"
+  },
+  "window_boundary_crossed": {
+   "PASS": true,
+   "detail": "windows_seen=3"
+  },
+  "trades_observed": {
+   "PASS": true,
+   "detail": "trades=761"
+  },
+  "no_malformed_lines": {
+   "PASS": true,
+   "detail": "malformed=0"
+  },
+  "no_wall_clock_step": {
+   "PASS": true,
+   "detail": "wall-minus-mono range=0.561 s steps=0 (rows with valid stamps only)"
+  }
+ }
+}
+SMOKE CHECK: PASS

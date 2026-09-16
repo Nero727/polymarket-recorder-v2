@@ -1,0 +1,48 @@
+# trades_sidecar.service — PROPOSED systemd unit for the trades sidecar v6 on the AWS box.
+# (DRAFT, QMS #80 revision 2. The sidecar code is v6, Sol-audited July 2026, UNCHANGED.)
+#
+# WHAT IS KNOWN FROM HERE (Drive files only — the process state on the box is NOT verifiable
+# from this machine): venue_trades_*.jsonl files exist for 53 distinct days between 2026-07-13
+# and 2026-09-15 (Jul 13 in plain and gzipped form); the labels Jul 31 – Aug 11 are ABSENT (12
+# days; process or sync cause unknown). `sidecar_start` markers on Sep 2 (pid 163662) and Sep 12
+# (pid 204414) precede the book-recorder session starts by 43–49 s — coordinated starts; the
+# supervision mechanism is NOT established from here (the July handover says "PID-supervised").
+#
+# THEREFORE: do NOT start a second sidecar. On the box, before anything else:
+#   pgrep -af trades_sidecar.py                         # expect exactly ONE process (or none)
+#   systemctl list-units --all | grep -i -e sidecar -e recorder
+#   tail -n 3 /var/lib/polybot_recorder/trades_raw/venue_trades_$(date -u +%Y%m%d).jsonl
+# If the sidecar is already a systemd unit: only apply the TimeoutStopSec below to it.
+# If it is not (nohup/PID file): install this unit ONLY inside a planned restart — SIGINT the old
+# process, wait for its `sidecar_exit` record, measure the shutdown duration, then enable this unit.
+#
+# TimeoutStopSec: the sidecar's shutdown path finalizes open window(s) and runs
+# drain_backfills(deadline_s=120.0). A 30 s stop timeout was a RISK (Astra #80), not an observed
+# failure — `shutdown_before_window_close` on the tape is the sidecar's normal marker for any
+# shutdown before a window closes and does not evidence a killed drain. 150 s = 120 s drain +
+# finalize + margin, provisional until the actual shutdown duration is measured at the restart.
+#
+# Install (planned-restart case only):
+#   sudo cp trades_sidecar.service /etc/systemd/system/trades_sidecar.service
+#   sudo mkdir -p /var/lib/polybot_recorder/trades_raw && sudo chown ubuntu /var/lib/polybot_recorder/trades_raw
+#   sudo systemctl daemon-reload && sudo systemctl enable --now trades_sidecar
+# Verify: journalctl -u trades_sidecar -f  (poll_heartbeat every 30 s; window_complete at each end);
+# confirm the daily sync job still lists /var/lib/polybot_recorder/trades_raw.
+
+[Unit]
+Description=trades_sidecar v6 — all-participant m15 BTC trades (public Data API poll + end-of-window backfill)
+After=network-online.target time-sync.target recorder_v2.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/recorder_v2
+ExecStart=/usr/bin/env python3 /opt/recorder_v2/trades_sidecar.py --out-dir /var/lib/polybot_recorder/trades_raw --span-min 15 --cadence-s 2.0
+Restart=always
+RestartSec=5
+TimeoutStopSec=150
+KillSignal=SIGINT
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,37 @@
+# recorder_v3.service — PROPOSED production unit for the AWS box: systemd supervises the venv Python
+# recorder DIRECTLY (Astra QMS #80 r6 recommendation). No shell wrapper, no tee, no second supervisor:
+# signals and cleanup are contained within the unit cgroup; systemd replaces the bash restart loop,
+# and stdout/stderr go to the journal.
+#
+# Replaces recorder_v2.service + run_recorder.sh (whose stop path relaunched the recorder mid-shutdown
+# and was SIGKILLed after 20 s — journal 2026-07-30 21:52). Installed under the SAME unit name
+# (recorder_v2.service) during the cutover in ONBOX_ACCEPTANCE_PROCEDURE.md section 4, in the order
+# Astra r6 requires: pin live config → stop old → verify empty cgroup → install → daemon-reload → start.
+#
+# Arguments = the production profile observed on the box (pgrep 2026-09-15).
+# StartLimitIntervalSec=0 disables start-rate limiting; it does not guarantee recovery from every fault.
+# TimeoutStopSec=30 is the production stop bound. The 10 s stubborn-process test checks
+# escalation semantics, not the production 30 s bound; clean-stop tests use 30 s.
+
+[Unit]
+Description=recorder_v2 — event-driven sub-second PM book + BTC spot capture (v3: PM_TRADE)
+After=network-online.target time-sync.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/tmp/rv3-test-j3x7x4n2
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/recorder_v2/venv/bin/python3 /tmp/rv3-test-j3x7x4n2/recorder_test.py --out-dir /tmp/rv3-test-j3x7x4n2/t1 --pm-throttle-ms 100 --spot-throttle-ms 50 --depth-n 999 --book-keepalive-s 1 --staleness-s 30 --gzip-rotate
+Restart=always
+RestartSec=5
+KillSignal=SIGINT
+KillMode=control-group
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

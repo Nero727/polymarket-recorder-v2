@@ -1,0 +1,12 @@
+{
+  "verdict": "FAIL",
+  "errors": [
+    "RuntimeError(\"Effective ExecStartPre: None != ''\")",
+    "Sampler failed/overlap observed: []"
+  ],
+  "report_directory": "/tmp/rv3-test-j3x7x4n2",
+  "recorder_sha256": "7ecf436beab48094ae7fc2087daca9e641101a7598afb324b118be4bf64418e6",
+  "unit_sha256": "6d871d69d1cec42aed0162a0edce7d41e0ed75f288800b5d97c2527e92bac5da",
+  "driver_sha256": "2cefb9bb154995e8c3b2e4906f37b9392382b7c98bec8bc6fbd168ec00d48664",
+  "overlap": "FAILED"
+}

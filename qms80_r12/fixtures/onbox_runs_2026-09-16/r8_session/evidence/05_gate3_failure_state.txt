@@ -1,0 +1,56 @@
+### GATE 3 failure detail
+  test_directory: /tmp/rv3-test-j3x7x4n2
+total 96
+drwx------  2 ubuntu ubuntu  4096 Sep 15 23:49 .
+drwxrwxrwt 17 root   root   12288 Sep 15 23:49 ..
+-rw-rw-r--  1 ubuntu ubuntu 14599 Sep 15 23:49 commands.jsonl
+-rw-rw-r--  1 ubuntu ubuntu   113 Sep 15 23:49 overlap.jsonl
+-rw-rw-r--  1 ubuntu ubuntu 46320 Sep 15 23:49 recorder_test.py
+-rw-rw-r--  1 ubuntu ubuntu  1820 Sep 15 23:49 rv3audit-65c15b4da23a4c0bafeddde9b506183f-1.service
+-rw-rw-r--  1 ubuntu ubuntu   160 Sep 15 23:49 stubborn.py
+-rw-rw-r--  1 ubuntu ubuntu   477 Sep 15 23:49 verdict.json
+--- verdict.json ---
+{
+  "verdict": "FAIL",
+  "errors": [
+    "RuntimeError(\"Effective ExecStartPre: None != ''\")",
+    "Sampler failed/overlap observed: []"
+  ],
+  "report_directory": "/tmp/rv3-test-j3x7x4n2",
+  "recorder_sha256": "7ecf436beab48094ae7fc2087daca9e641101a7598afb324b118be4bf64418e6",
+  "unit_sha256": "6d871d69d1cec42aed0162a0edce7d41e0ed75f288800b5d97c2527e92bac5da",
+  "driver_sha256": "2cefb9bb154995e8c3b2e4906f37b9392382b7c98bec8bc6fbd168ec00d48664",
+  "overlap": "FAILED"
+}
+
+### elapsed: driver aborted in ~1.5 s (real T1-T5 need ~4 min) -> tests never ran
+
+### PRODUCTION STATE (must be untouched)
+MainPID=654
+Result=success
+NRestarts=0
+ActiveState=active
+SubState=running
+--- sidecar ---
+MainPID=656
+Result=success
+NRestarts=0
+ActiveState=active
+SubState=running
+
+PIDs + start ticks (preflight had: wrapper 654/825, sidecar 656/825, recorder 689/845)
+  PID 654 starttick=825 bash /opt/recorder_v2/run_recorder_100ms.sh 
+  PID 656 starttick=825 /opt/recorder_v2/venv/bin/python3 /opt/recorder_v2/trades_sidecar.py --out-dir /
+  PID 689 starttick=845 /opt/recorder_v2/venv/bin/python3 /opt/recorder_v2/recorder.py --out-dir /var/li
+
+### no stray test units left behind?
+  no rv3audit unit files remain (cleanup OK)
+  no rv3audit units loaded
+
+### captures still growing?
+  books : 2026-09-15 23:50:04
+  trades: 2026-09-15 23:50:00
+  now   : 2026-09-15 23:50:04
+
+### lock file (deliberately retained per procedure)
+-rw------- 1 ubuntu ubuntu 0 Sep 15 23:49 /tmp/rv3-acceptance-ubuntu.lock

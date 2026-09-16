@@ -1,0 +1,18 @@
+### staging (fresh dir, no overwrite): /home/ubuntu/rv3-queued-delivery-vgNkDkoA
+cp: warning: behavior of -n is non-portable and may change in future; use --update=none instead
+  copied capture (source left intact)
+  gzip -k made a COPY (source .jsonl retained)
+cp: warning: behavior of -n is non-portable and may change in future; use --update=none instead
+cp: warning: behavior of -n is non-portable and may change in future; use --update=none instead
+
+### verify decompressed pin at destination
+  size:   48916234  (expect 48916234)
+  sha256: c09e5631af1d4134b93f5a50f21ff50803f5b58634299499939ac104f522b435
+  expect: c09e5631af1d4134b93f5a50f21ff50803f5b58634299499939ac104f522b435
+  gz->sha of decompressed copy: c09e5631af1d4134b93f5a50f21ff50803f5b58634299499939ac104f522b435
+
+### source still present (never removed/truncated)
+-rw-rw-r-- 1 ubuntu ubuntu 48916234 Sep 15 21:05 /tmp/rv3/smoke/recorder_1789504800_20260915.jsonl
+
+### ACCEPTANCE_RECORD preserved verbatim?
+/bin/bash: line 47: RV3_PACKAGE: unbound variable

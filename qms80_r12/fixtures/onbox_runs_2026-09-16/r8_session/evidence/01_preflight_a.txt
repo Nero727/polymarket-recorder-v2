@@ -1,0 +1,35 @@
+RV3_PACKAGE=/home/ubuntu/V3-6/v10/recorder_v2/proposed_2026-09-15
+RV3_PY=/opt/recorder_v2/venv/bin/python3
+RV3_VERIFY=/home/ubuntu/rv3-evidence-z9P9o0Xr/verify_capture.py
+
+### date -u
+Tue Sep 15 23:48:18 UTC 2026
+
+### timedatectl
+               Local time: Tue 2026-09-15 23:48:18 UTC
+           Universal time: Tue 2026-09-15 23:48:18 UTC
+                 RTC time: Tue 2026-09-15 23:48:18
+                Time zone: Etc/UTC (UTC, +0000)
+System clock synchronized: yes
+              NTP service: active
+          RTC in local TZ: no
+
+### systemctl --version
+systemd 255 (255.4-1ubuntu8.17)
++PAM +AUDIT +SELINUX +APPARMOR +IMA +SMACK +SECCOMP +GCRYPT -GNUTLS +OPENSSL +ACL +BLKID +CURL +ELFUTILS +FIDO2 +IDN2 -IDN +IPTC +KMOD +LIBCRYPTSETUP +LIBFDISK +PCRE2 -PWQUALITY +P11KIT +QRENCODE +TPM2 +BZIP2 +LZ4 +XZ +ZLIB +ZSTD -BPF_FRAMEWORK -XKBCOMMON +UTMP +SYSVINIT default-hierarchy=unified
+
+### $RV3_PY --version
+Python 3.12.3
+
+### pip show websocket-client
+Name: websocket-client
+Version: 1.9.0
+Summary: WebSocket client for Python with low level API options
+Home-page: https://github.com/websocket-client/websocket-client.git
+
+### RV3_VERIFY sha (need 6b10d5f5...) + mode
+6b10d5f5d7ab3fdd4ee3d225f7ed2cf96c4135d897a57fe2688e642d651f4e42  /home/ubuntu/rv3-evidence-z9P9o0Xr/verify_capture.py
+-r--r--r-- /home/ubuntu/rv3-evidence-z9P9o0Xr/verify_capture.py
+
+### production recorder.py pin (need da118e1c...)
+da118e1c7de35dd49e22a5c6feb3037950c0a455dce5884f4680fcfe261065ed  /opt/recorder_v2/recorder.py

@@ -1,0 +1,96 @@
+{
+  "files": 1,
+  "duration_s": 1500.7,
+  "total_events": 45614,
+  "acceptance_1_sub_second": {
+    "BIN": {
+      "events": 12234,
+      "gap_ms_p50": 86.1,
+      "gap_ms_p90": 239.5,
+      "gap_ms_p99": 521.4,
+      "frac_sub_second": 0.9998
+    },
+    "CB": {
+      "events": 5196,
+      "gap_ms_p50": 205.5,
+      "gap_ms_p90": 606.6,
+      "gap_ms_p99": 1147.9,
+      "frac_sub_second": 0.9796
+    },
+    "PM_BOOK_real": {
+      "events": 27131,
+      "gap_ms_p50": 32.0,
+      "gap_ms_p90": 115.6,
+      "gap_ms_p99": 162.6,
+      "frac_sub_second": 0.9998
+    },
+    "PM_BOOK_keepalives": 292,
+    "note": "distributions exclude synthetic keepalives (k=1); those are coverage, not deltas.",
+    "binance_p50_ms": 86.1,
+    "threshold_ms": 150.0,
+    "PASS": true
+  },
+  "acceptance_2_reconnect": {
+    "ws_reconnects": 3,
+    "forced_reconnects": 3,
+    "sample_forced": [
+      {
+        "t": 1789490855.6972506,
+        "feed": "BIN",
+        "reason": "drop_test",
+        "stale_s": 0.01600000000325963
+      },
+      {
+        "t": 1789490855.948971,
+        "feed": "CB",
+        "reason": "drop_test",
+        "stale_s": 0.0
+      },
+      {
+        "t": 1789490856.0534866,
+        "feed": "PM:btc-updown-15m-1789490700",
+        "reason": "drop_test",
+        "stale_s": 0.0
+      }
+    ],
+    "sample_reconnect": [
+      {
+        "t": 1789490857.266992,
+        "feed": "BIN",
+        "n": 1
+      },
+      {
+        "t": 1789490857.5616493,
+        "feed": "PM:btc-updown-15m-1789490700",
+        "n": 1
+      },
+      {
+        "t": 1789490857.5616493,
+        "feed": "CB",
+        "n": 1
+      }
+    ],
+    "PASS": true
+  },
+  "acceptance_3_rollover": {
+    "windows_seen": 3,
+    "boundaries_crossed": 2,
+    "max_active_m15_gap_s": 1.242,
+    "threshold_s": 2.0,
+    "holes_over_threshold": [],
+    "PASS": true
+  },
+  "acceptance_5_disk": {
+    "total_bytes": 47826757,
+    "total_mb": 47.8,
+    "bytes_per_event": 1048.5,
+    "extrapolated_mb_per_day": 2753.6,
+    "note": "compare to old recorder ~475MB/half-day (~950MB/day); event-driven + spot throttle lands well under when tuned (see RUNBOOK disk budget)."
+  }
+}
+
+==== ACCEPTANCE CHECKLIST (this capture) ====
+  [PASS] acceptance_1_sub_second
+  [PASS] acceptance_2_reconnect
+  [PASS] acceptance_3_rollover
+  [INFO] acceptance_5_disk: 2753.6 MB/day (1048.5 B/event)

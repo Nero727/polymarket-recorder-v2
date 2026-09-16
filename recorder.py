@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
+import math
 import os
 import pathlib
 import re
@@ -45,7 +46,8 @@ import time
 import urllib.request
 from typing import Any, Callable, Optional
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3   # 3 (2026-09-15): adds PM_TRADE / PM_TRADE_REJECT rows; feed_start gains tokens_up_dn;
+                     # window_reap and heartbeat snapshots gain 'trades'. PM_BOOK/BIN/CB row formats unchanged.
 PM_WS_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 BINANCE_WS_URL = "wss://stream.binance.com:9443/ws/btcusdt@bookTicker"
 COINBASE_WS_URL = "wss://ws-feed.exchange.coinbase.com"
@@ -499,6 +501,9 @@ class CoinbaseFeed(_SpotFeed):
 # ---------------------------------------------------------------------------
 # Polymarket per-market book feed
 # ---------------------------------------------------------------------------
+_TXHASH_RE = re.compile(r"^0x[0-9a-f]{64}$")
+
+
 class MarketBookFeed(WsFeed):
     def __init__(self, *, mkt: dict[str, Any], log: Callable[[dict], None], depth_n: int,
                  throttle_ms: float = 0.0) -> None:
@@ -512,6 +517,9 @@ class MarketBookFeed(WsFeed):
         self._throttle_s = max(0.0, throttle_ms / 1000.0)
         self._last_emit: dict[str, float] = {}
         self._seen: set[str] = set()               # tokens for which we have received a book
+        # PM_TRADE accounting, reported in window_reap and heartbeat snapshots (schema v3)
+        self.trade_stats: dict[str, int] = {"logged": 0, "rej_token": 0, "rej_field": 0,
+                                            "no_txhash": 0, "inv_field": 0}
 
     def _throttled(self, tok: str, wall: float) -> bool:
         """True => skip logging (still within --pm-throttle-ms since the last logged
@@ -551,6 +559,58 @@ class MarketBookFeed(WsFeed):
             line["k"] = 1              # synthetic snapshot (unchanged book) — excluded from #1 delta analysis
         self.log(line)
 
+    def _on_trade(self, ev: dict[str, Any], wall: float, mono_ns: int, exch_ts: Optional[float],
+                  tok: str) -> None:
+        """Public trade event (`last_trade_price`, /ws/market): `side` is the TAKER's side;
+        `transaction_hash` is the settlement transaction (present on 88/88 events in the 2026-09-15
+        probe, documented as optional — recorded as null when absent). Logged as a PM_TRADE row that
+        carries the RAW payload, so nothing the venue sent is lost to parsing; malformed secondary
+        fields (timestamp, fee) are nulled and listed in `inv`; invalid primary fields (price, size,
+        side) or an out-of-set token produce a PM_TRADE_REJECT row that also carries the payload.
+        Health: a trade proves the socket alive, so it counts in `_touch()`; it never advances the
+        book throttle clock (`_last_emit`), never touches BookState and never emits a PM_BOOK line.
+        It DOES count for staleness supervision (a trade without a book change now defers a forced
+        reconnect) — an intended behaviour change."""
+        if tok not in self.tokens:
+            self.trade_stats["rej_token"] += 1
+            self.log({"t": wall, "m": mono_ns, "src": "PM_TRADE_REJECT", "why": "token",
+                      "cid": self.mkt["condition_id"], "wts": self.mkt["window_ts"], "tok": tok, "raw": ev})
+            return
+        px, sz = _to_float(ev.get("price")), _to_float(ev.get("size"))
+        side = str(ev.get("side") or "").upper()
+        if (px is None or sz is None or not math.isfinite(px) or not math.isfinite(sz)
+                or not (0.0 < px < 1.0) or sz <= 0.0 or side not in ("BUY", "SELL")):
+            self.trade_stats["rej_field"] += 1
+            self.log({"t": wall, "m": mono_ns, "src": "PM_TRADE_REJECT", "why": "field",
+                      "cid": self.mkt["condition_id"], "wts": self.mkt["window_ts"],
+                      "leg": self._leg[tok], "tok": tok, "raw": ev})
+            return
+        # secondary fields: normalized when valid, else None + listed in `inv` (raw kept in `raw`)
+        inv: list[str] = []
+        fee = _to_float(ev.get("fee_rate_bps"))
+        if fee is None or not math.isfinite(fee) or fee < 0.0:
+            fee = None
+            inv.append("fee_bps")
+        if exch_ts is None or not math.isfinite(exch_ts) or exch_ts <= 0.0:
+            exch_ts = None
+            inv.append("exch")
+        txh: Optional[str] = str(ev.get("transaction_hash") or "").lower()
+        if not _TXHASH_RE.match(txh or ""):
+            txh = None
+            self.trade_stats["no_txhash"] += 1
+        if inv:
+            self.trade_stats["inv_field"] += 1
+        self._touch()
+        self.trade_stats["logged"] += 1
+        row: dict[str, Any] = {"t": wall, "m": mono_ns, "src": "PM_TRADE",
+                               "cid": self.mkt["condition_id"], "slug": self.mkt["slug"],
+                               "wts": self.mkt["window_ts"], "span": self.mkt["span_min"],
+                               "leg": self._leg[tok], "tok": tok, "exch": exch_ts,
+                               "side": side, "px": px, "sz": sz, "fee_bps": fee, "tx": txh, "raw": ev}
+        if inv:
+            row["inv"] = inv
+        self.log(row)
+
     def _handle(self, message: str, recv_wall: float, recv_mono_ns: int) -> None:
         data = json.loads(message)
         for ev in (data if isinstance(data, list) else [data]):
@@ -559,6 +619,9 @@ class MarketBookFeed(WsFeed):
             etype = str(ev.get("event_type") or ev.get("type") or "").lower()
             exch_ts = _to_float(ev.get("timestamp"))
             top = str(ev.get("asset_id") or ev.get("assetId") or "")
+            if etype == "last_trade_price":
+                self._on_trade(ev, recv_wall, recv_mono_ns, exch_ts, top)
+                continue                       # trades never reach the book lock, throttle, or PM_BOOK
             touched: set[str] = set()
             with self._book_lock:
                 if "bids" in ev or "asks" in ev or etype == "book":
@@ -634,7 +697,8 @@ class RollingManager:
         self.feeds[cid] = feed
         self.log({"t": time.time(), "ev": "feed_start", "feed": feed.name, "cid": cid,
                   "slug": mkt["slug"], "window_ts": mkt["window_ts"], "span": mkt["span_min"],
-                  "end_ts": mkt["end_ts"], "connected": ok, "question": mkt.get("question")})
+                  "end_ts": mkt["end_ts"], "connected": ok, "question": mkt.get("question"),
+                  "tokens_up_dn": [str(mkt["up_token"]), str(mkt["dn_token"])]})
 
     def tick(self) -> None:
         now = time.time()
@@ -675,7 +739,8 @@ class RollingManager:
                 feed.stop()
                 del self.feeds[cid]
                 self.log({"t": now, "ev": "window_reap", "feed": feed.name, "cid": cid,
-                          "events": feed.events, "reconnects": feed.reconnects})
+                          "events": feed.events, "reconnects": feed.reconnects,
+                          "trades": dict(feed.trade_stats)})
         # 5) staleness supervision — only ACTIVE windows (an un-opened prefetch may
         #    legitimately be silent). Silent-drop trap: force a reconnect. A fresh
         #    feed gets a grace period measured from FEED START (not window open) so
@@ -706,7 +771,7 @@ class RollingManager:
         for feed in self.feeds.values():
             out.append({"slug": feed.mkt["slug"], "connected": feed.connected,
                         "age_s": feed.last_age_s(), "events": feed.events,
-                        "reconnects": feed.reconnects})
+                        "reconnects": feed.reconnects, "trades": dict(feed.trade_stats)})
         return out
 
     def stop_all(self) -> None:

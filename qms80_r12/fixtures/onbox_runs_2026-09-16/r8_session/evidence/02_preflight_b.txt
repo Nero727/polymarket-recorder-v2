@@ -1,0 +1,134 @@
+### process identity (no self-match: /proc scan)
+  PID 654  starttick=825  bash /opt/recorder_v2/run_recorder_100ms.sh 
+  PID 656  starttick=825  /opt/recorder_v2/venv/bin/python3 /opt/recorder_v2/trades_sidecar.py --out-dir /var/lib/polybot_recorder/trades_raw 
+  PID 689  starttick=845  /opt/recorder_v2/venv/bin/python3 /opt/recorder_v2/recorder.py --out-dir /var/lib/polybot_recorder/raw --pm-throttle-ms 100 --spot-throttle-ms 50 --depth-n 999 --book-keepalive-s 1 --staleness-s 30 --gzip-rotate 
+  PID 7985  starttick=3080317  /bin/bash -c source /home/ubuntu/.claude/shell-snapshots/snapshot-bash-1789507320300-lf6w23.sh 2>/dev/null || true && shopt -u extglob 2>/dev/null || true && { \builtin unalias -- 'unsetenv'; \builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'set -u
+EV=$(sed '"'"'s/EVIDENCE_DIR=//'"'"' /tmp/rv3_ev_path); export RV3_PACKAGE=/home/ubuntu/V3-6/v10/recorder_v2/proposed_2026-09-15 RV3_PY=/opt/recorder_v2/venv/bin/python3
+{
+echo "### process identity (no self-match: /proc scan)"
+for p in $(ls /proc | grep -E '"'"'^[0-9]+$'"'"'); do
+  c=$(tr '"'"'\0'"'"' '"'"' '"'"' < /proc/$p/cmdline 2>/dev/null)
+  case "$c" in
+    *"/opt/recorder_v2/recorder.py"*|*"/opt/recorder_v2/trades_sidecar.py"*|*run_recorder*)
+      echo "  PID $p  starttick=$(awk '"'"'{print $22}'"'"' /proc/$p/stat 2>/dev/null)  $c" ;;
+  esac
+done
+echo
+echo "n_recorder_py=$(for p in $(ls /proc|grep -E '"'"'^[0-9]+$'"'"'); do tr '"'"'\0'"'"' '"'"' '"'"' </proc/$p/cmdline 2>/dev/null; echo; done | grep -c '"'"'/opt/recorder_v2/recorder\.py'"'"')"
+echo "n_sidecar_py=$(for p in $(ls /proc|grep -E '"'"'^[0-9]+$'"'"'); do tr '"'"'\0'"'"' '"'"' '"'"' </proc/$p/cmdline 2>/dev/null; echo; done | grep -c '"'"'/opt/recorder_v2/trades_sidecar\.py'"'"')"
+echo
+echo "### systemctl show (key props)"
+systemctl show recorder_v2.service -p ActiveState,SubState,MainPID,FragmentPath,DropInPaths,ExecStart,ControlGroup,Restart,RestartSec,KillSignal,KillMode,TimeoutStopUSec
+echo "--- sidecar ---"
+systemctl show trades_sidecar.service -p ActiveState,SubState,MainPID,FragmentPath,DropInPaths
+echo
+echo "### disk (need >=2GiB)"; df -h /var/lib/polybot_recorder /tmp /home/ubuntu | sed '"'"'s/^/  /'"'"'
+echo "  avail_bytes_root=$(df --output=avail -B1 / | tail -1)"
+echo
+echo "### Drive sync configuration"; crontab -l 2>/dev/null | grep -E '"'"'^[^#]'"'"' | sed '"'"'s/^/  /'"'"'
+echo
+echo "### required tooling"
+sudo -n true && echo "  sudo -n: OK" || echo "  sudo -n: FAIL"
+echo "  cgroup: $(stat -fc %T /sys/fs/cgroup) (need cgroup2fs)"
+"$RV3_PY" -c "import websocket;print('"'"'  websocket import: OK'"'"',websocket.__version__)"
+for t in bash flock systemctl journalctl systemd-analyze; do command -v $t >/dev/null && echo "  $t: $(command -v $t)" || echo "  $t: MISSING"; done
+echo
+echo "### syntax checks"
+bash -n "$RV3_PACKAGE/onbox_unit_tests.sh" && echo "  bash -n onbox_unit_tests.sh: OK(0)"
+"$RV3_PY" -m py_compile "$RV3_PACKAGE/onbox_gate.py" "$RV3_PACKAGE/recorder_v3_proposed.py" "$RV3_PACKAGE/smoke_check_pm_trade.py" && echo "  py_compile: OK(0)"
+} 2>&1 | tee "$EV/02_preflight_b.txt"' && pwd -P >| /tmp/claude-3ba2-cwd 
+  PID 7988  starttick=3080318  /bin/bash -c source /home/ubuntu/.claude/shell-snapshots/snapshot-bash-1789507320300-lf6w23.sh 2>/dev/null || true && shopt -u extglob 2>/dev/null || true && { \builtin unalias -- 'unsetenv'; \builtin unset -f -- 'unsetenv'; } >/dev/null 2>&1 || true && eval 'set -u
+EV=$(sed '"'"'s/EVIDENCE_DIR=//'"'"' /tmp/rv3_ev_path); export RV3_PACKAGE=/home/ubuntu/V3-6/v10/recorder_v2/proposed_2026-09-15 RV3_PY=/opt/recorder_v2/venv/bin/python3
+{
+echo "### process identity (no self-match: /proc scan)"
+for p in $(ls /proc | grep -E '"'"'^[0-9]+$'"'"'); do
+  c=$(tr '"'"'\0'"'"' '"'"' '"'"' < /proc/$p/cmdline 2>/dev/null)
+  case "$c" in
+    *"/opt/recorder_v2/recorder.py"*|*"/opt/recorder_v2/trades_sidecar.py"*|*run_recorder*)
+      echo "  PID $p  starttick=$(awk '"'"'{print $22}'"'"' /proc/$p/stat 2>/dev/null)  $c" ;;
+  esac
+done
+echo
+echo "n_recorder_py=$(for p in $(ls /proc|grep -E '"'"'^[0-9]+$'"'"'); do tr '"'"'\0'"'"' '"'"' '"'"' </proc/$p/cmdline 2>/dev/null; echo; done | grep -c '"'"'/opt/recorder_v2/recorder\.py'"'"')"
+echo "n_sidecar_py=$(for p in $(ls /proc|grep -E '"'"'^[0-9]+$'"'"'); do tr '"'"'\0'"'"' '"'"' '"'"' </proc/$p/cmdline 2>/dev/null; echo; done | grep -c '"'"'/opt/recorder_v2/trades_sidecar\.py'"'"')"
+echo
+echo "### systemctl show (key props)"
+systemctl show recorder_v2.service -p ActiveState,SubState,MainPID,FragmentPath,DropInPaths,ExecStart,ControlGroup,Restart,RestartSec,KillSignal,KillMode,TimeoutStopUSec
+echo "--- sidecar ---"
+systemctl show trades_sidecar.service -p ActiveState,SubState,MainPID,FragmentPath,DropInPaths
+echo
+echo "### disk (need >=2GiB)"; df -h /var/lib/polybot_recorder /tmp /home/ubuntu | sed '"'"'s/^/  /'"'"'
+echo "  avail_bytes_root=$(df --output=avail -B1 / | tail -1)"
+echo
+echo "### Drive sync configuration"; crontab -l 2>/dev/null | grep -E '"'"'^[^#]'"'"' | sed '"'"'s/^/  /'"'"'
+echo
+echo "### required tooling"
+sudo -n true && echo "  sudo -n: OK" || echo "  sudo -n: FAIL"
+echo "  cgroup: $(stat -fc %T /sys/fs/cgroup) (need cgroup2fs)"
+"$RV3_PY" -c "import websocket;print('"'"'  websocket import: OK'"'"',websocket.__version__)"
+for t in bash flock systemctl journalctl systemd-analyze; do command -v $t >/dev/null && echo "  $t: $(command -v $t)" || echo "  $t: MISSING"; done
+echo
+echo "### syntax checks"
+bash -n "$RV3_PACKAGE/onbox_unit_tests.sh" && echo "  bash -n onbox_unit_tests.sh: OK(0)"
+"$RV3_PY" -m py_compile "$RV3_PACKAGE/onbox_gate.py" "$RV3_PACKAGE/recorder_v3_proposed.py" "$RV3_PACKAGE/smoke_check_pm_trade.py" && echo "  py_compile: OK(0)"
+} 2>&1 | tee "$EV/02_preflight_b.txt"' && pwd -P >| /tmp/claude-3ba2-cwd 
+/bin/bash: line 40: /proc/7990/cmdline: No such file or directory
+/bin/bash: line 40: /proc/7991/cmdline: No such file or directory
+/bin/bash: line 40: /proc/7992/cmdline: No such file or directory
+/bin/bash: line 40: /proc/7993/cmdline: No such file or directory
+
+/bin/bash: line 49: /proc/8295/cmdline: No such file or directory
+/bin/bash: line 49: /proc/8296/cmdline: No such file or directory
+/bin/bash: line 49: /proc/8298/cmdline: No such file or directory
+/bin/bash: line 49: /proc/8299/cmdline: No such file or directory
+n_recorder_py=6
+/bin/bash: line 50: /proc/8451/cmdline: No such file or directory
+/bin/bash: line 50: /proc/8452/cmdline: No such file or directory
+/bin/bash: line 50: /proc/8454/cmdline: No such file or directory
+/bin/bash: line 50: /proc/8455/cmdline: No such file or directory
+n_sidecar_py=6
+
+### systemctl show (key props)
+Restart=always
+TimeoutStopUSec=20s
+MainPID=654
+ExecStart={ path=/usr/bin/env ; argv[]=/usr/bin/env bash /opt/recorder_v2/run_recorder_100ms.sh ; ignore_errors=no ; start_time=[Tue 2026-09-15 15:15:24 UTC] ; stop_time=[n/a] ; pid=654 ; code=(null) ; status=0/0 }
+ControlGroup=/system.slice/recorder_v2.service
+KillMode=control-group
+KillSignal=2
+ActiveState=active
+SubState=running
+FragmentPath=/etc/systemd/system/recorder_v2.service
+DropInPaths=/etc/systemd/system/recorder_v2.service.d/override.conf
+--- sidecar ---
+MainPID=656
+ActiveState=active
+SubState=running
+FragmentPath=/etc/systemd/system/trades_sidecar.service
+DropInPaths=
+
+### disk (need >=2GiB)
+  Filesystem      Size  Used Avail Use% Mounted on
+  /dev/root        48G   38G  9.9G  80% /
+  /dev/root        48G   38G  9.9G  80% /
+  /dev/root        48G   38G  9.9G  80% /
+  avail_bytes_root=10566987776
+
+### Drive sync configuration
+  15 0 * * * /home/ubuntu/.config/gdrive/sync_recorder.sh
+  15 4,10,16,22 * * * /home/ubuntu/.config/gdrive/sync_intraday.sh
+  30 1 * * * /home/ubuntu/.config/gdrive/prune_csv.sh
+
+### required tooling
+  sudo -n: OK
+  cgroup: cgroup2fs (need cgroup2fs)
+  websocket import: OK 1.9.0
+  bash: /usr/bin/bash
+  flock: /usr/bin/flock
+  systemctl: /usr/bin/systemctl
+  journalctl: /usr/bin/journalctl
+  systemd-analyze: /usr/bin/systemd-analyze
+
+### syntax checks
+  bash -n onbox_unit_tests.sh: OK(0)
+  py_compile: OK(0)
