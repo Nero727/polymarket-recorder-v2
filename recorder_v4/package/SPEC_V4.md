@@ -382,6 +382,23 @@ completion → one launch, the late start refused. cgroup_drained (5): populated
 STOP; removed + unit dead → drained; removed + unit still running → timeout STOP; wrong cgroup path → STOP. Not covered: real systemd/cgroup behaviour, the sandbox, and the real
 network transfer, which only the box run shows.
 
+## Revision 6f: memory lifetime fixes (QMS #108 A; built directly, focused review afterwards)
+
+Production (session 1791637022_2d18ab6e, 2026-10-10) showed the recorder's anonymous memory growing from 26 to
+145 MB in about 4 hours. The rate was about 30 MB/h, slowing to about 19 MB/h. Astra's #108 ranked the candidates
+in the source. This revision fixes the two narrow ones Astra cleared for building directly, and changes no
+schema, accounting or durability rule. Only the poller status gains two diagnostic fields; see the second row.
+
+| Item | Change | Evidence |
+|---|---|---|
+| Poller retention (candidate 1) | `book_poller.BookPoller` kept every reaped market's record, its series, and its references to the WS connection objects (with their book state) for the life of the process. `_retire_finished()` now runs at the end of every scheduler tick. It releases a market only when (a) it was unregistered, (b) no logical poll of it is open (queued or in flight), (c) no trigger of it is pending, `window_end` included, and (d) none of its attached connections reports a running thread (`alive_threads()`); an error in that check keeps the market. A released id stays in `_retired_cids`, so a re-registration is ignored exactly as before. Only memory is released: no record is added, removed or changed. | `test_poller_releases_finished_markets_only_when_nothing_can_still_use_them`: 24 markets; nothing released before unregister or while threads run; all 24 released afterwards; re-register ignored; 48 `series_end` records unchanged; the ledger closes. `test_poller_keeps_a_market_with_an_open_poll_or_a_pending_window_end`. Both fail on revision 6e and pass here. |
+| Poller status | `status()` adds `markets_held` and `markets_released`. These are diagnostic fields in the ctrl heartbeat's `book_poller` object; no consumer reads them as a gate. | Seen in the heartbeat. |
+| Chunk hash (candidate 3) | `RawSink._finalise` computed `gz_sha256` from `gz.read_bytes()`, holding a whole compressed chunk in memory. It now reads 1 MB blocks. The digest is identical. | `test_finalised_chunk_gz_sha256_is_the_file_digest` (passes on both revisions: the digest must not change). |
+
+Not in this revision: the durability trackers, registry history and outcome entries (candidates 2, 4 and 5). They
+are deliberate state, and the read-only on-box diagnosis (`production/memdiag.py`) should show whether any of them
+grows. 111 tests pass (108 + 3).
+
 ## Not in this build
 
 - A full-depth derived row per delta; an all-market chain ingestion service; FIFO, cancel or replace classifiers;

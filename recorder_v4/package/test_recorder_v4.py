@@ -2423,3 +2423,92 @@ def test_unit_info_fails_closed(tmp_path):                                      
     broken = {**good, "ExecStart": "garbage"}
     assert any("not parseable" in p for p in rt.unit_info_problems(broken, [], rt.sanitise_unit(broken, [])))
     assert rt.unit_info_problems({**good, "_rc": 4}, [], info)[0] == "systemctl show failed"
+
+
+# =========================================================================== QMS #108 A: memory lifetime
+class _ThreadFeed:
+    """A WS connection stand-in whose threads can be marked ended (alive_threads(), as the real PM feed)."""
+
+    def __init__(self, name):
+        self.name, self.epoch, self.connected, self._first_book_m, self.alive = name, 1, True, {}, True
+
+    def alive_threads(self):
+        return ["recv"] if self.alive else []
+
+
+def _mkt_n(i, end_in):
+    return {"condition_id": "0x%064x" % (i + 1), "slug": f"s{i}", "window_ts": int(time.time()),
+            "end_ts": time.time() + end_in, "up_token": f"u{i}", "dn_token": f"d{i}", "span_min": 15}
+
+
+def _wait(cond, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if cond():
+            return True
+        time.sleep(0.02)
+    return cond()
+
+
+def test_poller_releases_finished_markets_only_when_nothing_can_still_use_them():   # QMS #108 A
+    p, put = _poller(lambda url, timeout: _obs(body=_book_body(asset=url.split("=")[1])), period_s=60.0)
+    p.start()
+    feeds = {}
+    for i in range(24):
+        m = _mkt_n(i, end_in=0.15)
+        feeds[m["condition_id"]] = f = _ThreadFeed(f"PM:{m['slug']}")
+        p.register(m)
+        p.attach(m["condition_id"], f)
+    assert _wait(lambda: p.status()["open_polls"] == 0 and p.status()["triggers_waiting"] == 0)
+    assert p.status()["markets_held"] == 24                       # not yet unregistered: nothing is released
+    for cid in feeds:
+        p.unregister(cid)
+    time.sleep(0.2)
+    assert p.status()["markets_held"] == 24                       # their connections' threads still run
+    for f in feeds.values():
+        f.alive = False
+    assert _wait(lambda: p.status()["markets_held"] == 0)
+    assert not p._series and not p._markets and p.status()["markets_released"] == 24
+    starts = len(put.polls("series_start"))
+    p.register(_mkt_n(0, end_in=0.15))                           # a released market is never registered twice
+    assert len(put.polls("series_start")) == starts == 48
+    assert p.stop() and p.closes()
+    summ = [r[4] for r in put.recs if r[3] == "poll_summary"][0]
+    assert summ["closes"] and summ["pending"] == 0
+    ends = put.polls("series_end")
+    assert len(ends) == 48 and all(e["reason"] == "unregistered" for e in ends)   # evidence unchanged by release
+
+
+def test_poller_keeps_a_market_with_an_open_poll_or_a_pending_window_end():         # QMS #108 A
+    gate = threading.Event()
+    p, put = _poller(lambda url, timeout: (gate.wait(3), _obs(body=_book_body(asset=url.split("=")[1])))[1],
+                     period_s=60.0, workers=1)
+    p.start()
+    a, b = _mkt_n(1, end_in=0.1), _mkt_n(2, end_in=30.0)
+    for m in (a, b):
+        f = _ThreadFeed("PM:" + m["slug"])
+        f.alive = False
+        p.register(m)
+        p.attach(m["condition_id"], f)
+    time.sleep(0.3)
+    p.unregister(a["condition_id"])
+    p.unregister(b["condition_id"])
+    time.sleep(0.3)
+    assert a["condition_id"] in p._markets                       # its polls wait behind the blocked worker
+    assert b["condition_id"] in p._markets                       # its window_end trigger is still due
+    gate.set()
+    assert _wait(lambda: a["condition_id"] not in p._markets)
+    assert b["condition_id"] in p._markets
+    assert p.stop() and p.closes()
+
+
+def test_finalised_chunk_gz_sha256_is_the_file_digest(tmp_path):                    # QMS #108 A (streamed hash)
+    s = sink_at(tmp_path, chunk_max_bytes=3_000)
+    for i in range(300):
+        s.put("pm", "PM:x", 1, "msg", '{"i":%d,"pad":"%s"}' % (i, "x" * 40))
+    st = s.close()
+    mans = sorted(s.dir.glob("pm_*.manifest.json"))
+    assert len(mans) > 3 and s.clean(st)
+    for mp in mans:
+        m = json.loads(mp.read_text())
+        assert m["gz_sha256"] == hashlib.sha256((s.dir / m["gz"]).read_bytes()).hexdigest()

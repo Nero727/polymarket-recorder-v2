@@ -203,6 +203,7 @@ class BookPoller:
         self._jobs: dict[int, dict] = {}              # open logical polls (queued or in flight)
         self._inflight_assets: set = set()
         self._deferred_until: dict[str, int] = {}     # asset -> monotonic_ns (Retry-After)
+        self._retired_cids: set = set()               # QMS #108 A: finished markets released from memory (ids only)
         self._work: queue.Queue = queue.Queue()
         self._idle = workers
         self.ledger = {"created": 0, "coalesced": 0, "refused": 0, **{s: 0 for s in TERMINAL_STATES},
@@ -241,7 +242,7 @@ class BookPoller:
         cid = mkt["condition_id"]
         now_w, now_m = time.time(), time.monotonic_ns()
         with self._lock:
-            if cid in self._markets:
+            if cid in self._markets or cid in self._retired_cids:      # a released market stays registered-once
                 return
             end_m = now_m + int((float(mkt["end_ts"]) - now_w) * 1e9)
             self._markets[cid] = {"mkt": mkt, "feeds": [], "end_m": end_m}
@@ -281,6 +282,7 @@ class BookPoller:
             m = self._markets.get(cid)
             if m is None:
                 return
+            m["unregistered"] = True
             for key, s in self._series.items():
                 if key[0] == cid and s["active"]:
                     self._make_periodic(key[0], key[1], now_m)     # rev6b (QMS #104 P2a): every slot due by the
@@ -383,6 +385,30 @@ class BookPoller:
                 self._idle -= 1
                 self.ledger["attempts_started"] += 1
                 self._work.put((job, self._epochs(job["cid"])))
+            self._retire_finished()
+
+    def _retire_finished(self) -> None:
+        """QMS #108 A (caller holds _lock): release the in-memory state of a market that can no longer produce or
+        finish a poll -- unregistered (series ended), no open logical poll (queued or in flight), no pending trigger
+        (window_end included) and none of its attached WS connections has a running thread (so no late reconnect
+        can refer to it).  Without this, every reaped market kept its series, its record and the references to its
+        WS connection objects (with their book state) for the life of the process.  Only memory is released: the
+        recorded evidence, the ledger and the poll accounting are unchanged; any doubt keeps the market."""
+        for cid, m in list(self._markets.items()):
+            if not m.get("unregistered"):
+                continue
+            if any(j["cid"] == cid for j in self._jobs.values()) or any(t["cid"] == cid for t in self._triggers):
+                continue
+            try:
+                if any(f.alive_threads() for f in m["feeds"]):
+                    continue
+            except Exception:  # noqa: BLE001  (a connection that cannot report its threads is kept)
+                continue
+            for asset in (str(m["mkt"]["up_token"]), str(m["mkt"]["dn_token"])):
+                self._series.pop((cid, asset), None)
+                self._deferred_until.pop(asset, None)
+            del self._markets[cid]
+            self._retired_cids.add(cid)
 
     # ------------------------------------------------------------------ HTTP workers
     def _worker(self) -> None:
@@ -456,7 +482,8 @@ class BookPoller:
         with self._lock:
             return {"ledger": dict(self.ledger), "open_polls": len(self._jobs), "triggers_waiting": len(self._triggers),
                     "series_active": sum(1 for s in self._series.values() if s["active"]),
-                    "inflight": len(self._inflight_assets), "idle_workers": self._idle}
+                    "inflight": len(self._inflight_assets), "idle_workers": self._idle,
+                    "markets_held": len(self._markets), "markets_released": len(self._retired_cids)}   # QMS #108 A
 
     def closes(self, led: Optional[dict] = None, pending: int = 0) -> bool:
         """Logical polls: created == coalesced + terminal + pending (refused polls are never created as jobs, so

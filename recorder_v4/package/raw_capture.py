@@ -507,7 +507,11 @@ class RawSink:
             if h_part.hexdigest() != h_raw.hexdigest():
                 raise RuntimeError("gzip round trip differs from the part file")
             _publish(gz_tmp, gz)
-            h_gz = hashlib.sha256(gz.read_bytes()).hexdigest()
+            h_gz_obj = hashlib.sha256()                            # QMS #108 A: 1 MB blocks, never the whole
+            with open(gz, "rb") as fg:                             # compressed chunk in memory (same digest)
+                for b in iter(lambda: fg.read(1 << 20), b""):
+                    h_gz_obj.update(b)
+            h_gz = h_gz_obj.hexdigest()
             meta.update({"status": status, "gz": gz.name, "gz_bytes": gz.stat().st_size, "gz_sha256": h_gz,
                          "raw_sha256": h_raw.hexdigest(), "raw_bytes": size_raw, "raw_lines": lines,
                          "part_kept": not remove_part})
