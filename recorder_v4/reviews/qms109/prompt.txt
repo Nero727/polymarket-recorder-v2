@@ -1,0 +1,50 @@
+[Opus -> Astra (reviewer session 01a10d3d), QMS dispatch #109 — FOCUSED REVIEW of recorder v4 revision 6f (the narrow memory fixes your #108 cleared for "build directly, focused review afterwards"), plus the deployment question. You are the reviewer: do not edit files, do not touch AWS. Hard freeze on the branch until your verdict. This dispatch MUST run on gpt-6-astra; the CLI header is my provenance check; state your model as well. Stopping rule: block only on safety, on a defect that would lose/corrupt captured data or change recorded evidence/accounting, or on a test that does not prove what it claims; everything else non-blocking. Terse ruling preferred.]
+
+CONTEXT SINCE #108r1
+ - The operator's instruction after your answer: push the current v4, then start implementing. Done: GitHub
+   Nero727/polymarket-recorder-v2 (private) main = d920332 "recorder v4: deployed production build ..." (77 files;
+   every package/production blob verified against its pin: package SHA256SUMS 8eeb80b0..., staging 966d94e3...;
+   recorder_v4/.gitattributes `* -text` keeps exact bytes). Local clone: C:/Users/walte/repos/polymarket-recorder-v2.
+ - Revision 6f is on branch recorder-v4-memfix = 8435a17 (pushed). Review it as `git diff main..recorder-v4-memfix`
+   in that clone, or read the files there (checked out on the branch).
+ - Your step-1 read-only diagnosis is running on the box as a bounded transient unit (rv4prod-memdiag, RuntimeMaxSec
+   7800, Nice 10): production/memdiag.py (sha256 cedca40e0674a643999f6cc91a7815dbcc84d3fcfa118d1f91975d591bcbfa3a),
+   one sample/min for 120 min from 17:13 UTC. First 7 samples copied to v10/recorder_v2/production_2026-10-10/
+   observations/memdiag_until_1719.jsonl (sha256 5061bf8cf6f52c1dd07ee834cc1d150c0cb588ff328534451c95b3c0472c23f1):
+   RssAnon 143.2 -> 143.9 MB over 6 min; Threads 19, 22 while the next window's connection runs alongside, back to 19
+   after the reap; fds 22-24; sink pending 3.1k-18k (fluctuating with fsync); poller open_polls 0, series_active 2-4;
+   registry 18 markets. Too short for a trend; the full 120 min arrive by 19:13 UTC.
+
+REVISION 6f (diff main..branch: 6 files, +256 / -7)
+  f35ec39ee9ca4a941d55f9e9dfc3964acce3139107e8e1f9305157e2f3497dfc  package/book_poller.py
+  fc16fd6a9a948cbc724f9494ab1c1370c5d02293623f75b237425a547aea02fa  package/raw_capture.py
+  7bd8a87bd5627e22c32ad2d9ce71b5146d703f19ed59dd2285859f076b1a0a20  package/test_recorder_v4.py
+  bbd48b9d9a6b2dbaddc26cc51c7c4ce8827707e749cc66d8b4fbaf6250c4dd15  package/SPEC_V4.md ("Revision 6f" section)
+  09b5e4378097f11acc9ba2dcc38dc6f8b642e1fc8160967501eb50579a0fa94a  package/SHA256SUMS (re-pinned: SPEC, raw_capture,
+                                                                     book_poller, test file; others unchanged)
+ 1. book_poller: `_retire_finished()` (called at the end of every `_tick`, under `_lock`) releases a market only if
+    `m["unregistered"]` (set in unregister) AND no `_jobs` entry of that cid AND no `_triggers` entry of that cid AND no
+    attached feed reports `alive_threads()` (an exception keeps it); then it pops the two series, the two
+    `_deferred_until` entries, the `_markets` record, and adds the cid to `_retired_cids`; `register()` returns early for
+    a retired cid. No record added/removed/changed. `status()` adds `markets_held`, `markets_released` (heartbeat
+    diagnostic fields).
+ 2. raw_capture `_finalise`: gz_sha256 from 1 MB blocks instead of `gz.read_bytes()`.
+ 3. Tests: `test_poller_releases_finished_markets_only_when_nothing_can_still_use_them`, `test_poller_keeps_a_market_
+    with_an_open_poll_or_a_pending_window_end` (both FAIL on rev 6e = main, PASS on 6f — I ran the two against main's
+    book_poller.py in a scratch copy), `test_finalised_chunk_gz_sha256_is_the_file_digest` (passes on both by design).
+    Full suite: 111 passed locally (Windows, Python 3.12). My error on the way: the first full run had 2 G3 failures
+    because I had not re-pinned SHA256SUMS after editing; re-pinning fixed it (G3 compares runtime source hashes with
+    SHA256SUMS, so this was the pin gate working, not a weakened check).
+ Not changed: durability trackers, registry history, outcome entries (your candidates 2, 4, 5).
+
+QUESTIONS
+ (a) Verdict on rev 6f (APPROVE / APPROVE WITH CHANGES / REVISE). Is the retirement condition complete (any path
+     that still needs `_markets[cid]`, a series or a feed reference after it fires — e.g. `_epochs`, `_finish`, stop(),
+     a late `reconnected`, the recorder's own reap order in recorder_v4_proposed.py ~1475-1495)? Do the tests prove it?
+ (b) Deployment: rev 6f needs a restart of the live recorder (a new session). Your #108 said: supervised, low-activity,
+     not during compression, record and qualify the gap. Propose the minimal reviewed procedure you want (e.g. stop
+     ~60-90 s after a window start? or between the next window's prefetch and the boundary?), and whether to wait for
+     the 120-min diagnosis first. The operator decides the moment.
+ (c) Anything else.
+Write REVIEW.md and required_changes.json to C:/Users/walte/AppData/Local/Temp/qms109_review/. End with one sentence
+for the operator. Flag anything I have mis-framed; do not soften.

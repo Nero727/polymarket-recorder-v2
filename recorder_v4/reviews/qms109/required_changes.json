@@ -1,0 +1,72 @@
+{
+  "qms": "109",
+  "model": "gpt-6-astra",
+  "verdict": "APPROVE",
+  "reviewed_commit": "8435a179cd851f07a25e3901d23b8098dbe6aed6",
+  "baseline_commit": "d9203325f3da6772c9541814c6adeeeb6b75c778",
+  "package_manifest_sha256": "09b5e4378097f11acc9ba2dcc38dc6f8b642e1fc8160967501eb50579a0fa94a",
+  "blocking_findings": [],
+  "required_changes": [],
+  "exact_replacements": [],
+  "validation": {
+    "pins_verified": 16,
+    "generator_edits": 43,
+    "generator_byte_identical": true,
+    "pytest_passed": 111,
+    "pytest_seconds": 59.61,
+    "independent_old_new_poll_records_equal": [19, 28],
+    "independent_ledgers_equal": true,
+    "feed_weakrefs_after_gc_baseline_revised": [2, 0],
+    "multi_block_gzip_bytes": 3987273,
+    "multi_block_digest_equal": true,
+    "scope_limit": "Local Windows scratch-copy tests and deterministic simulations; no AWS or reviewed-source edits."
+  },
+  "deployment_requirements": [
+    {
+      "id": "E1",
+      "requirement": "Prefer completing the 120-minute diagnosis while fresh health is healthy; preserve it as baseline. Do not delay intervention if memory margin or pressure/failure signals make waiting unsafe."
+    },
+    {
+      "id": "E2",
+      "requirement": "Pre-stage and verify the entire pinned package, old installed pins and rollback copies. Keep runtime sources unchanged until the old process has finished its final manifest. Retain unit/sandbox/cap/watchdog/credentials/sidecar/sync."
+    },
+    {
+      "id": "E3",
+      "requirement": "Select an observed lull about 90-180 seconds after a window starts, after the prior reap and away from rotation/finalization. Avoid the next prefetch/boundary. Recheck fresh health, baseline services and at least 5 GB free. Record the intervention identity and timing."
+    },
+    {
+      "id": "E4",
+      "requirement": "Explicitly stop recorder_v4 only; retain watchdog. Require quiescence, normal exit, old clean=true, closed accounting and completed chunks before normal upgrade. A timeout/kill/unclean close requires incident/recovery handling; do not label it a clean update."
+    },
+    {
+      "id": "E5",
+      "requirement": "While stopped atomically replace the four changed package files and then SHA256SUMS; verify all 16 installed pins. Keep .venv and ownership/modes. Start once without rerunning first-install/start scripts. Verify new session and four runtime-source hashes. Roll back code only after stopping/quiescence; preserve captures and current persistent ledgers."
+    },
+    {
+      "id": "E6",
+      "requirement": "Check prompt recovery, two transitions, hourly rotations and 24-hour memory behavior. Verify held/released poller counts and loss/error accounting. Record per-feed event bounds and trustworthy-book recovery; qualify all affected windows across the restart."
+    }
+  ],
+  "non_blocking": [
+    {
+      "id": "N1",
+      "file": "package/test_recorder_v4.py:2441-2500",
+      "finding": "New retirement fixtures use _book_body's default condition ID rather than _mkt_n's. They prove terminal retry/failure retention paths, not identity-valid successful HTTP completion. Reviewer independent comparisons supply successful-response, retry, callback and weakref coverage; make fixture intent explicit in later maintenance."
+    },
+    {
+      "id": "N2",
+      "file": "package/book_poller.py:206",
+      "finding": "Retired IDs remain as small tombstones; persistent registry/outcome/durability structures are unchanged. Total production RSS boundedness and live memory attribution remain unproved."
+    },
+    {
+      "id": "N3",
+      "file": "observations/memdiag_until_1719.jsonl",
+      "finding": "RssAnon is 146.665472 to 147.382272 decimal MB (139.871094 to 140.554688 MiB), rather than 143.2 to 143.9 MB. Seven samples cover 360 seconds and do not establish a sustained trend."
+    },
+    {
+      "id": "N4",
+      "file": "package/SPEC_V4.md:385",
+      "finding": "Poll observations and accounting are preserved; heartbeat diagnostics and source/build hashes intentionally change. Do not interpret 'no record changed' as literal byte-identical sessions."
+    }
+  ]
+}
