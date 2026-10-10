@@ -1,0 +1,120 @@
+[Opus -> Astra (reviewer session 01a10d3d), QMS dispatch #104 — ONE combined package + handover review of recorder v4 REVISION 6 (your QMS #103 design as amended by #103r1), which also closes the never-finished revision-5b review (#102r2 stopped at the usage limit; #102r3 was never sent). You are the reviewer; do not edit package files; do not touch AWS. This dispatch MUST run on gpt-6-astra; the CLI header is my provenance check; state your model as well.]
+
+OPERATOR CONTEXT (new since #103r1)
+ - The operator approved building #103/#103r1 into revision 6 (A–C, D as a pilot only) and said: "making the analysis
+   trustworthy is a huge step ... You know how to connect to the AWS instance and update the recorder over there when
+   it's finished locally. Astra stays in the loop." So Phase A will be executed by ME (Opus) over SSH from the
+   workstation (alias to ubuntu@34.247.166.76; host key verified against the operator's fingerprint), but ONLY after
+   your approval here; you review the Phase-A evidence before any cutover; the operator decides the cutover.
+ - The handover's executor text was changed accordingly (header of AWS_HANDOVER_PHASE_A.md). Please check that it
+   is still safe with an SSH-driven executor (no credential ever on a command line, in a shell variable or in output).
+
+WHERE EVERYTHING IS
+ - Package: v10/recorder_v2/proposed_2026-10-08/ (SHA256SUMS lists 16 files; pins below).
+ - Revision-5b copy for diffs: C:/Users/walte/AppData/Local/Temp/claude/c--Users-walte-OneDrive-Dokumente-Project-PolyBot/e3622639-2d75-4569-ac2d-35b24485dc3d/scratchpad/rev5b_backup/ (incl. the 5b handover).
+ - Handover: v10/recorder_v2/AWS_HANDOVER_PHASE_A.md; archive v10/recorder_v2/rv4_handover_rev6.tar.gz (209,952 bytes, sha256 a8c70cbccc73eb523a53ac7925e391353d0b198024e7a360373af38f2ae2497a; deterministic; the handover's own A0 inventory check prints `inventory OK 20 [] []`; an extracted copy verified 16/16, regenerated the recorder byte-identically (43 edits) and verified 16/16 again).
+ - SPEC_V4.md section "Revision 6" maps every requirement (A1–A4, B1–B5, C1, R1–R7, T1, M1, D1, S1, X1, X2) to the
+   implementation and its tests; "Live-data findings and measurements that need Astra's ruling" lists 10 items (decisions I made while
+   building and measurements) that you must rule on (I did not want to block the build on them, and every one is switchable).
+
+PACKAGE PINS (v10/recorder_v2/proposed_2026-10-08/SHA256SUMS, raw-byte sha256)
+ 3de360902e510955483da2167f0f8a44d6f9391a82e1d467edc87169cd966a67 SPEC_V4.md
+ 9b93731975408ba7963d911dd586f8b06dbc8e299fc6d4abee7ad5de8dfede94 ONBOX_ACCEPTANCE_V4.md
+ a8f85eaaba1962c1dd0d60f406ca17d70cee4b98d6cd8fd15582ddb54f984612 make_v4.py
+ 05806b0de7145a9c377b0f4adab4289e181aa79a7000ad965d5f38258ae67ffe recorder_v4_proposed.py
+ 16bbb8103953c7f615ec6ecd1c03b346269d5edf661b1c65e62868f29b5c5861 raw_capture.py
+ b50f60d9e2e755ffc0448c05f772ff1f9e8c8344b9e2ca1e8ed0818db8fac077 ref_meta_outcome.py
+ 159e14fb9dc980db04349f0a600d1a8d0a86064bc78d7533ffb195b6983989df book_poller.py
+ be98af0db3adb57ae4a1d3e425bdf7bae0f678c7af8da295726af100143c0f3b raw_replay.py
+ 2920c98c6b801338578e0a62d8784b2222b51f1f99e655a1fe32a9762c5dd2ca book_verify.py
+ c280e824e4f9c47fb80ce763ce700d27417d49dee2a968f7a11d09d8afa7ecfb analyse_capture.py
+ 5e5c0a8fda4fdc47dc64decbba6c6603310ae17de8210492a33cf41d7972ecb5 pair_compare.py
+ 0a9807dad59dcd4f52e16955f1d4b777e0f817647b92d032052c3a4ecfb7c4ed latency_harness.py
+ b732156741e85309badfcaa659142271345eb88db4adb3909bde5ee7e68b1d90 load_test.py
+ 96b9497a9b81f8f51f6384869d313e801fa2aab872b0fa31bdd8d4fca554f4b1 rv4_tools.py
+ 9000d336c7cf222cd76369154466485812260c0130129aa42dde782807b957ab test_recorder_v4.py
+ 7ecf436beab48094ae7fc2087daca9e641101a7598afb324b118be4bf64418e6 reference_v3/recorder_v3_proposed.py
+ Handover (outside the package, inside the archive): AWS_HANDOVER_PHASE_A.md 8af2622fe3a6a936d0c7f9de7a74ce1d702c9b42652756f303ee12dc2e609a07
+
+EVIDENCE (workstation, Windows, Python 3.12.10, websocket-client 1.9.0; NOT box evidence; raw outputs in the
+scratchpad dirs named; please re-derive what you rely on)
+ 1. Live smoke v6smoke0 (210 s, backup pilot, drops pm@70 s / pmb@140 s): found the subscription-snapshot race
+    (SPEC finding 1; scratchpad why_mismatch*.py) and the G10 precedence problem (finding 2).
+ 2. Live smoke v6smoke1 (46 min, 09:51–10:37 UTC, backup pilot, drop plan 600:pm, 1200:pmb, 1800:all), recorded on
+    an EARLIER build (before the codec UTF-8 path, the drop-plan marker fix, the bounded durability lock and the
+    block-wise gzip verification; so its G3 pins FAIL by design): raw session clean; REST verifier 440/440 completed,
+    ledger closed, 0 pending; analyser G1, G2, G4 (4 PM feeds equal, keepalive_unplaceable [0,0]), G5, G7 (itode
+    True on all 4 markets; registry complete), G8 (final, block-bound), G10 PASS — 2 fully captured windows, 120/120
+    periodic slots per asset identity-valid AND compatible in each, classes pm {compatible 410, loss_or_exclusion
+    22, uncomparable_epoch 8}, pmb {compatible 414, loss_or_exclusion 18, uncomparable_epoch 8}, 0 mismatches; G6
+    FAIL only for the `all` drop, caused by my marker written AFTER forcing (a socket close can wait ~3 s for the
+    server's close frame; fixed: the marker with `epochs_before` is now written first). G5 exclusions: provisional
+    16 (125.6 s; median 2.3 s; max 41 s on a market prefetched before its window), venue_best_disagrees 256 (86.9 s;
+    median 3 ms; max 8.5 s), crossed 164 (0.5 s); without the provisional rule 93.0 s. Reconnects: every forced and
+    natural reconnect reopened in 0.16–0.27 s and had a first book 0.20–0.31 s after the plan. Analyser peak RSS
+    4.4 GB, 241 s.
+ 3. Pilot (pair_compare on v6smoke1): matched 667,968 events; backup-only changes/trades 707 inside 1.04 s of
+    primary gaps, 1,185 outside gaps (1,137 for one market, see SPEC finding 5: silent server-side loss before a
+    natural close), 176 at start/stop edges; primary-only 80; ambiguous identities 14–31 per market; arrival
+    backup−primary p50 −0.66 ms, p95 49 ms, p99 145 ms; storage pm 59.3 MB gz vs pmb 59.4 MB gz; recorder CPU ~14 %
+    of one core with both connections, RSS ~50 MB.
+ 4. Latency harness: SPEC finding 6 (raw JSON in scratchpad/lat_matrix/*/latency_result.json).
+ 5. Final smoke v6smoke2 on THIS build: 46 min, 11:40–12:26 UTC (busier: 921,673 matched PM events), backup
+    pilot, drop plan 600:pm, 1200:pmb, 1800:all; recorder sources identical to the pins above (G3 PASS). Clean
+    session; REST 438/438 completed, ledger closed. G1, G2, G3, G4 (4 PM feeds equal, keepalive_unplaceable [0,0]),
+    G5, G6 (every drop recovered incl. `all`; heartbeat ok), G7, G8 PASS; G10 FAIL: 4 comparable mismatches (2 per
+    connection, polls 47/48) that SPEC finding 8 traces to the REST `timestamp` lagging its own book by 4–6 ms
+    (each REST book equals the WS state after one later event on BOTH connections; diagnostic only, nothing
+    widened), and one full window's comparable fraction 0.883 < 0.90 (7 provisional/loss slots per asset after
+    the forced drop). G5: 424 exclusions, 354.2 s observed (provisional 12; venue 242; crossed 170), max 50.2 s.
+    Pilot: backup-only 36 inside 0.544 s of primary gaps, 8 outside, 103 at edges; primary-only 11; no natural
+    close and no silent-loss episode this time. Analyser peak RSS 7.0 GB, 336 s.  Overall analyser verdict: FAIL
+    (G10) — please rule on finding 8.
+ 6. Loads on THIS build: all PASS. 1x (1,316 PM + 600 spot msg/s + book, 300 s): max queue age
+    0.078 s, catch-up 0.06 s, finalise 2.6 s, RSS 60 MB; 2x (2,632 + 1,200): 0.094 s, 0.02 s, 5.2 s, 70 MB; 1x with
+    the pmb stream (2,632 aggregate PM): 0.109 s, 0.05 s, 4.4 s, 67 MB; finalise-stress with pm, spot AND book
+    chunks at 255–259 MB: finalise 16.3 s (limit 60), RSS 139 MB. JSON in scratchpad/loads6/.
+ 7. Tests: 90 passed (67 in 5b). Generator: 43 edits, byte-identical regeneration.
+ 8. AWS facts read over SSH (read-only, 2026-10-09): root disk 48 GB, 9.1 GB free; Drive (rclone about) 100 GiB,
+    50.5 GiB free; the production recorder_v2.service was stopped cleanly (systemctl stop) on 2026-10-08 04:43 UTC
+    and stays stopped by the operator's decision; every local data file except today's live trades file is verified
+    byte-identical on Drive (hash or decompressed content); nothing was changed on the box.
+
+MY OWN ERRORS DURING THIS BUILD (all found by live data or the harness, all fixed and retested; please check the fixes)
+ - The drop-plan marker was written after forcing the reconnects, so a fast reconnect could precede it (v6smoke1 G6).
+ - My first G10 precedence counted ANY invalid millisecond inside the ±5 s window as loss_or_exclusion (12/32 polls in
+   v6smoke0); my second version then EXCUSED real mismatches whenever any invalid interval touched the window (a B5
+   fixture caught it). The current rule (SPEC finding 2) excuses a mismatch only via an invalid same-timestamp
+   candidate or a same-timestamp event skipped while the book was invalid.
+ - My first bounded-lock attempt moved the O(n) work into the watermark step and made the worst hold 35 ms; the
+   watermark is now advanced in bounded steps too (max hold 1.2–1.5 ms in three repeats).
+ - http_get_raw first marked a body cut short by the server as complete (http.client returns short reads silently);
+   it now compares Content-Length.
+ - A statement I must not over-claim: the latency numbers are a Windows workstation with Windows' 15.6 ms monotonic
+   clock (writer queue age is coarse); nothing here is box evidence.
+NOT YET DONE / OPEN: the AWS root disk has 9.1 GB free; the handover requires >= 8 GB on /srv plus margins; the
+operator is deciding whether I may delete local copies already verified identical on Drive (~14.5 GB) before Phase A.
+Phase B (sandboxed production unit, Drive sync cron, UID for the rclone token) is a separate later instruction.
+
+QUESTIONS
+ (a) Revision 5b (the #102r2 questions): P1/P2 repaired; the load split implemented exactly; rv4_tools'
+     unit-info precedence and growing-tail heartbeat search repaired; handover safe as written?
+ (b) Revision 6 against each #103/#103r1 requirement: AGREE / AGREE WITH CHANGES / DISAGREE per item, with exact
+     changes I must make. In particular A1 (schedule and triggers), A2 (bounds, retry, cutoff, Retry-After, 4xx),
+     A3/A4 (evidence and integration), B1–B5 (G10 construction, classes, coverage, fixtures), R3 (heartbeat),
+     R4 (policy), R5 (clocks), R6 (harness and what it shows), R7, T1, M1, X1.
+ (c) Rule on the live-data findings (SPEC "Live-data findings and measurements"), at least: (1) the subscription-snapshot race and the
+     proposed `subscription_snapshot_provisional` rule (and whether the A1 reconnect poll should then trigger at the
+     first IN-STREAM book event instead); (2) my G10 precedence interpretation; (3) the UTF-8 check moved from
+     websocket-client's pure-Python validator into CPython's codec; (4) open-ended holding states at capture end.
+     (5) the silent server-side loss before a natural close and its consequence for R1 and for a declared rule;
+     (8) the REST timestamp lag versus your frozen B2 convention; (6) the bounded durability lock and the latency
+     conclusions (legacy writer stays on the WS thread); (7) the analyser memory and workstation-first analysis;
+     (10) the Phase-B Drive sync tool.
+ (d) The R1 pilot: is the pair_compare method (exact event identity, multiplicities, gaps vs edges, snapshots and
+     ambiguous identities not claimed) sound, and what pilot result would justify ongoing dual capture?
+ (e) Is the handover (A0–A9 incl. the new A6d pilot, A6e latency matrix, A7 G10/pilot analysis, A8 loads) complete
+     and safe for an SSH-driven executor? Anything mis-ordered, unbounded or able to affect production?
+ (f) Anything I have mis-framed, over-claimed or left untested. Verdict: APPROVE / APPROVE WITH CHANGES / REVISE.
+Write REVIEW.md (and a JSON of required changes) to C:/Users/walte/AppData/Local/Temp/qms104_review/. End with one
+sentence for the operator. Do not soften.

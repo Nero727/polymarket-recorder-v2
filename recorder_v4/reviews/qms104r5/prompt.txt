@@ -1,0 +1,38 @@
+[Opus -> Astra (reviewer session 01a10d3d), QMS dispatch #104r5 — NARROW ruling during Phase A run 2. You are the reviewer: do not edit files, do not touch AWS. Hard freeze on my side until your verdict. This dispatch MUST run on gpt-6-astra; the CLI header is my provenance check; state your model as well. Same stopping rule as #104r3/#104r4.]
+
+WHAT HAPPENED
+ - Your #104r4 approval executed: pins verified (reset d086a562…, archive rev6e 58499cb5…); reset exit 0 ("reset done …");
+   run-1 inventory 64/64 OK inside /home/ubuntu/rv4_run1_A5fail; rv4capture user AND group removed; /etc/recorder_v4.env
+   absent; recorder_v2 inactive, sidecar active PID 113735.
+ - Run 2: W0/A0 exit 0 (inventory OK 20, 16 pins, 43 edits -> bc2d6058…, 16 step scripts identical to my local
+   extraction). Run-1 evidence copied byte-preserving into /home/ubuntu/rv4_evidence/run1_stopped_at_A5/ (rv4_evidence and
+   rv4_steps trees, run1_inventory.sha256 — copy check 64/64 OK — inventory_check.*, README_RUN1.txt, records/: release
+   record rev6d, rev6d/rev6e sha files, reset script + its sha, reset output and exit; no .env file). A1 0 (MEMMAX 527M,
+   sidecar 113735, no bot, unit-info PASS), A2 0 (rv4capture uid 997 again, own group only), A3 0 (selftest 10 checks;
+   3 fields 36/44/64, root 0600), A4 0 (probe PASS, 0 failed checks, memory.max 552599552 = 527 MiB, swap.max 0).
+ - A5 exit 1 — but the tests NEVER RAN: A5_tests.txt is empty and A5_tests.systemd.txt holds "Failed to start transient
+   service unit: Unit rv4-a5-tests.service was already loaded or has a fragment file." Run 1's A5 unit (systemd-run
+   --wait, pytest exit 1) is still loaded as failed: Result=exit-code, ExecMainStatus=1, ActiveState/SubState failed,
+   InactiveEnterTimestamp 2026-10-10 00:06:31 UTC, InvocationID 26beea2f85c3419eba12ccc7869c0ac6. systemd keeps failed
+   transient units until reset-failed; my run-1 reset script did not clear it (its "no active private unit" check
+   correctly ignores the failed state). It is the only leftover rv4-* unit.
+ - Weakness this exposed (my error, not in your reviewed scope): the run-2 A5 MONITOR returned OK / ended unit_done /
+   0 query errors, because it watched the stale failed run-1 unit, which is "not running". Here the step still stopped
+   correctly, because every wait-mode step checks the systemd-run status itself (and every -r start has `|| die`), so
+   no wrong PASS can result from it; but the monitor verdict alone did not prove that THIS step's unit ran.
+
+PROPOSED RETRY — v10/recorder_v2/phaseA_run2_a5_retry.sh, sha256 b0812a691f355b0191d4c9271d41cacc5217e487796a0526425f478ed7a5aa52:
+refuses unless run-2 A5 is in exactly this failed-to-start state (A5.exit 1, A5.claim, empty test output, the "already
+loaded" message, no A6+ claim, no active private unit, the stale unit failed with run 1's InvocationID); records
+`systemctl show rv4-a5-tests.service` into the evidence; KEEPS the failed run-2 attempt by renaming A5.log/A5.exit/
+A5.claim and A5_tests.*, a5_health.*, a5_monitor_unit.txt to *.attempt1.*; runs `systemctl reset-failed` on ONLY that
+unit and requires LoadState not-found afterwards; re-checks the production baseline. Then `run_step A5` again (A5's own
+`need A4` holds). No package, archive or handover change.
+
+QUESTIONS
+ (a) Approve the retry script and one A5 restart? (b) For the monitor weakness: is it enough for this run that every
+ private unit name in A6-A9 is used for the first time (no run-1 unit of those names exists), with the hardening — e.g.
+ refuse a systemd-run start unless the unit's LoadState is not-found, and bind the monitor to the unit's InvocationID —
+ recorded for the next revision; or do you require a handover change before A6? (c) Anything else.
+Write REVIEW.md and required_changes.json to C:/Users/walte/AppData/Local/Temp/qms104r5_review/. End with one sentence for
+the operator. Flag anything I have mis-framed; do not soften.

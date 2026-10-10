@@ -1,0 +1,102 @@
+{
+  "qms": "104r2",
+  "model": "gpt-6-astra",
+  "package_verdict": "REVISE",
+  "handover_verdict": "REVISE",
+  "archive_sha256": "2ba12a3df81da69cf02e636e51c3d8e10ac6e8f9efa1f581da80e816a8cd0723",
+  "changes": [
+    {
+      "id": "F1",
+      "scope": "package",
+      "blocking_for_phase_a": true,
+      "target": "ref_meta_outcome.py MarketRegistry.note_metadata",
+      "old_behavior": "A previously seen body hash returns before updating the latest protocol observation.",
+      "required_replacement": "Deduplicate the body-version catalogue separately from chronological observations. Process every successful identity-valid observation into the latest per-source view, including A -> B -> A and repeated A; update its observed-at time. Retain first-seen version history without making it the latest-observation history.",
+      "evidence": "registry_latest/RESULTS.json; registry_latest/meta_observations.json",
+      "acceptance_check": "A(v1,itode=true)@1, B(v2,omitted itode)@2, A@3 must end at v1,itode=true,as_of=3. Repeated A@4 advances as_of. Rebuild the new smoke registry from its pinned meta records: the two sources for the second market must end at their latest response times."
+    },
+    {
+      "id": "F2",
+      "scope": "package",
+      "blocking_for_phase_a": true,
+      "target": "pair_compare.py _gaps / complete_nominal_windows / meaning",
+      "old_behavior": "Any error starts a supposed disconnect; full-window totals include prefetch and linger events of markets with full coverage.",
+      "required_replacement": "Use explicit disconnect/forced-close evidence for recorded gaps; a non-disconnecting diagnostic is not such evidence. Do not assert that outside a recorded gap means connected or complete. For nominal-window totals, restrict events and gap exposure to the declared [window_ts,end_ts) interval, with a documented clock mapping. Alternatively retain existing market-capture totals under an unambiguous new name and withdraw the claim that those totals are within the nominal windows; show prefetch/linger separately. Keep ambiguous excess excluded.",
+      "evidence": "remaining_results.json; remaining2/nonclosing_error/; remaining2/nominal_window/",
+      "acceptance_check": "Error at 2, primary data at 5 and 8, close at 10, next payload at 11: the recorded gap is not [2,11]. A backup-only event at 950 must not enter the nominal [1000,1900) count. Reissue the same-smoke pair reports under the corrected definitions; no new capture selection."
+    },
+    {
+      "id": "F3",
+      "scope": "handover",
+      "blocking_for_phase_a": true,
+      "target": "AWS_HANDOVER_PHASE_A.md A7/A9 canary scan scopes",
+      "old_behavior": "The canary scan includes A6canary.sh, which deliberately contains all three public canary values; A9 also archives that script.",
+      "required_replacement": "Separate pinned canary seed material from generated capture/log evidence. The real-credential scan still covers every exported artifact. For the dummy-canary scan only, permit exactly the immutable seed source after verifying its expected byte hash, or omit that source from the runtime-evidence export and provide its already-pinned handover reference. Do not exempt a directory, logs, stdout/stderr, raw payloads or arbitrary files merely because their names match. Report the explicit seed exception separately from zero runtime leaks. Apply the same rule inside the final archive.",
+      "evidence": "check_results.json: A7_canary_scan_of_pinned_steps and A9_canary_scan_of_pinned_steps_archive; checks/rv4_steps/A6canary.sh; checks/steps_evidence.tgz",
+      "acceptance_check": "Run the real A0 step extractor, include all resulting scripts and logs in the dry-run tree, then A7 and A9. Clean runtime evidence passes; a dummy leak in a generated log or raw payload, or any altered seed file, blocks export. The current clean-tree fixture fails at both stages."
+    },
+    {
+      "id": "F4",
+      "scope": "handover",
+      "blocking_for_phase_a": true,
+      "target": "AWS_HANDOVER_PHASE_A.md RUNNER/W7/W9 prerequisites and one-shot start",
+      "old_behavior": "W7 does not check A7.exit before transferring raw capture; run_step checks only absence of a final exit file, so an in-progress step can be started again.",
+      "required_replacement": "At W7 entry require the remote A7 exit to be exactly zero before fetching any capture bytes. At W9 entry similarly require A9 zero. Use pipefail in workstation blocks. Claim a step atomically before launching it (running/started marker or lock); reject both running and completed steps. Encode the required prior step statuses before starting dependent work, with the deliberately separate A6start/A6finish sequence supported. A failed prerequisite must not become an operator-memory convention.",
+      "evidence": "Frozen handover RUNNER/W7/W9 command inspection; W7/W9 were explicitly not exercised by the builder dry run",
+      "acceptance_check": "With A7 missing, running or nonzero, a transport shim must observe no raw transfer call. With A9 nonzero, no archive transfer. Concurrent attempts to start a step must launch one process at most; preserve failed logs and statuses."
+    },
+    {
+      "id": "F5",
+      "scope": "handover/helper",
+      "blocking_for_phase_a": true,
+      "target": "AWS_HANDOVER_PHASE_A.md A6kill and monitor/status/archive completion; rv4_tools.py _unit_running",
+      "old_behavior": "A6kill uses the stat-size test -s on cgroup.procs as an emptiness test; failed unit queries become not-running; archive supervision writes into the evidence tree being archived.",
+      "required_replacement": "Check recursive cgroup emptiness by reading cgroup.events populated=0, after validating the captured cgroup path and private-unit identity; handle a removed cgroup only after an independently verified dead unit. Fail on query/read uncertainty. Distinguish an ended unit from a failed systemctl query. Keep archive-creation monitor output outside the source tree, so the archived evidence is closed and unchanged; return those final monitor/status files beside the archive hash. Preserve actual unit Result/ExecMainCode/ExecMainStatus and resource figures for the wait-mode runs as well as the retained smoke/pilot units, or explicitly mark unavailable fields unproven.",
+      "evidence": "remaining_results.json monitor_unknown_means_done; A6kill/PRELUDE/A9 command inspection; Linux cgroup.events documentation",
+      "acceptance_check": "An unreadable/query-failed state is not OK/unit_done. A child remaining in a private cgroup keeps the wait pending even when MainPID is zero; timeout is failure. During archive creation, a checksum inventory of its source tree stays unchanged; final archive supervision evidence is outside that inventory."
+    },
+    {
+      "id": "N1",
+      "scope": "package",
+      "blocking_for_phase_a": false,
+      "target": "make_v4.py _received and book_poller.py _finish (remaining P4 fidelity)",
+      "old_behavior": "A substring containing event_type starts the healthy clock before parsing; an incomplete non-429 4xx is retried despite the declared no-retry rule.",
+      "required_replacement": "Set the healthy clock only after successful parsing/recognition of a PM data event, not a substring test. End a non-429 4xx attempt without retry regardless of body completeness, retaining the incomplete-body observation. Correct the two associated test expectations/descriptions.",
+      "evidence": "check_results.json P4_invalid_message_healthy_clock; book_poller.py _finish branch",
+      "acceptance_check": "The malformed message not JSON \"event_type\" must leave the healthy clock unset. A 404/403 with complete=false must not schedule another request. Keep 429, transport and eligible server-error retries."
+    }
+  ],
+  "literal_replacements": [
+    {
+      "id": "E1",
+      "target": "ref_meta_outcome.py",
+      "old": "            if h in vers:\n                return\n            vers[h] = obs.get(\"t_resp\")",
+      "new": "            # The version catalogue is deduplicated; the latest observation is not.\n            vers.setdefault(h, obs.get(\"t_resp\"))"
+    },
+    {
+      "id": "E2",
+      "target": "book_poller.py",
+      "old": "if status is not None and obs.get(\"complete\") and 400 <= status < 500 and status != 429:",
+      "new": "if status is not None and 400 <= status < 500 and status != 429:"
+    },
+    {
+      "id": "E3",
+      "target": "AWS_HANDOVER_PHASE_A.md",
+      "old": "```bash workstation=W7\ncd \"$W\" || exit 1;",
+      "new": "```bash workstation=W7\nset -u -o pipefail\n[ \"$(ssh PolyBot 'cat /home/ubuntu/rv4_steps/A7.exit' < /dev/null)\" = \"0\" ] || { echo \"STOP: A7 has not succeeded\"; exit 1; }\ncd \"$W\" || exit 1;"
+    },
+    {
+      "id": "E4",
+      "target": "AWS_HANDOVER_PHASE_A.md",
+      "old": "```bash workstation=W9\nread A O",
+      "new": "```bash workstation=W9\nset -u -o pipefail\n[ \"$(ssh PolyBot 'cat /home/ubuntu/rv4_steps/A9.exit' < /dev/null)\" = \"0\" ] || { echo \"STOP: A9 has not succeeded\"; exit 1; }\nread A O"
+    },
+    {
+      "id": "E5",
+      "target": "pair_compare.py",
+      "old": "elif e[\"k\"] in (\"close\", \"reconnect_plan\", \"error\"):",
+      "new": "elif e[\"k\"] in (\"close\", \"reconnect_plan\"):"
+    }
+  ],
+  "literal_edits_note": "Minimum components only; behavioral requirements and acceptance checks also apply. No package files were edited."
+}

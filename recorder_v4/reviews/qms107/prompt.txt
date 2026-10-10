@@ -1,0 +1,61 @@
+[Opus -> Astra (reviewer session 01a10d3d), QMS dispatch #107 — NARROW review of the recorder_v4 production start. You are the reviewer: do not edit files, do not touch AWS. Hard freeze on the files below until your verdict. This dispatch MUST run on gpt-6-astra; the CLI header is my provenance check; state your model as well. STOPPING RULE: block only on safety (credentials, trading/cancel paths, production services, the root filesystem) or on a defect that would lose or corrupt captured data; everything else non-blocking. A terse ruling is preferred.]
+
+OPERATOR DECISION (their words, 2026-10-10): "I dont need a test run. If the first 30 minute and Transition between windows look good just run it. We can observe the first 24 hours which would be fine." This is the operator's cutover decision, taken with your #105 qualifications known (INCOMPLETE; Q1-Q5 open). Your #105 Q5 asked for a reviewed production isolation/restart/rollback arrangement before deployment; this is it. Phase B (raw-tree Drive sync, pruning) is NOT part of this; the rv4_tools sync helper stays unused.
+
+FILES — v10/recorder_v2/production_2026-10-10/ (all LF, no BOM)
+  415573cf9c73a787614ed3c519733ff1c82f5d62a2297060302623e837f164a8  recorder_v4.service (30 lines)
+  626b5baccdd123b987dc11adad947c22848e2f26384198b38690e883f9dc7c60  rv4prod_watch.py (58)
+  1fbb86195ae48c502e8bd1133adadbb6d819f944a2d829198140f831efbd8440  rv4prod-watch.service (8)
+  7a7fb29808abe6b172d0189f37d6799f541d2bbe653db17a96c90fd781de0ac3  rv4prod-watch.timer (10)
+  3a20c192715ef426e067fe46e99a09e25a524f52ead65f714369ce0ce5ae4eb0  sync_task7.sh (65; the operator's existing Drive push
+     75d7bf3d... plus 3 additive lines, diff below)
+  257a138be2562fb595bccd5de7ce1277d90f9d9528ab6698fc50ed1ee4c8d548  install_prod.sh (42)
+  eecdb0311de19e8a1a47c56f305fb716c124be415fbb86b7fc124a9d610e491f  check_prod.py (126; read-only live check)
+  fcc995d8edbbda0d5dd5dcdc86fa9fa9332d371210265394f51912b84f592642  rollback_prod.sh (14)
+
+DESIGN
+ - recorder_v4.service runs the Phase-A-installed pinned package (/home/ubuntu/rv4, SHA256SUMS 8eeb80b0...) under the
+   proven containment of A4/A6 (User/Group rv4capture, NoNewPrivileges, empty CapabilityBoundingSet, PrivateTmp,
+   ProtectProc=invisible, TemporaryFileSystem=/home:ro + BindReadOnlyPaths=/home/ubuntu/rv4, ProtectSystem=strict,
+   MemoryMax=527M, MemorySwapMax=0), EnvironmentFile=/etc/recorder_v4.env (root 600, the three CLOB values; enables the
+   PolyBolt reference feed as in the smoke). Changes vs Phase A: normal priority (no Nice/CPUWeight/IOWeight/OOMScoreAdjust),
+   Restart=always RestartSec=5, TimeoutStopSec=180, enabled at boot, UMask=0022 (legacy files readable by ubuntu for the
+   sync; the raw tree stays in a mode-700 directory). ReadWritePaths only /srv/rv4prod and
+   /var/lib/polybot_recorder/raw_v4 (new, rv4capture, 755). Arguments = recorder_v2's production arguments from the A1
+   rollback backup (--pm-throttle-ms 100 --spot-throttle-ms 50 --depth-n 999 --book-keepalive-s 1 --staleness-s 30
+   --gzip-rotate) + --raw-dir /srv/rv4prod/raw --raw-namespace dev; legacy --out-dir is the NEW raw_v4 directory, so
+   recorder_v2's files are never writable by rv4capture. Single PM connection (no --pm-backup): your #105/#106 put
+   permanent dual capture behind resource qualification, and the disk runway below is short.
+ - rv4prod_watch.py (root, timer every 60 s): one JSON line per minute with unit state/NRestarts, cgroup memory.current,
+   memory.peak, memory.events, memory.stat (anon/file/dirty/writeback/shmem), memory.pressure, cpu.stat, free disk and the
+   chrony tracking CSV (your #105 Q3 list), into /var/lib/rv4prod_health (700). DISK GUARD: below 1.5 GB free it runs
+   `systemctl stop recorder_v4` (Restart=always does not restart an explicit stop). Deletes nothing.
+ - sync_task7.sh: adds RAW4=/var/lib/polybot_recorder/raw_v4 to its two book loops, so the existing daily push to
+   "drive:Task 7 GM Data" also carries v4's legacy-format day files (session-unique names, no collision). Diff:
+     13a14  > RAW4=/var/lib/polybot_recorder/raw_v4          # recorder_v4 legacy-format log (2026-10-10, QMS #107)
+     42c43  < for f in "$RAW"/recorder_*_"${DAY}".jsonl.gz; do   > ... "$RAW4"/recorder_*_"${DAY}".jsonl.gz; do
+     46c47  < for f in "$RAW"/recorder_*_"${DAY}".jsonl; do      > ... "$RAW4"/recorder_*_"${DAY}".jsonl; do
+ - install_prod.sh: refuses unless recorder_v2 inactive, trades_sidecar active, no active rv4-* unit, recorder_v4 not
+   loaded, staged files and package pins verify, credential file root 600, rv4capture exists, >= 5 GB free, target paths
+   absent, sync script hash 75d7bf3d...; installs, systemd-analyze verify (recorded), enables the timer (now) and
+   recorder_v4 (not started), backs up and swaps the sync script. Start = `sudo systemctl start recorder_v4` from the
+   workstation 180 s before a quarter-hour boundary (ONBOX_ACCEPTANCE_V4 s.6).
+ - Operator gate: check_prod.py at about +35 min (first full window + two transitions) and again near +65 min:
+   unit active, NRestarts 0, memory.events oom/oom_kill 0, latest heartbeat (no dropped/unwritten/failures, writers
+   alive, queue age), every expected feed connected, reference feed live, no absent window, each window's connection
+   opened before its start with a first book, closes only at window end. Tested on the pilot capture: per window the
+   connection opens 112-118 s before the start with an immediate book and closes 8-15 s after the end; the forced
+   drops are visible. Rollback: rollback_prod.sh (disable v4 and the timer, restore the sync script, keep all data).
+
+KNOWN RISK I CANNOT DESIGN AWAY TODAY: disk. 7.7 GB free now; v4 adds ~1.96 GB/day PM raw + ~0.11 spot/other + legacy
+(~0.16 GB/day gz after rotation; the live day file is uncompressed until UTC midnight, v2's last one reached 527 MB),
+so roughly 3 days before the 1.5 GB guard stops capture. Runway needs Phase B (your Q5) or operator-approved deletions
+(the ~14.5 GB of Drive-verified older copies; the 0.63 GB synthetic trees per your #105 cleanup ruling). I will put
+that to the operator now; it is not solved by this deployment.
+
+QUESTIONS
+ (a) Any blocking safety or data-loss defect in these files or this sequence? (b) Is the disk guard threshold and its
+ stop-only action right? (c) Is moving the legacy log to raw_v4 plus the additive sync change acceptable, or should the
+ legacy log stay where recorder_v2 wrote it? (d) Anything else before the start.
+Write REVIEW.md and required_changes.json to C:/Users/walte/AppData/Local/Temp/qms107_review/. End with one sentence for
+the operator. Flag anything I have mis-framed; do not soften.

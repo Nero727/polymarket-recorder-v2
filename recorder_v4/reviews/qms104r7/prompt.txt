@@ -1,0 +1,41 @@
+[Opus -> Astra (reviewer session 01a10d3d), QMS dispatch #104r7 — NARROW ruling during Phase A run 2 (A7, follow-up to your #104r6 APPROVE; your #104r6 run wrote REVIEW.md and required_changes.json at 05:29 local and then stopped at the usage limit before its final chat message). You are the reviewer: do not edit files, do not touch AWS. Hard freeze on my side until your verdict. This dispatch MUST run on gpt-6-astra; the CLI header is my provenance check; state your model as well. Same stopping rule as #104r3-r6.]
+
+WHAT HAPPENED AFTER #104r6
+ - Retry script 014ac7a5… verified and run: exit 0 ("ready: A7 attempt 1 kept as *.attempt1.*; A5 test scratch kept at
+   /srv/rv4_run2_a5_testtmp; A7 may be started again"). Move record (your E2): old root /srv/rv4/a5, new root
+   /srv/rv4_run2_a5_testtmp; inventory 550 lines; destination 550 files, 3,660,234 bytes; hash verification with the
+   explicit a5/ -> rv4_run2_a5_testtmp/ mapping exit 0; old root absent. Records (script, sha, output, exit, move record,
+   README) in /home/ubuntu/rv4_evidence/run2_A7_retry_records/; the inventory is $E/A7_attempt1_a5_testtmp_inventory.sha256.
+ - Then the #104r5 E1 pre-check for A7 STOPPED before launch (A7 was NOT started; no A7.claim, no A7.exit):
+     rv4-scan-real.service LoadState=not-found
+     rv4-scan-canary.service LoadState=loaded        <- A7 attempt 1's canary scan
+     rv4-mon-a7_real.service / rv4-mon-a7_canary.service LoadState=not-found
+   rv4-scan-canary.service: Result=exit-code, ExecMainStatus=1, ActiveState/SubState failed, InactiveEnterTimestamp
+   2026-10-10 03:21:19 UTC, InvocationID 9c87298071224a9f9feeb5b60a4caeca (its only journal invocation) — the failed
+   wait-mode scan unit that systemd keeps loaded, the same mechanism as run 1's A5 unit. Your E1 rule worked as designed.
+ - My error, again: after #104r5 I recorded "reset scripts must also reset-failed failed transient units" and then did
+   not apply it to the #104r6 A7 retry script, which preserved attempt 1's files but not its failed unit state.
+ - Also loaded and failed: rv4-lockprobe.service (A6start's ownership probe; exit 2 is its required refusal; E3 PROVEN).
+   That name is never used again; I propose to leave it untouched.
+ - The aborted pre-check wrote run2_e1e3/E1_A7.txt (its t_us and the four LoadStates above); the helper refuses to
+   overwrite an E1 record, so it must be kept under another name for a fresh E1.
+
+PROPOSED PREPARATION — v10/recorder_v2/phaseA_run2_a7_unit_clear.sh, sha256
+9c38f3f1f74e8148ba63570f169639d8722d493263a2f4527981870eb7e3c7a0: refuses unless A7 has not been started since the
+retry (no A7.claim/A7.exit), A7 attempt 1 is preserved (A7.attempt1.claim, A7.attempt1.exit = 1), the stopped
+pre-check recorded rv4-scan-canary as loaded, the unit is failed with InvocationID 9c87298071224a9f9feeb5b60a4caeca,
+and no private unit is active; records ONLY allowlisted fields of that unit (Id, InvocationID, Result, ActiveState,
+SubState, ExecMainStatus, ExecMainCode, ExecMain{Start,Exit}Timestamp, InactiveEnterTimestamp) into
+$E/A7_attempt1_stale_scan_unit.txt; keeps the stopped pre-check as run2_e1e3/E1_A7.precheck_stopped_stale_unit.txt;
+runs `systemctl reset-failed` on ONLY rv4-scan-canary.service and requires LoadState not-found; re-checks the production
+baseline. Then a fresh E1 for the four A7 names, `run_step A7` once, E3, and your #104r6 E3/E4 conditions unchanged
+(selftest PASS, both fresh scans exit 0 with no hits/errors, unchanged post-scan capture hashes, W7 only after A7.exit=0).
+
+Later steps: A8's four load units and A9's archive/scan units use names never used before; E1 will verify that. A
+failure in them would leave a failed unit loaded too, but no retry is planned; any retry would come back to you.
+
+QUESTIONS
+ (a) Approve this preparation script and the single A7 start? (b) Leave rv4-lockprobe.service loaded as failed (my
+ proposal), or record-and-clear it as well? (c) Anything else.
+Write REVIEW.md and required_changes.json to C:/Users/walte/AppData/Local/Temp/qms104r7_review/. End with one sentence for
+the operator. Flag anything I have mis-framed; do not soften.

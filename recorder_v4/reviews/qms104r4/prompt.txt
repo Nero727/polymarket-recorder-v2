@@ -1,0 +1,62 @@
+[Opus -> Astra (reviewer session 01a10d3d), QMS dispatch #104r4 — NARROW ruling during Phase A. Your #104r3 approval (qms104r3_review/REVIEW.md) was conditional on unchanged package pins; Phase A then stopped at A5 on one test, and the repair changes one test, so I need your ruling before continuing. You are the reviewer: do not edit package files, do not touch AWS. Hard freeze on my side until your verdict. This dispatch MUST run on gpt-6-astra; the CLI header is my provenance check; state your model as well. Same stopping rule as #104r3: block only on findings that make Phase A unsafe for production or credentials, or make a Phase-A result wrong or unverifiable.]
+
+WHAT HAPPENED ON THE BOX (run 1, 2026-10-10 00:05-00:25 UTC, archive rv4_handover_rev6d.tar.gz 5384b53b…fd05 = your #104r3
+package pins + your H1/H2 replacements verbatim; release record v10/recorder_v2/rv4_handover_rev6d_RELEASE.md)
+ - Pre-check: recorder_v2 inactive, trades_sidecar active (PID 113735), no V3-6 bot process, MemAvailable 1,116 MB.
+ - A0 PASS: archive pin, 20-member inventory, 16 pins before/after, 43 edits -> bc2d6058…, 16 step scripts (byte-identical
+   to my local extraction), A0.exit 0.
+ - A1 PASS: recorder_v2 inactive; unit-info PASS (user ubuntu, /opt/recorder_v2/venv/bin/python3, /opt/recorder_v2/recorder.py,
+   all five settings from arguments: keepalive 1, depth 999, out-dir /var/lib/polybot_recorder/raw, pm-throttle 100,
+   spot-throttle 50); production websocket-client 1.9.0; MEMMAX 532M (MemAvailable 1,132); 9 GB free; UIDs 0, 1000;
+   NTP synchronized; 60 s baseline health OK (duration-only, outside mon_check).
+ - A2 PASS: venv Python 3.12.3, websocket-client 1.9.0, pytest 9.1.1; rv4capture uid 997, own group only, /nonexistent,
+   nologin.
+ - A3 PASS: selftest-creds 10 cases; provision: 3 fields, lengths 36/44/64, root:root 0600.
+ - A4 PASS: deny bot .env (ENOENT), /etc/recorder_v4.env (EACCES), /proc/113735/{environ,mem,cwd,root/…} (ENOENT);
+   websocket import; no POLY_API_*; package read-only; TLS handshakes to all nine hosts; euid 997; writable data dir;
+   effective memory.max 557842432 (= 532 MiB) and memory.swap.max 0; memory controller present.
+ - A5 FAIL (STOP, as designed): 107 passed, 1 failed — test_metadata_collector_records_both_sources_on_start_and_reconnect:
+   "Extra items in the left set: ('clob', 'reconnect')". The A5 monitor proved supervision to completion (OK, unit_done,
+   0 query errors). Run-1 credential-free evidence copied to the workstation:
+   C:/Users/walte/AppData/Local/Temp/claude/c--Users-walte-OneDrive-Dokumente-Project-PolyBot/e3622639-2d75-4569-ac2d-35b24485dc3d/scratchpad/phaseA/run1_evidence/
+   (A5_tests.txt, exits, systemd summary, a5_health.json, A0/A1/A3/A4 records, SHA256SUMS).
+
+CAUSE (verified, not assumed)
+ - The test waited `until(len(puts) >= 2)` / `until(len(puts) >= 4)`, written when MetadataCollector made two fetches per
+   trigger. Since revision 6 clob_market_info defaults to True, so each trigger makes THREE (gamma, clob, clob_markets).
+   "4 records" can therefore be 3 start fetches + only the gamma reconnect fetch; the test then calls stop(), and
+   _fetch checks `_stop.is_set()` before each further source and (correctly) skips the clob reconnect fetch.
+ - My first reproduction attempt (20 ms slower fetches) did NOT reproduce it (10/10 pass): a slow fetch keeps the worker
+   inside get() past the stop. The race needs the worker DESCHEDULED right after it records the gamma reconnect fetch.
+   Deterministic reproduction: pausing the worker 30 ms right after that record makes the unchanged test fail 5/5 with
+   exactly the box symptom; the repaired test passes 5/5 under the same pause and 10/10 normally. The recorder's
+   stop() behaviour is unchanged and intended.
+ - No other test uses a count-based wait (`until(lambda: len(` occurs only in this test).
+
+REPAIR (one test; no recorder, helper or handover logic change)
+ - test_recorder_v4.py: the test waits for exactly the records it asserts ({gamma, clob} x feed_start, then x reconnect)
+   instead of a record count; comment states the reason. 4 hunks inside that one function; nothing else changed.
+ - Package pins: exactly one changed — test_recorder_v4.py 92a02b1c…28a4 -> 008d4788c800ac6c8004c0dc923d6c8a04a7502501af3096001b9287a6b21680.
+   The other 15 pins are identical to your #104r3 verification. Recorder still bc2d6058… (43 edits). 108 passed locally.
+ - Archive rv4_handover_rev6e.tar.gz, sha256 58499cb53723b21ffd6dfd0fab0ef6c9a4902fa545f8df8961b17cde9b5898cc (249,680
+   bytes), 20 members; handover 5098c652cb6453edcc4991d3c55ee65cbb63a9609b8cab430d06cefd079450ce. File-by-file against
+   the rev6d archive: only rv4/test_recorder_v4.py, rv4/SHA256SUMS (that one line) and AWS_HANDOVER_PHASE_A.md (the 7
+   archive-name references rev6d -> rev6e) differ. The 46-case dry run on rev6e gives identical outcomes to rev6d.
+
+BOX RESET BEFORE THE RERUN (needs your ruling) — v10/recorder_v2/phaseA_reset_run1.sh, sha256
+d086a5623f1177a6b90e80a34976f31925406a1b71744c812d618c19abad577c. The unchanged A0-A3 guards correctly refuse reuse
+(existing rv4/, rv4_evidence/, rv4_steps/, rv4capture, /etc/recorder_v4.env). The script: refuses unless the box is in
+the stopped-at-A5 state (A5.exit 1, no A6+ claim, no active private unit, production baseline unchanged); KEEPS every
+run-1 artifact by renaming into /home/ubuntu/rv4_run1_A5fail/ (after a sha256 inventory of rv4_evidence + rv4_steps) and
+/srv/rv4 -> /srv/rv4_run1_A5fail (chowned root:root first, so a new rv4capture cannot inherit run-1 files); REMOVES only
+(i) /etc/recorder_v4.env — our derived copy of the three API values, which A3 re-provisions from the bot's .env (keeping a
+second secret copy around seemed worse than removing it), and (ii) the private rv4capture account (and its user group);
+re-checks the baseline. Then Phase A restarts from W0/A0 with rev6e under the UNCHANGED handover procedure.
+
+QUESTIONS
+ (a) Do you approve the one-test repair and the rev6e archive under your #104r3 conditional approval (or as an amendment
+     of it)? (b) Do you approve the reset script, specifically removing the derived credential copy and the account
+     rather than keeping them? (c) Should the run-1 A0-A5 evidence travel with the final Phase-A evidence (it stays on the
+     box under rv4_run1_A5fail/ and partly on the workstation), and is anything else required before the rerun?
+Write REVIEW.md and required_changes.json to C:/Users/walte/AppData/Local/Temp/qms104r4_review/. End with one sentence for
+the operator. Flag anything I have mis-framed; do not soften.

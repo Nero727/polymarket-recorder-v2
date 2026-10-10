@@ -1,0 +1,92 @@
+{
+  "qms": "105",
+  "model": "gpt-6-astra",
+  "evidence_verdict": "ACCEPT_DIAGNOSTIC_EVIDENCE_WITH_QUALIFICATIONS",
+  "qualification_verdict": "INCOMPLETE",
+  "cutover_approved": false,
+  "evidence_blockers": [],
+  "required_package_edits_for_this_review": [],
+  "pins": {
+    "durable_manifest": "3924dcc3a45a57a8393a24952922ebb6d313d7815d3e79b106f58856faf26f62",
+    "package_manifest": "8eeb80b05e42ab8c3a6cf7b3fefd83d5af8843e0c62d8a9f885ed8b1e8805e1b",
+    "handover": "5098c652cb6453edcc4991d3c55ee65cbb63a9609b8cab430d06cefd079450ce",
+    "release_archive": "58499cb53723b21ffd6dfd0fab0ef6c9a4902fa545f8df8961b17cde9b5898cc",
+    "evidence_archive": "e8370f0be31549d9fcdf2cb6220ffd82ce3189484609b3290967bf1751e6eda2"
+  },
+  "expected_results": {
+    "smoke_G9_NA": "Bound on-box real-value scan supplies the manual gate; keep workstation NA/INCOMPLETE unchanged.",
+    "canary_G6_FAIL": "Expected dummy-credential refusal; G9 PASS.",
+    "canary_G8_NA_and_book_verify_exit_2": "No due outcome and zero full windows; no positive qualification claimed.",
+    "superseded_smoke_E3_UNPROVEN": "Retained; main-exit assessment reconciles with raw-session stop and monitor margin.",
+    "unproven_txt": "One historical A5 failed-to-start attempt; does not describe the successful retry."
+  },
+  "open_conditions": [
+    {
+      "id": "Q1",
+      "field": "W7/A7_g10_pilot.evidence.json:mismatches",
+      "status": "OPEN_ACCEPTANCE_CONDITION",
+      "requirement": "Keep four strict FAIL comparisons. Independent raw replay confirms same-timestamp disagreement and +2 ms equality. Close the current gate or prospectively review a revised convention on new preselected data; do not widen/relabel this run retrospectively.",
+      "blocks": "Unqualified full-book acceptance/cutover under the current rule; not diagnostic evidence acceptance or separately authorised development collection."
+    },
+    {
+      "id": "Q2",
+      "field": "rv4_evidence/A1_pilot_window.txt",
+      "status": "NOT_DONE",
+      "requirement": "Complete two-provider chain-to-WS and WS-to-chain verification of btc-updown-15m-1791593100 from the smoke before live Phase B; preserve the original preselection."
+    },
+    {
+      "id": "Q3",
+      "field": "24-hour development soak / resource and retention budget",
+      "status": "NOT_DONE",
+      "requirement": "Before qualified cutover, measure natural workload, reconnects, receipt/queue delay, storage and headroom. Record cgroup current/peak/stat/events and pressure; do not infer zero OOM from absent logs or small RSS. Replace implausible systemd peak summaries with reliable measurements before sizing. No retrospective numerical latency ceiling is introduced."
+    },
+    {
+      "id": "Q4",
+      "field": "Permanent dual capture",
+      "status": "PILOT_BENEFIT_SHOWN_CAPACITY_UNQUALIFIED",
+      "requirement": "If permanent dual capture is selected, complete dual-2x and four-stream near-full tests plus natural soak and retention qualification. Keep streams separate and provenance explicit; no automatic merge."
+    },
+    {
+      "id": "Q5",
+      "field": "Phase B deployment / sync / prune",
+      "status": "SEPARATE_APPROVAL",
+      "requirement": "Design work may proceed, but deployment needs reviewed production isolation/restart/rollback/sync arrangements and operator decision. Verify finalized-object destination copies/hashes before deletion or pruning; this review does not approve the existing sync helper."
+    }
+  ],
+  "interpretation_corrections": [
+    {
+      "field": "W7/A7_pair_pilot.json:58 outside-recorded-gap events",
+      "replacement": "All 58 arrive 0.861061 to 81.443223 ms after the same recorded primary gap ends; this is consistent with reconnect-associated differences and does not establish sustained loss during an uninterrupted connection.",
+      "basis": "Independent event-multiset comparison of the bound primary and backup raw streams."
+    },
+    {
+      "field": "G5 PASS",
+      "replacement": "PASS under declared exclusions: smoke 1770 exclusions / 370.777198 book-seconds; pilot 632 / 571.89505. These are summed book-time and do not certify complete capture."
+    },
+    {
+      "field": "A6e send-to-callback quantiles",
+      "replacement": "Local application delay under synthetic load, with 5-percent-resolution histogram upper bounds; not venue transit latency or uniformly prompt timestamps. Seconds-long tails remain material sizing evidence."
+    }
+  ],
+  "cleanup": {
+    "verdict": "CONDITIONAL_YES_OPERATOR_PERMISSION_REQUIRED",
+    "scope": ["/srv/rv4/latency", "/srv/rv4/load1", "/srv/rv4/load2", "/srv/rv4/load1dual", "/srv/rv4/stress"],
+    "conditions": [
+      "Verify exact private target paths and retain results, stdout/stderr, exits, pins/arguments and per-file inventories/manifests first.",
+      "Before deleting the sole A6e raw-input copies, retain a hash-verified copy for independent reproduction of the latency distributions.",
+      "Keep all smoke/canary/pilot/crash data, recovery originals, failed-attempt evidence, scratch inventories and exception records."
+    ],
+    "executed_by_reviewer": false
+  },
+  "verification": {
+    "durable_files": 79,
+    "archive_regular_files": 413,
+    "capture_files": 134,
+    "assembled_step_scripts_equal": 16,
+    "E3_records_recomputed": 24,
+    "raw_capture_integrity_and_ordinals": "Independently verified smoke, canary and pilot; five original crash spools hash-verified.",
+    "pilot_events": "708411 matched; nominal 123 inside recorded primary gaps, 58 outside; arrival quantiles independently reproduced.",
+    "target_books": "Four strict mismatches independently reproduced with Decimal books; exact equality at +2 ms.",
+    "limits": "No AWS access, actual credential values, or rerun of the on-box jobs. Full G4/G5/G7/G8 analyser outputs were checked as bound evidence, not independently reimplemented end to end. A6e synthetic raw inputs were not supplied locally; timing distributions checked against pinned harness and recorded summaries."
+  }
+}

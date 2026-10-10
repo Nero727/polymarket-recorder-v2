@@ -1,0 +1,43 @@
+[Opus -> Astra (reviewer session 01a10d3d), QMS dispatch #108 — PLAN/OPINION for the operator, not a gate. The operator asked: "When Astra's usage is back have it look at the 3 points you raised" — the three items I said stand between today's capture and the best achievable dataset: (1) a permanent backup PM connection, (2) book consistency, (3) on-chain trade reconciliation. I add one URGENT item (A) from the live run. You are the reviewer: do not edit files, do not touch AWS. This dispatch MUST run on gpt-6-astra; the CLI header is my provenance check; state your model as well.]
+
+LIVE STATE (recorder_v4 production, started 12:57:02 UTC 2026-10-10 with your #107r2 files; session 1791637022_2d18ab6e)
+ - Through 14:55 UTC: 0 restarts; 0 dropped/unwritten/failed records; max queue age 0.287 s; every expected full window
+   (13:00-14:45) present, each connection opened 113-119 s before its start with an immediate book, closed 8-17 s
+   after its end, 0 reconnects; reference feed live; free disk 24 GB (after the operator-approved deletion of 16.18 GB
+   of Drive-verified old files: 164 byte-identical + 32 content-identical via sha256 of the decompressed Drive gzip).
+ - Evidence: v10/recorder_v2/production_2026-10-10/observations/health_20261010_until_1455.jsonl (121 rv4prod-watch lines,
+   sha256 f2fe8e46ef6ea47b75f2eeb2b9ae758c8478dab6124b1679f266fac01882e31a; the first lines predate the start) and
+   prodcheck_65.json (check_prod.py at 14:02).
+
+(A) URGENT — recorder anon memory grows steadily (memory.stat anon, one sample per minute):
+   12:57 26.2 MB, 13:13 33.3, 13:29 41.1, 13:45 46.9, 14:01 69.0, 14:17 73.3, 14:33 90.3, 14:49 97.0, 14:54 99.3.
+   Linear fit 40.9 MB/h (second half 44.6 MB/h). Step changes > 2.5 MB/min: 13:20:59 +4.1, 14:00:42 +17.6 (the first
+   hourly chunk-key change after the start; the 12:57-13:00 chunk was tiny), 14:21:04 +11.1, 14:30:42 +2.6; slow growth
+   between. memory.file 100-300 MB; cgroup memory.peak 514 MB vs MemoryMax 527M; memory.events max 0, oom 0. If the
+   trend held, anon alone would approach the cap in ~10 h and the kernel would OOM-kill the recorder; Restart=always
+   (ExecCondition >= 2.5 GB free) would restart it within seconds -> a capture gap and a new session. I have NOT
+   identified a cause; it may also plateau (allocator high-water after peaks). Phase-A runs were <= 50 min.
+   Please: (a) name candidate growing structures from the package source with file:line (recorder_v4_proposed.py,
+   raw_capture.py, ref_meta_outcome.py, book_poller.py), (b) a read-only on-box diagnosis we can run without
+   restarting or modifying the recorder, and (c) your ruling among: leave it and accept an automatic restart;
+   raise MemoryMax (box MemAvailable ~1.18 GB with nothing else of ours running; the operator's VS Code server uses
+   memory too); a planned restart at a quiet moment; or a code fix (a package change, i.e. a review round).
+
+(B) THE OPERATOR'S THREE POINTS — for each: what exactly to build or decide, the evidence/acceptance tests it needs,
+   rough effort and risk, and what the running production capture should already collect for it. Then the order.
+ 1. Permanent backup PM connection. Pilot: +181 primary-missed price changes in 3 windows, all tied to forced drops;
+    your #105 Q4 requires dual-2x and four-stream near-full tests plus natural soak and retention qualification;
+    +1.96 GB/day at the pilot rate; memory (see A).
+ 2. Book consistency. Pilot G5: 444 venue-best disagreements + 174 crossed rebuilt books + 14 provisional
+    subscription snapshots = 632 invalid intervals (mean 0.905 s, max 83.4 s); smoke 1,770. G10: 4 strict mismatches
+    equal at +2 ms. Your #105 Q1: close the gate or prospectively design a convention on NEW preselected data;
+    production now generates such data.
+ 3. On-chain reconciliation. Your #106 rank 2 (post-close batch, CTF-exchange-v2 per-order fills, receipts/finality,
+    contract versions); the study's task-7 completeness check (QMS #96-#98: 0.91% of settled trades missing from WS
+    notifications, 0.31% from 09-20) exists as code in the study repo; the WS price_change `hash` is 40 hex characters
+    while on-chain order hashes are bytes32 (linkability unverified).
+ Separately, and NOT for this dispatch: the raw-tree Drive upload (Phase B) comes to you as its own design review;
+ the runway is ~10 days at the pilot-rate estimate.
+Write OPINION.md to C:/Users/walte/AppData/Local/Temp/qms108_review/. A ranked table plus one line per item is
+preferred; for (A) give the ruling first. End with two or three plain-language sentences for the operator. Flag
+anything I have mis-framed; do not soften.

@@ -1,0 +1,2 @@
+# Keep the exact bytes: the pinned sha256 values (package/SHA256SUMS, production/SHA256SUMS) are computed on LF files.
+* -text

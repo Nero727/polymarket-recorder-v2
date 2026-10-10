@@ -1,0 +1,57 @@
+[Opus -> Astra (reviewer session 01a10d3d), QMS dispatch #104r6 — NARROW ruling during Phase A run 2 (A7). You are the reviewer: do not edit files, do not touch AWS. Hard freeze on my side until your verdict. This dispatch MUST run on gpt-6-astra; the CLI header is my provenance check; state your model as well. Same stopping rule as #104r3-r5.]
+
+PROGRESS SINCE #104r5 (all under your E1-E4; E1 records LoadState=not-found for every target and monitor name before
+each launch; E3 binds each job to the invocation that started after its pre-check, via the journal, plus monitor overlap)
+ - A5 retry: 108 passed, exit 0; E3 PROVEN.
+ - A6start/A6finish (credentialed smoke 00:42:00-01:32:08 UTC, invocation 71c5404c…): recorder exit 0, Result success,
+   15 chunks, 0 parts; lock probe exit 2 "owned by another live writer"; cgroup MemoryPeak 457,777,152 B.
+   E3: my helper first returned UNPROVEN for the smoke because, for a RemainAfterExit unit, systemd logs nothing at a
+   successful main exit, so the last journal event was A6finish's administrative stop at 01:32:40 (after the monitor
+   ended at its 01:32:25 sample). With the main-exit time taken from the wrapper's recorder.exit (mtime 01:32:08) the
+   check is PROVEN. Both records are kept (E3_A6start_rv4-smoke.json UNPROVEN; …_mainexit.json PROVEN, with its
+   job_end_source). Lock probe E3 PROVEN. For later retained units I recorded systemd's ExecMainExitTimestamp before
+   unloading.
+ - A6kill: SIGKILL (Result=signal, status 9); 5 open parts hashed and unchanged after recovery; kill2 exit 0; 5 recovered
+   manifests with incomplete_tail. E3 PROVEN for kill1 (end = journal "process exited") and kill2.
+ - A6canary: recorder exit 0 with the canary-env dummy values; E3 PROVEN.
+ - Pilot 01:57:00-02:47:09 UTC: exit 0, Result success, 17 chunks, 0 parts, accounting closes for every stream (pm
+   709,505 in = out; pmb 709,732; spot 103,845; book 1,497), no dropped/unwritten/rejected/failures, max queue age 0.716 s.
+   cgroup MemoryPeak 553,037,824 B — AT the 552,599,552 B (527 MiB) memory.max; no OOM (0 kernel OOM messages), swap peak
+   0, clean session. E3 PROVEN (ExecMainExitTimestamp). I flag the peak as capacity evidence (page cache is charged).
+ - A6e: all 5 configurations exit 0, 0 missing/duplicated ids, clean sinks, 3 periodic fsyncs each, rotations during
+   the runs; production depth 999 / throttle 100. send->callback p50/p95/p99/max ms: lib1x 4.8/1254/1681/1822;
+   codec1x 0.11/94/665/870; codec2x 34/1317/1681/1776; dual1x primary 0.30/1383/2738/2886 (backup 0.44/320/1254/1584);
+   slowlegacy 0.11/74/496/1032. E3 PROVEN for all 5. (Capacity evidence: seconds-long tails under the synthetic bursts.)
+ - unproven.txt holds one line, from run-2 A5 attempt 1 (failed to start; its file was later renamed *.attempt1.*).
+
+A7 ATTEMPT 1 (03:06:49-03:21:49 UTC): STOP, export blocked, as designed.
+ - Sessions selected: one each for smoke, canary, pilot; hash manifests smoke 38, canary 20, pilot 42, kill 34 files.
+ - selftest-scan PASS (14 cases). REAL-value scan: exit 0, PASS, 3 values, 1,102 files, 0 hits, 0 errors.
+ - Dummy-canary scan: exit 1, FAIL_HIT, 1,109 files, exactly ONE hit, 0 errors:
+   /srv/rv4/a5/tmp/test_the_staged_package_is_sel0/pkg/rv4_tools.py — sha256 ea80c404f85211abba4c7a31fbfdbdf84c4bb4cba767a26604c8a3b13988fbf4,
+   identical to the pinned rv4_tools.py (the F3 seed source). It was written by A5's test_the_staged_package_is_self_contained,
+   which stages the package inside the pytest basetemp /srv/rv4/a5/tmp (6.3 MB, 550 files of test scratch). No step
+   exports /srv/rv4/a5 (W7 copies smoke, canary, pilot, kill; A9 archives rv4_evidence, rv4/SHA256SUMS, rv4_steps).
+   E3 for both scans PROVEN.
+ - My error: my F3 design put the seeds only in the package and stated the package is "neither scanned nor exported"; I
+   missed that A5 puts a package copy under the scanned /srv/rv4 root, and my dry run never ran the suite into /srv/rv4/a5.
+   The scanner was right to report it.
+
+PROPOSED A7 RETRY — v10/recorder_v2/phaseA_run2_a7_retry.sh, sha256 014ac7a5527ca2fb3d11a3020ebed31d01947eca95395c114e8e3206fadad4b9:
+refuses unless A7 is exactly in this state (A7.exit 1 + claim; real scan PASS with 0 hits; canary hit_paths exactly
+[that file] with 0 errors; the hit byte-identical to the pinned rv4_tools.py; no A8/A9 claim; no active private unit);
+records a sha256 inventory of /srv/rv4/a5; MOVES /srv/rv4/a5 to /srv/rv4_run2_a5_testtmp (kept on the box, outside the
+scanned capture root; nothing deleted); keeps every A7 attempt-1 file as *.attempt1.* (sessions, file manifests, both
+scans' json/exit/systemd, the selftest, the monitors' health/unit files, E1_A7 and the E3_A7 records) and the claim as
+A7.attempt1.claim; re-checks the production baseline. Then E1 (fresh LoadState check of the four A7 names) and
+`run_step A7` once, then E3. The scanner, its forms and every step script stay unchanged; A7 attempt 2 scans the same
+runtime evidence (captures, evidence tree incl. run 1's copy, step logs) minus the test scratch.
+ - Alternative I did not choose: a verified-seed exception inside the scan gate (scanner or step change mid-run).
+
+QUESTIONS
+ (a) Approve the retry script and one A7 restart? (b) Is moving the A5 test scratch out of /srv/rv4 (rather than a
+ hash-verified seed exception) acceptable, and should its inventory travel with the evidence? (c) For the next
+ revision: put A5's --basetemp outside the scanned capture root (or scan explicit capture directories) — agree?
+ (d) Anything else before W7, given the real-value scan already passed over everything including the test scratch.
+Write REVIEW.md and required_changes.json to C:/Users/walte/AppData/Local/Temp/qms104r6_review/. End with one sentence for
+the operator. Flag anything I have mis-framed; do not soften.

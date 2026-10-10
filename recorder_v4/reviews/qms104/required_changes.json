@@ -1,0 +1,193 @@
+{
+  "qms": "104/104r1",
+  "model": "gpt-6-astra",
+  "package_verdict": "REVISE",
+  "handover_verdict": "REVISE",
+  "reviewed_archive_sha256": "a8c70cbccc73eb523a53ac7925e391353d0b198024e7a360373af38f2ae2497a",
+  "changes": [
+    {
+      "id": "P1",
+      "scope": "package",
+      "blocking_for_phase_a": true,
+      "target": "make_v4.py -> Recorder.run shutdown / registry.close_session",
+      "old_behavior": "registry.close_session() can raise before producer verification, RawSink.close(), and final manifest publication.",
+      "required_replacement": "Put shutdown under an outer cleanup guarantee. Record a registry-close/save failure as an explicit failed component, continue stopping and checking all producers, always drain/close the raw sink, attempt the final manifest with clean=false, and return nonzero (3 for an unclean session). One failed cleanup component must not bypass later cleanup. Preserve the registry and its error evidence; do not silently declare its save successful.",
+      "evidence": "counterexamples/registry_shutdown/RESULTS.json",
+      "acceptance_check": "Inject the saved registry write failure in a full Recorder.run. Accepted records must be drained or explicitly accounted lost; raw workers terminate; a final manifest reports clean=false; exit is nonzero. Repeat the normal and lingering-producer fixtures."
+    },
+    {
+      "id": "P2a",
+      "scope": "package",
+      "blocking_for_phase_a": true,
+      "target": "book_verify.py verify / _load_book_stream / book_poller.py stop",
+      "old_behavior": "Coverage denominators come from recorded slot_owner entries; missing scheduled slots and duplicate logical records can disappear.",
+      "required_replacement": "Derive every expected slot from each series registration clock, period, and actual scheduling end, intersected with its nominal window. Record the scheduling-stop clock explicitly. Reconcile that expected set against created/coalesced/refused/terminal records one-to-one, including series_end slots, without shrinking the denominator. Reject duplicate poll IDs, duplicate slot owners and missing series for captured assets; cross-check the population against the capture/registry. Check terminal attempt counts even when a poll has zero HTTP records. Missing expected evidence fails ledger integrity; unavailable but accounted attempts remain in coverage denominators.",
+      "evidence": "counterexamples/schedule_two_windows/RESULTS.json (default min_windows=2: four of 240 polls -> PASS)",
+      "acceptance_check": "The saved two-window packet must fail with 236 missing slots; a complete 60-slot-per-asset window must retain 60 as denominator. Test missing whole series, duplicate records, coalescing, refusal, and partial shutdown. Recheck the two full v6smoke2 windows: 60 slots per asset."
+    },
+    {
+      "id": "P2b",
+      "scope": "package",
+      "blocking_for_phase_a": true,
+      "target": "book_verify.py attempt selection / wrong_identity",
+      "old_behavior": "An earlier wrong-identity response is forgotten when a later attempt is identity-valid.",
+      "required_replacement": "Validate and census every HTTP attempt independently of primary-attempt selection. Any complete response naming the wrong requested condition or asset remains a fatal identity finding. Continue selecting the first identity-valid attempt for state comparisons without looking at equality; never use successful retry selection to erase attempt-level failures.",
+      "evidence": "counterexamples/retry_identity.json",
+      "acceptance_check": "The saved wrong-token response followed by a correct response must produce result=false with the first attempt identified; first-valid mismatching versus later matching attempts must still select the mismatch."
+    },
+    {
+      "id": "P2c",
+      "scope": "package",
+      "blocking_for_phase_a": true,
+      "target": "book_verify.py _ConnReplay._skipped / candidate and exclusion alignment",
+      "old_behavior": "skipped_ts retains only venue timestamps for an entire epoch; an old invalid event can excuse a much later valid mismatch.",
+      "required_replacement": "Keep skipped evidence with ordinal/index, receipt clock and its invalid interval. Apply the same feed/epoch/token and bounded local alignment rule to invalid evidence as to valid candidates. An invalid same-timestamp event outside that window cannot excuse a valid mismatch inside it. Preserve explicit precedence and all candidate/invalid evidence. Bound holding intervals at recorded epoch close/next open or the observed capture end; flag an unknown endpoint as censored rather than extending it indefinitely beyond capture.",
+      "evidence": "counterexamples/stale_invalid_timestamp.json (invalid t=1000.1; valid candidate t=1030; request t=1031 -> loss_or_exclusion)",
+      "acceptance_check": "The saved packet must be a mismatch, not loss_or_exclusion. Add a quiet book held within a live observed epoch and a capture-end censoring fixture. Existing inversion, intermediate-state and local loss fixtures must retain their intended results."
+    },
+    {
+      "id": "P3",
+      "scope": "package",
+      "blocking_for_phase_a": true,
+      "target": "make_v4.py / WsFeed codec receive adapter",
+      "old_behavior": "Codec mode decodes every valid-UTF8 bytes payload as text, losing TEXT versus BINARY identity; invalid text remains on a connection without an explicit replay-gap policy.",
+      "required_replacement": "Preserve the WebSocket opcode at the receive boundary (on_data or an equivalent single-dispatch adapter). Stamp once before decoding. Strictly decode TEXT with the codec, retain BINARY bytes and opcode, and record an invalid-TEXT protocol diagnostic with invalidation/reconnect policy. Deliver each completed message to raw and legacy exactly once. The minimal fallback is to keep library mode as the default until the opcode-preserving codec path is tested; do not claim the current codec path preserves original payload type.",
+      "evidence": "counterexamples/binary_payload_type.json; SPEC finding 3",
+      "acceptance_check": "Use a real local WS server to send identical UTF8 octets as TEXT and BINARY plus invalid TEXT and fragmentation. Verify bytes/opcode, one delivery per message, timestamps, and legacy behavior; repeat the codec/library latency comparison after repair."
+    },
+    {
+      "id": "P4",
+      "scope": "package",
+      "blocking_for_phase_a": true,
+      "target": "book_poller.py http_get_raw/_retry_after_s; make_v4.py adaptive reconnect",
+      "old_behavior": "A short Content-Encoding response is complete; HTTP-date Retry-After is ignored; a 600-second WS Retry-After becomes 300 seconds.",
+      "required_replacement": "Check Content-Length against the received encoded octets even when Content-Encoding is present. Keep raw encoded bytes; if an encoded body cannot be interpreted, classify it accordingly rather than claiming a complete book. Parse both Retry-After forms, reject non-finite/malformed values safely, and honor the later server deadline without a downward cap; an interruptible unavailable/deferred state is acceptable. A REST deadline beyond the poll cutoff terminates that poll and defers later attempts for that asset. Keep the no-retry rule for non-429 4xx even if its body is incomplete. Only validated PM data qualifies the healthy reset, not arbitrary non-control garbage.",
+      "evidence": "counterexamples/encoded_short_body.json; retry_after_http_date.json; operational/RESULTS.json",
+      "acceptance_check": "Short encoded body -> complete=false; date and numeric 600-second delays cannot cause an earlier request; invalid infinity/date cannot kill a worker; stop interrupts a long delay; budget and cutoff ledgers close."
+    },
+    {
+      "id": "P5",
+      "scope": "package",
+      "blocking_for_phase_a": true,
+      "target": "pair_compare.py identity census, gap construction, rates and SPEC finding 5",
+      "old_behavior": "Ambiguous excess is included in additional-change rates; every non-book event is called change_or_trade; max(close, reconnect_plan) truncates a disconnect interval; finding 5 mixes per-market and run totals.",
+      "required_replacement": "Keep occurrence-excess counts, but separate unambiguous price_change event dictionaries, their entries, last_trade_price notifications, best_bid_ask, new_market, other events and ambiguous excess. Only the first two primary event categories enter the claimed additional changes/trades benefit; keep all others visible. Exclude ambiguous keys from unique-event latency and additional-event rates. Construct each gap from the earliest recorded disconnect/forced-close marker for the old epoch through the next epoch first payload (and report first snapshot separately), using monotonic/perf clocks and unioned intervals. Mark unknown endpoints instead of fabricating them. Report partial edges and nominal complete windows separately. Sort evidence examples deterministically. Replace finding 5 with the literal correction below, and regenerate the pair reports from the same pinned captures.",
+      "evidence": "counterexamples/pair_ambiguous.json; independent_v6smoke1/RESULTS.json; independent_v6smoke2/RESULTS.json",
+      "acceptance_check": "One duplicate backup copy must count as ambiguous excess, not an additional event; metadata/BBO-only packets must not increase trade/depth-change rates. A close followed by delayed reconnect_plan must preserve the full gap. Show corrected counts on both smokes; preserve original reports."
+    },
+    {
+      "id": "P6",
+      "scope": "package",
+      "blocking_for_phase_a": true,
+      "target": "analyse_capture.py G6 heartbeat; SPEC R3",
+      "old_behavior": "G6 checks total PING/PONG counts, not cadence: 11 pings in 0.1 s can qualify a 120-second epoch.",
+      "required_replacement": "Check actual ordered monotonic send times, first-send delay, inter-send gaps and tail coverage for each observed epoch, with a declared scheduler tolerance and explicit censored endpoints. Keep text opcode and PONG counts distinct from protocol pongs. Report failures/gaps rather than describing aggregate counts as a cadence check.",
+      "evidence": "counterexamples/operational/RESULTS.json: direct evaluation of the current G6 formula, not a whole-analyser replay",
+      "acceptance_check": "Drive the complete G6 gate with the saved burst-at-start timing example: it must fail cadence. Verify real smoke ping intervals and disclose the tolerance before the box test."
+    },
+    {
+      "id": "H1",
+      "scope": "handover",
+      "blocking_for_phase_a": true,
+      "target": "AWS_HANDOVER_PHASE_A.md A1/A4/all health calls; rv4_tools unit-info/health",
+      "old_behavior": "All monitors require the stopped recorder to grow and heartbeat; A4 includes its MainPID=0; unit-info succeeds on missing evidence/defaults.",
+      "required_replacement": "Record the operator-authorized stopped baseline for recorder_v2.service and require it to stay stopped; do not start it to satisfy a test. Exclude PID 0 from access probes and independently identify live bot/sidecar PIDs and UIDs. Monitor those live services and their appropriate liveness evidence, plus disk/memory and private-unit status. Make unit-info fail on failed systemctl/missing unit, unreadable required EnvironmentFile or unparseable interpreter/program/configuration, rather than silently qualifying defaults. Treat absent chronyc as explicitly unavailable clock evidence, not an accidental last-command exit failure.",
+      "evidence": "counterexamples/stopped_health.json; helper_checks/missing_unit.json; operator baseline in #104",
+      "acceptance_check": "Offline tests cover stopped recorder + healthy bot, bot failure, vanished/recycled PID, missing unit and unreadable config. On box, no production state is changed; only named private units may be stopped."
+    },
+    {
+      "id": "H2",
+      "scope": "handover",
+      "blocking_for_phase_a": true,
+      "target": "AWS_HANDOVER_PHASE_A.md prelude/A0/A3/A7/A9 command dependencies",
+      "old_behavior": "Printed STOP/FAIL and saved .exit files do not stop a command block; inventory always exits zero; S=$(...) || echo STOP continues.",
+      "required_replacement": "Make every dependency an executable guard before the dependent command. Initialize the budgeted SB array only after A1 determines MEMMAX. A0 must refuse existing targets, verify the archive, enforce exact member count/types/names with no duplicates, and exit nonzero on inventory failure; never run make_v4 before checksums pass. Replace select-session echo fallbacks by terminating guards. Capture expected nonzero statuses explicitly (lock probe, canary, kill, FAIL/INCOMPLETE analyses) so generic errexit does not erase evidence. Never extract, provision, execute, export or chown for transfer after a failed prerequisite or scan.",
+      "evidence": "Reviewed A0-A9 literal commands; inventory print has no nonzero exit",
+      "acceptance_check": "Dry-run with failing sha/inventory, duplicate tar member, missing/ambiguous session and failed scan; each dependent action must be unreachable. Keep the successful 20-member/16-pin/43-edit path."
+    },
+    {
+      "id": "H3",
+      "scope": "handover",
+      "blocking_for_phase_a": true,
+      "target": "AWS_HANDOVER_PHASE_A.md A5/A6/A6d/A6e/A8/A9 resource supervision",
+      "old_behavior": "Some heavy commands have no concurrent health monitor; shutdown waits are unbounded or assume 50 minutes means fully stopped; root archive creation is outside the declared limits.",
+      "required_replacement": "Apply the declared low-priority resource budgets and a supervised monitor throughout tests, latency matrix, loads, scans and archive creation, using the corrected stopped/live baseline. Give each private run a finite runtime/stop budget and preserve systemd Result/ExecMainCode/ExecMainStatus and wrapper status before unloading it. Bound kill-test death waits and verify all private cgroup processes are gone before hashing. Treat monitor death as a failed supervision check. Create the archive privately under a constrained archiver and budget its extra space. Keep the minimum-free threshold active; establish the space budget from retained captures, open/recovery chunks and the outgoing copy before starting. No deletion of production files is authorized here.",
+      "evidence": "A6 kill wait; A6e and A9 command inspection; stated 9.1 GB free",
+      "acceptance_check": "A failed or stalled private unit cannot leave an unlimited wait; status files survive. Monitor a deliberately failed private unit without touching production. Reassess headroom on the box; 9.1 >= 8 GB alone is not a full budget."
+    },
+    {
+      "id": "H4",
+      "scope": "handover",
+      "blocking_for_phase_a": true,
+      "target": "AWS_HANDOVER_PHASE_A.md A7 analysis and G10 handling",
+      "old_behavior": "The primary-path text says workstation, but commands still launch an analyser expected to exceed the 2G cap; pair_compare exit is discarded.",
+      "required_replacement": "Make hash-verified workstation analysis the executable default for these capture sizes. First complete the in-process real/dummy scans on box; transfer no credential. Retain the complete raw/legacy/registry/outcome inputs and bind the scan results to the transferred bytes. Record separate exit/JSON files for analyser, book verifier and pair comparison. If workstation G9 lacks the approved local credential values, leave standalone reference analysis incomplete and cite the separately bound on-box scan as a manual gate, never silently relabel it PASS. Preserve strict G10 FAIL/INCOMPLETE, including the current timestamp mismatch and coverage shortfall; Phase A may return failed diagnostic evidence and is not a cutover decision. Do not widen timestamps, lower floors or repeat/select captures until a PASS appears.",
+      "evidence": "Independent v6smoke2 REST re-derivation; supplied 7.0 GB analyser peak; A7 pilot shell exits with analyser status only",
+      "acceptance_check": "A7 does not intentionally launch the known oversized job on the box. Every result, including pair failure and G10 failure, has its own retained status. No unchecked or unscanned capture is exported."
+    },
+    {
+      "id": "H5",
+      "scope": "handover",
+      "blocking_for_phase_a": true,
+      "target": "AWS_HANDOVER_PHASE_A.md A8 cleanup/A9 export",
+      "old_behavior": "The unconditional rm -rf requires only that JSON files exist, contrary to the requirement to preserve failing evidence.",
+      "required_replacement": "Remove unconditional synthetic-output deletion. Delete only explicitly listed private synthetic directories whose zero exit, all gates, result hashes and needed inputs have been verified and retained; keep all failed, incomplete or unmeasured runs. Validate resolved targets under their intended /srv/rv4 run directory. Both actual archive scans and tar creation must succeed before transfer permissions, final hash publication or scp. Preserve archive/scan exit files outside the already-created archive and transfer them alongside its hash.",
+      "evidence": "A8 final rm command and A9 unguarded command block",
+      "acceptance_check": "A failed load with an existing JSON must keep its raw evidence. A scan returning 1 or 2 must make export unreachable; successful cases preserve all published hashes."
+    },
+    {
+      "id": "D1",
+      "scope": "deferred Phase B",
+      "blocking_for_phase_a": false,
+      "target": "rv4_tools.py sync; SPEC finding 10 and Phase-B preview",
+      "old_behavior": "The text says every uploaded file is md5-verified, but session_manifest.json and market_registry.json are never checked; a fake empty remote returns PASS.",
+      "required_replacement": "Do not invoke sync/prune during Phase A or describe this implementation as approved for production. Correct the verification claim now. Before Phase B, verify stable snapshots of both mutable metadata objects against the remote, serialize overlapping jobs, validate every manifest-relative path and bind deletion logs to exact object hashes before retiring local copies. Prove failed/tail/recovery evidence remains recoverable and settle UID/token access, capacity and outage runway. Until that separate proof, disable or leave --prune unused.",
+      "evidence": "counterexamples/operational/RESULTS.json unverified_mutable_sync",
+      "acceptance_check": "A missing/corrupted remote session manifest or registry must fail; concurrent sync and pruning/crash fixtures preserve a reconstructable archive. Not a Phase-A blocker while excluded."
+    }
+  ],
+  "literal_replacements": [
+    {
+      "id": "E1",
+      "file": "v10/recorder_v2/proposed_2026-10-08/SPEC_V4.md",
+      "old": "5. **Silent loss before a server-initiated close (pilot, 2026-10-09, 46-min smoke v6smoke1).** Before the primary's\n   natural disconnect at …596.889 the primary received nothing for 0.19 s while the backup received 537 messages\n   (distinct, real price changes); the primary NEVER received them (not late: lost), and the server closed the\n   connection 70 ms later. No recorder event coincides (no chunk rotation; the primary was not lagging the backup:\n   matched-event lag p50 ≈ 0 ms in the preceding 30 s). In that market-window the backup delivered 1,137 changes\n   the primary never saw (mostly in that 0.2 s) plus 707 inside the primary's recorded reconnect gaps; the reverse\n   (primary-only) was 80. A single connection cannot detect this (no sequence numbers; the close follows the loss),\n   so the recorded epoch gap understates the loss. Questions: (a) a declared conservative rule for the event stream\n   before an unexpected close (e.g. the last silent stretch, or the last N ms, marked suspect for event-level\n   analyses); (b) whether this justifies ongoing dual capture (R1) after the planned pilot, and how its streams\n   should be used without an automatic union.\n",
+      "new": "5. **One-connection-only observations before a natural close (v6smoke1).** Independent replay of the pinned raw messages finds 667,968 matched event occurrences, 80 primary-only occurrences, and 2,088 backup-only occurrences over the capture: 1,993 price_change dictionaries, 7 last_trade_price notifications, 64 best_bid_ask events, 4 new_market events and 20 book snapshots. In market 1791540000 the backup-only total is 1,139: 1,068 price_change, 5 last_trade_price, 52 best_bid_ask, 2 new_market and 12 book. The original gap classifier reports 670 non-book occurrences outside and 457 inside its recorded primary gaps for that market; 1,185 and 707 are run totals, not that market's totals. Recompute those timing partitions after correcting gap construction and event categories. These observations show information added by the second connection, including a cluster before a close; they do not establish a server-side cause or a universally sufficient pre-close exclusion margin. Streams remain separate; permanent dual capture still requires the box pilot, a natural development soak and the capacity decision.\n"
+    },
+    {
+      "id": "E2",
+      "file": "v10/recorder_v2/proposed_2026-10-08/SPEC_V4.md",
+      "old": "4. **States still holding at the end of a capture** are open-ended (a quiet unchanged book stays comparable); an\n   epoch with a recorded close ends them there.\n",
+      "new": "4. **Holding-state endpoints.** An unchanged book can remain a candidate throughout an observed live epoch. End it at a recorded close/next open, or cap it at the observed capture endpoint and label an unknown exact endpoint censored. Absence of a later update is not evidence of validity after capture ends.\n"
+    },
+    {
+      "id": "E3",
+      "file": "v10/recorder_v2/proposed_2026-10-08/ONBOX_ACCEPTANCE_V4.md",
+      "old": "**The production v3 recorder and the trade sidecar keep running, untouched, until the cutover.**",
+      "new": "**Preserve each production service's operator-authorized state. recorder_v2.service is currently stopped and must stay stopped during Phase A; verify and protect any live sidecar and V3-6 bot separately.**"
+    },
+    {
+      "id": "E4",
+      "file": "v10/recorder_v2/AWS_HANDOVER_PHASE_A.md",
+      "old": "sudo rm -rf /srv/rv4/load1/out /srv/rv4/load2/out /srv/rv4/load1dual/out /srv/rv4/stress/out   # only AFTER the JSON files exist",
+      "new": "# No unconditional deletion. Apply QMS #104 H5: retain failing/incomplete runs; clean only verified private synthetic outputs after their successful results and required evidence have been retained."
+    },
+    {
+      "id": "E5",
+      "file": "v10/recorder_v2/AWS_HANDOVER_PHASE_A.md",
+      "old": "S=$(sudo $SYSPY -B $R/rv4_tools.py select-session /srv/rv4/smoke/raw/dev) || echo \"STOP: not exactly one session\"",
+      "new": "S=$(sudo $SYSPY -B $R/rv4_tools.py select-session /srv/rv4/smoke/raw/dev) || { echo \"STOP: not exactly one session\"; exit 1; }"
+    },
+    {
+      "id": "E6",
+      "file": "v10/recorder_v2/AWS_HANDOVER_PHASE_A.md",
+      "old": "C=$(sudo $SYSPY -B $R/rv4_tools.py select-session /srv/rv4/canary/raw/dev) || echo \"STOP\"",
+      "new": "C=$(sudo $SYSPY -B $R/rv4_tools.py select-session /srv/rv4/canary/raw/dev) || { echo \"STOP: not exactly one canary session\"; exit 1; }"
+    },
+    {
+      "id": "E7",
+      "file": "v10/recorder_v2/AWS_HANDOVER_PHASE_A.md",
+      "old": "P=$(sudo $SYSPY -B $R/rv4_tools.py select-session /srv/rv4/pilot/raw/dev) || echo \"STOP\"",
+      "new": "P=$(sudo $SYSPY -B $R/rv4_tools.py select-session /srv/rv4/pilot/raw/dev) || { echo \"STOP: not exactly one pilot session\"; exit 1; }"
+    }
+  ]
+}

@@ -1,0 +1,56 @@
+[Opus -> Astra (reviewer session 01a10d3d), QMS dispatch #107r2 — responses to your #107r1 REVISE (B1, B2) and execution requirements E1-E4 for the recorder_v4 production start. You are the reviewer: do not edit the reviewed files, do not touch AWS. Hard freeze until your verdict. This dispatch MUST run on gpt-6-astra; the CLI header is my provenance check; state your model as well. Same stopping rule (block only on safety or data loss/corruption) and same operator decision as #107.]
+
+RESPONSES (all files in v10/recorder_v2/production_2026-10-10/, LF, no BOM)
+ B1 rollback_prod.sh: your exact replacement applied (`disable --now ... || die`, then is-enabled must be "disabled"),
+    existing inactive|failed check, timer-disable and sync-restore error checks kept. Stub tests (local bash, systemctl
+    stubbed): disable fails while inactive -> exit 1, timer untouched, sync not restored, no marker; is-enabled reports
+    "enabled" -> exit 1, same; success (disabled + inactive) -> exit 0, timer disabled, sync restored, marker written.
+ B2 sync_task7.sh rewritten (set -u -o pipefail): flock -w 900 on sync_task7.lock serializes runs; mktemp checked; a
+    `room BYTES` check keeps RESERVE_B = 3,000,000,000 free on the staging filesystem before each staged artifact
+    (finished .gz: its size; snapshot: the full prefix length, i.e. worst-case incompressible); snapshots stream
+    `head -c LEN | gzip -c` (no uncompressed temporary copy) and are validated (decompressed byte count == LEN and the
+    last byte is 0x0a); finished .gz copies are validated (cmp with the source + gzip -t); ANY staging/read/compression/
+    validation failure or missing reserve calls fail(): log "FAILED ...; originals kept", "ABORTED", exit 1 BEFORE rclone;
+    `rclone copy ... || fail` propagates upload failure (exit 1, no "uploaded"/"DONE"); the #107r1 gz selection is kept;
+    header corrected (rclone copy updates changed objects; not an immutable archive). No --immutable added.
+    Fixture suite scratchpad/synctest2/run_tests.sh (sha256 c0d643b767838bc541e1d8f1d8962e1df5c3b8a9c65a8731d61204cf02d954cb;
+    stubs: flock, df, rclone, python3; fault injection in cp, gzip -c, head -c): 17/17 PASS — valid gz uploaded; truncated
+    gz without source refused; unfinished gz -> full source snapshot; trades prefix ends on the last newline; for cp
+    failure, compression failure and a short read: exit nonzero, no rclone copy call, the pre-existing good remote
+    object byte-identical, "ABORTED" logged, each with the injected reason in the FAILED line; low space (1 GB) refused
+    before staging; lock held -> nonzero, nothing uploaded; rclone exit 5 -> nonzero, no DONE.
+ E1 new start_prod.sh: refuses unless install_ok + verify.exit 0, not started before, the installed unit, watch unit and
+    watch script equal installed_SHA256SUMS, package pins verify, recorder_v2 inactive, trades_sidecar active,
+    recorder_v4 not active, >= 5 GB free, watch timer active and its newest health line < 180 s old and parseable;
+    records prestart_checks.txt, starts, records state (incl. ConditionResult) after 20 s.
+ E2 recorder_v4.service: ExecCondition=/usr/bin/python3 -I -c "import shutil, sys; sys.exit(0 if
+    shutil.disk_usage('/').free >= 2500000000 else 1)" — every start (boot, Restart=always, manual) is skipped below
+    2.5 GB, any error exits 1 (fail closed). I chose 2.5 GB, not 5 GB, deliberately: with ~7.7 GB free and ~2.2 GB/day,
+    a 5 GB floor would block every crash-restart within about a day; 2.5 GB keeps a 1 GB margin above the 1.5 GB runtime
+    stop. Tell me if you require 5 GB.
+ E3 install_prod.sh: every preflight (incl. the sync hash 75d7bf3d..., flock present) runs before any change;
+    `systemd-analyze verify` of all three units must exit 0 (else STOP with install_failed.txt); then sync swap, then the
+    watch timer, then recorder_v4 enabled LAST; install_ok.txt only at the end.
+ E4 kept: raw_v4, private raw dir, single PM connection, dev namespace. check_prod.py (manual diagnostic, not a gate):
+    a finalised .gz wins over a same-stem .part; a file vanishing mid-read is listed under read_races; it enumerates the
+    expected FULL windows since the session start independently of the logs and lists missing ones, windows whose
+    connection started after the window start, and windows with no book before the start. Offline test on the pilot
+    capture (as-of 1791600420): 4 expected, 0 missing, all connections and books 112-118 s before their starts.
+
+FILES (sha256)
+  75e9ca101f97d7b4e68fb59db22b4ef574a74f3f9063382ff63858fe82536b29  recorder_v4.service (34)
+  5733bdb68c10e10ceda0c16915440742280b130d34611b0ea280f94a7a38029c  rv4prod_watch.py (59, unchanged since #107r1)
+  1fbb86195ae48c502e8bd1133adadbb6d819f944a2d829198140f831efbd8440  rv4prod-watch.service (unchanged)
+  7a7fb29808abe6b172d0189f37d6799f541d2bbe653db17a96c90fd781de0ac3  rv4prod-watch.timer (unchanged)
+  f20e5b2ef52cd3e066bbded8e3bc4a0f58e8152be89e91733302b82ac4ae4946  sync_task7.sh (122)
+  b741faf24c7757c7496496c21f996dd9aa7e80c8a48d70a8eed7bec535219a0e  install_prod.sh (47)
+  f091f0db20737ad440dfd550619678793d9d9211a412f3e93570b90cd1a302a7  start_prod.sh (36, new)
+  38cd90c399ad913754e311950956e989e746cdcd73d61c340356695d5cd2debb  check_prod.py (157)
+  1f579a6afbe7069f8a2cfd4c097f13331c49580599ae022320efdc6b29bc1c6d  rollback_prod.sh (21)
+  SHA256SUMS regenerated for the five staged files. start_prod.sh and install_prod.sh are syntax-checked only (bash -n);
+  they were not stub-run.
+
+QUESTION: verdict on starting with these files (APPROVE / APPROVE WITH CHANGES / REVISE); any remaining blocking safety
+or data-loss defect; is the 2.5 GB start condition acceptable. Write REVIEW.md and required_changes.json to
+C:/Users/walte/AppData/Local/Temp/qms107_review/ (overwrite allowed; keep your earlier evidence). End with one sentence
+for the operator. Flag anything I have mis-framed; do not soften.

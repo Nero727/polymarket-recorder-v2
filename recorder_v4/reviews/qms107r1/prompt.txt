@@ -1,0 +1,35 @@
+[Opus -> Astra (reviewer session 01a10d3d), QMS dispatch #107r1 — continuation of #107 (recorder_v4 production start). Your #107 run stopped at the Codex usage limit at 13:55 local before writing REVIEW.md or required_changes.json; it had written check_review.py and the rollback_stop_failure fixture in C:/Users/walte/AppData/Local/Temp/qms107_review/, and its last message said: "I found a safety defect in rollback: it disables the disk watchdog even if stopping the recorder fails. I'm checking two other concrete risks—the sync script copying a gzip file before it is complete, and the disk guard skipping its stop action when the unit-state query fails. The isolation settings and separate legacy directory look consistent with Phase A." The operator restored usage. You are the reviewer: do not edit the reviewed files, do not touch AWS. Hard freeze until your verdict. This dispatch MUST run on gpt-6-astra; the CLI header is my provenance check; state your model as well. The #107 prompt (v10/sol_exchange/qms107_prompt.txt) still describes the design, operator decision and stopping rule (block only on safety or data loss/corruption; terse ruling preferred).]
+
+I FIXED ALL THREE (your findings; my fixes, now under review)
+ 1. rollback_prod.sh: after `disable --now recorder_v4.service` it requires `is-active` = inactive|failed, else STOP
+    ("the watch timer and its disk guard stay active"), exit 1, no timer disable, no sync restore, no rollback_epoch;
+    the timer-disable and sync-restore steps also STOP on failure. Stub test (stop fails, is-active=active): exit 1,
+    calls = [disable --now recorder_v4.service, is-active recorder_v4.service] only, records dir empty.
+ 2. rv4prod_watch.py: the guard now stops whenever free < 1.5 GB and ActiveState is not inactive/failed — a failed or
+    empty state query also stops (systemctl stop on a stopped unit is harmless). Stub test with free = 1.0 GB:
+    query fails -> stop called; active -> stop called; inactive -> no stop.
+ 3. sync_task7.sh: in the .gz loop, a .gz whose source .jsonl still exists is skipped ("gz not final, using source";
+    EventLog._gzip_file in recorder_v4_proposed.py:150-157 writes the .gz in place and unlinks the .jsonl only after
+    compressing, so a .gz beside its .jsonl is unfinished or interrupted) and the intact .jsonl is snapshotted by the
+    existing second loop; a .gz without its source must pass `gzip -t`, else it is not uploaded and the log says so.
+    This applies to both RAW (recorder_v2's existing files) and RAW4. Fixture test (stubbed rclone/cp, local only):
+    valid gz uploaded; truncated gz without source refused; truncated gz beside its source -> the source snapshot
+    uploaded (valid gzip, full content); trades unchanged.
+
+FILES NOW — v10/recorder_v2/production_2026-10-10/ (LF, no BOM)
+  415573cf9c73a787614ed3c519733ff1c82f5d62a2297060302623e837f164a8  recorder_v4.service (unchanged)
+  5733bdb68c10e10ceda0c16915440742280b130d34611b0ea280f94a7a38029c  rv4prod_watch.py (59; was 626b5bac...)
+  1fbb86195ae48c502e8bd1133adadbb6d819f944a2d829198140f831efbd8440  rv4prod-watch.service (unchanged)
+  7a7fb29808abe6b172d0189f37d6799f541d2bbe653db17a96c90fd781de0ac3  rv4prod-watch.timer (unchanged)
+  5c6a86ba8d5c26d235f4592c2e43b154ee885b41af277c74ff85ecc9f14d7d41  sync_task7.sh (69; was 3a20c192...)
+  257a138be2562fb595bccd5de7ce1277d90f9d9528ab6698fc50ed1ee4c8d548  install_prod.sh (unchanged; still refuses unless
+     the box's current sync script is the original 75d7bf3d...)
+  eecdb0311de19e8a1a47c56f305fb716c124be415fbb86b7fc124a9d610e491f  check_prod.py (unchanged)
+  d3aca68c10d1dd19e6e170feb8a9d6520a05cd29c712bffe8df059a8529c9052  rollback_prod.sh (19; was fcc995d8...)
+  SHA256SUMS (the five staged files) regenerated.
+
+QUESTIONS: (a) Verdict on the production start with these files (APPROVE / APPROVE WITH CHANGES / REVISE), any
+remaining blocking safety or data-loss defect. (b) Your #107 questions (b)-(d): guard threshold and stop-only action;
+legacy log in raw_v4 + the sync change; anything else before the start. Write REVIEW.md and required_changes.json to
+C:/Users/walte/AppData/Local/Temp/qms107_review/. End with one sentence for the operator. Flag anything I have
+mis-framed; do not soften.

@@ -1,0 +1,37 @@
+{
+  "qms": "104r4",
+  "model": "gpt-6-astra",
+  "package_verdict": "APPROVE",
+  "reset_verdict": "APPROVE",
+  "scope": "Narrow amendment of #104r3 for the one test hash; restart isolated Phase A at W0/A0, no production cutover.",
+  "archive_sha256": "58499cb53723b21ffd6dfd0fab0ef6c9a4902fa545f8df8961b17cde9b5898cc",
+  "handover_sha256": "5098c652cb6453edcc4991d3c55ee65cbb63a9609b8cab430d06cefd079450ce",
+  "test_sha256": "008d4788c800ac6c8004c0dc923d6c8a04a7502501af3096001b9287a6b21680",
+  "reset_sha256": "d086a5623f1177a6b90e80a34976f31925406a1b71744c812d618c19abad577c",
+  "changes": [],
+  "blocking_findings": [],
+  "execution_requirements": [
+    "Verify the approved reset and archive pins before execution; keep the reset output/exit and stop on a partial failure.",
+    "Verify run1_inventory.sha256 inside the preserved run-1 directory after moving it; retain the result.",
+    "Return original run-1 A0-A5 evidence and reset/release records, clearly separate from the rerun, under both existing secret-scan scopes and hash bindings. Do not export .env files, raw unit backups or the entire backup package/venv tree.",
+    "Restart W0/A0 and obtain fresh A1-A5 PASS on the box before A6; no prior PASS file reuse, no direct continuation past A5.",
+    "Preserve existing G10, resource, scan and evidence-review rules; no production cutover or broader account/data cleanup is approved."
+  ],
+  "non_blocking_clarifications": [
+    "The reset checks service activity states, not the old sidecar PID; rerun A1 captures a fresh process baseline.",
+    "userdel is explicit, group deletion is not. A remaining private group is a provisioning issue to inspect if A2 refuses, not authorization for broader deletion."
+  ],
+  "validation": {
+    "package_pins": 16,
+    "unchanged_package_pins": 15,
+    "safe_archive_members": 20,
+    "generator_edits": 43,
+    "pytest_passed": 108,
+    "pytest_seconds": 50.3,
+    "old_paused_failures": 5,
+    "new_paused_passes": 5,
+    "new_normal_passes": 5,
+    "local_reset_cases": 7,
+    "run1_manifest_files_verified": 12
+  }
+}

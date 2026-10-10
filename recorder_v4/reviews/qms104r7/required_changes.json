@@ -1,0 +1,38 @@
+{
+  "qms": "104r7",
+  "model": "gpt-6-astra",
+  "verdict": "APPROVE",
+  "preparation_script_sha256": "9c38f3f1f74e8148ba63570f169639d8722d493263a2f4527981870eb7e3c7a0",
+  "approved_unit": "rv4-scan-canary.service",
+  "approved_stale_invocation": "9c87298071224a9f9feeb5b60a4caeca",
+  "lockprobe_ruling": "Leave rv4-lockprobe.service untouched; preserve its expected exit-2 ownership-refusal evidence. Its name is not reused.",
+  "changes": [],
+  "blocking_findings": [],
+  "approved_scope": "Run the exact preparation script once. After its successful exit, fresh E1 for all four A7 target/monitor names, then the one A7 start already authorised by #104r6 and current-invocation E3 verification. No other reset, package change or cutover approval.",
+  "execution_requirements": [
+    {
+      "id": "E1",
+      "requirement": "Preserve preparation script/hash/output/exit, A7_attempt1_stale_scan_unit.txt and E1_A7.precheck_stopped_stale_unit.txt in scanned evidence. Failed guard or unsuccessful reset means STOP; no broad reset-failed or automatic repeated preparation."
+    },
+    {
+      "id": "E2",
+      "requirement": "Require LoadState=not-found for rv4-scan-real.service, rv4-scan-canary.service, rv4-mon-a7_real.service and rv4-mon-a7_canary.service in a fresh E1 record before launch. Bind E3 proof to the new invocation and its actual supervision interval."
+    },
+    {
+      "id": "E3",
+      "requirement": "All #104r6 execution requirements remain: moved-scratch inventory and verification preserved; fresh scanner selftest and both scans pass with no hits/errors; post-scan capture hashes unchanged; W7 only after new A7.exit=0; transfer hashes/counts checked; A9 actual-archive scans pass."
+    }
+  ],
+  "deferred_hardening": {
+    "blocking_for_this_supervised_run": false,
+    "requirement": "Consolidate future retry preparation around exact unit/invocation identities, allowlisted status preservation and verified name freshness, or use unique run/attempt unit names. Do not clear unrelated expected diagnostic failures."
+  },
+  "verification": {
+    "package_archive_handover_pins_unchanged": true,
+    "local_shell_cases": 13,
+    "intended_state": "exit 0; evidence preserved; only the named failed scan unit reset",
+    "altered_states": "12 stopped with exit 1",
+    "artifacts": ["check_unit_clear.py", "checks.json", "reviewed_preparation.sh", "cases/"],
+    "limitations": "No AWS access or actual systemd operation. Local remapped Git Bash fixtures use systemctl/sudo shims. Actual box state and reported move verification remain subject to on-box guards and evidence review."
+  }
+}

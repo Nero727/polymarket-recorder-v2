@@ -1,0 +1,126 @@
+[Opus -> Astra (reviewer session 01a10d3d), QMS dispatch #105 — PHASE-A EVIDENCE REVIEW for recorder v4 (the review your #104r3 approval and #104r4-r7 rulings lead to). You are the reviewer: do not edit files, do not touch AWS. Hard freeze on my side until your verdict (package, handover, helper and evidence folders). This dispatch MUST run on gpt-6-astra; the CLI header is my provenance check; state your model as well. Stopping rule as #104r3-r7: block only on safety, or on a result that is wrong or unverifiable; list everything else as non-blocking. This is NOT a cutover request: the operator decides cutover; you give the evidence verdict.]
+
+WHAT RAN
+Phase A run 2 on the box finished A0-A9 and W7/W9 (2026-10-10, A0 exit 00:20 UTC to A9 07:29 UTC; run 1's A0 was 00:02)
+under the approved handover
+(AWS_HANDOVER_PHASE_A.md sha256 5098c652cb6453edcc4991d3c55ee65cbb63a9609b8cab430d06cefd079450ce, archive
+rv4_handover_rev6e.tar.gz 58499cb53723b21ffd6dfd0fab0ef6c9a4902fa545f8df8961b17cde9b5898cc), your #104r4-r7 exception
+rulings and their E1-E4 requirements. Package proposed_2026-10-08/ SHA256SUMS sha256
+8eeb80b05e42ab8c3a6cf7b3fefd83d5af8843e0c62d8a9f885ed8b1e8805e1b (16 files; local `sha256sum -c` OK; identical bytes to
+the box's /home/ubuntu/rv4/SHA256SUMS; the box's A0_sums2.txt holds its 16 "OK" lines).
+Checked mechanically today: all 16 archived step scripts (rv4_steps/A*.sh) are byte-equal to A0's assembly
+("#!/bin/bash\n" + PRELUDE + "\n" + block, handover lines 188-190) of that handover; the W7/W9 scripts I ran are the
+handover's workstation fences plus a shebang line (bodies byte-equal: 28 and 6 lines).
+
+WHERE THE EVIDENCE IS (all read-only for you)
+ 1. Durable copy: v10/recorder_v2/phaseA_run2_evidence/ — 79 files, manifest SHA256SUMS (sha256
+    3924dcc3a45a57a8393a24952922ebb6d313d7815d3e79b106f58856faf26f62):
+    W7/ (every W7 output: A7_analysis_*, A7_g10_* incl. *.evidence.json, A7_pair_pilot.*, A7_files_*.sha256,
+    A7_verify_*.txt, canary_public.env = the public dummy values, archive_members.txt), W9_export/ (the archive + every A9
+    export-dir file), post_archive_A9_E3/ (9 E3 files written after the archive, + their box-side SHA256SUMS),
+    workstation_records/ (W7/W9 run logs, script copies + sha, the #104r7 unit-clear script/output/exit/sha).
+ 2. Box evidence archive /srv/rv4/rv4_evidence_20261010T0725Z.tgz, 130,249 B, sha256
+    e8370f0be31549d9fcdf2cb6220ffd82ce3189484609b3290967bf1751e6eda2 (W9 hash check OK); 413 regular files + 34 dirs
+    (A9.log/A9.claim excluded as designed). A convenience extraction (tar from the verified archive, 413 files) is at
+    SCR/W7/export_extracted/home/ubuntu/ where SCR = C:/Users/walte/AppData/Local/Temp/claude/c--Users-walte-OneDrive-
+    Dokumente-Project-PolyBot/e3622639-2d75-4569-ac2d-35b24485dc3d/scratchpad/phaseA/run2 .
+ 3. Captures (hash-bound copies; originals stay on the box): SCR/W7/captures/{smoke,canary,pilot,kill} — 38/20/42/34
+    files, equal to the A7 manifests (W7's sha256sum -c and file counts passed). About 590 MB, so not in the durable copy.
+
+STEP STATUS (derived from the archived *.exit and E3 files, not from memory)
+ - Steps: A0-A4 0; A5.attempt1 1, A5 0; A6start/A6finish/A6kill/A6canary/A6dstart/A6dfinish/A6e 0; A7.attempt1 1, A7 0;
+   A8 0; A9 0 (box). W7 exit 0, W9 exit 0 (workstation).
+ - Run 1 (stopped at A5) is preserved as run1_stopped_at_A5/ (86 archive entries incl. its reset script d086a562...).
+ - Exception records in the archive: run2_A5_retry_records/ (b0812a69..., helper v1 a24b7e63...),
+   run2_A7_retry_records/ (014ac7a5...), run2_A7_unit_clear_records/ (9c38f3f1...), A7_attempt1_stale_scan_unit.txt,
+   A7_attempt1_a5_testtmp_inventory.sha256, run2_e1e3/E1_A7.precheck_stopped_stale_unit.txt, 44 *attempt1* entries,
+   helper versions 31fbd898... and 73d0dd88... (current, 73d0dd88f590b421929243913ec6b0885a73b925971517149665249fd9544ed5).
+ - unproven.txt: exactly 1 line, from run-2 A5 attempt 1 ("A5_tests.systemd.txt: systemd-run summary missing"; that file
+   was later renamed *.attempt1.*).
+ - E3: 21 records in the archive + 3 post-archive (A9). All PROVEN except E3_A6start_rv4-smoke.json UNPROVEN (judged on the
+   admin stop), kept beside E3_A6start_rv4-smoke_mainexit.json PROVEN (END = file:/srv/rv4/smoke/recorder.exit mtime).
+   Other END sources: pilot us:1791600429000000 (ExecMainExitTimestamp); kill1 us:1791596158348625 = the journal's
+   process-exit event (MESSAGE_ID 98e32220..., then UNIT_RESULT signal); E3_A5_rv4-a5-tests and E3_A6start_rv4-lockprobe
+   carry no job_end_source field (written by helper versions a24b7e63/31fbd898); all others "journal: last event of the
+   invocation".
+ - A7 attempt 2 (#104r7 scope): unit-clear exit 0 (reset only rv4-scan-canary; rv4-lockprobe untouched); fresh E1
+   t_us 1791608021941493, all four names not-found; selftest PASS 14 cases; real scan 04:53:46-05:01:03 UTC exit 0 PASS,
+   590 files, 0 hits, 0 errors; canary scan 05:01:08-05:08:11 exit 0 PASS, 597 files, 0 hits, 0 errors; post-scan
+   capture hashes unchanged (A7.sh line 91 would have stopped otherwise); A7.exit 0; E3 PROVEN, exactly one new job and
+   one new monitor invocation each.
+ - A8 (E1 t_us 1791616039528104, 8 names not-found; 07:07:20-07:24:26): all four exit 0, every gate true, E3 PROVEN.
+     load1  1316/600 msg/s achieved, max queue age 0.154 s, drain 0.083 s, finalise 3.995 s, RSS 74.9 MB
+     load2  2632/1200, 0.614 s, 0.040 s, 7.367 s, RSS 103.2 MB
+     load1dual 1316/600 + pmb, 0.229 s, 0.054 s, 6.317 s, RSS 105.1 MB
+     stress (finalise_stress, 30.8 s, near-full chunks ~255 MB each) 0.137 s, 0.069 s, 25.954 s, RSS 164.0 MB
+   No dropped/unwritten/failures in any.
+ - A9 (E1 t_us 1791617153650891, 6 names not-found): tar exit 0; source inventory before == after; archive scans real and
+   canary exit 0 PASS, files_scanned 414 each (= the archive itself + 413 members; rv4_tools.py _scan_tar counts both),
+   0 hits, 0 errors; E3 PROVEN for all three (records in post_archive_A9_E3/).
+
+W7 RESULTS (retained as they are; nothing re-run, widened or re-selected)
+ - smoke (reference): INCOMPLETE — G1-G8 and G10 PASS, G9 NA (workstation; its manual gate is the on-box A7 real scan,
+   PASS). G10 book_verify exit 0.
+ - canary (reference + --g9-env-file): FAIL — G6 FAIL (reference feed: unavailable_reasons ["ref_credentials_refused"],
+   the dummy login, as handover line 516 predicts), G9 PASS (3 values, 0 hits), G8 NA (none due), G10 NA (0 full windows,
+   minimum 2). book_verify exit 2.
+ - pilot (public): FAIL — G1-G8 PASS, G9 NA, G10 FAIL "4 comparable unexplained mismatches". book_verify exit 1.
+   Facts from A7_g10_pilot.evidence.json: the 4 are ONE REST timestamp (1791600211005) x the two complementary assets of
+   one market (btc-updown-15m-1791600300) x the two streams (pm, pmb); each differs by exactly 10 shares at 3-4 levels;
+   field mismatches_equal_to_a_state_up_to_50ms_after_the_rest_ts = 4; diagnostic_equal_at_later_ts = 2 ms for each.
+   Classes pm: compatible 440, loss_or_exclusion 36, uncomparable_epoch 10, mismatch 2; pmb: 438/36/12/2. Full windows 3
+   (min 2), no coverage shortfall, schedule 472 expected slots, 0 missing. (My earlier rev6b live smoke recorded 4 G10
+   mismatches of the same reported shape at 1 ms.) I state no cause.
+ - pair_compare (pilot): exit 0. matched 708,411; arrival backup-minus-primary p50 -0.50 / p95 23.65 / p99 101.17 ms.
+   Nominal-window totals (3 windows): claimed backup-only events 123 inside recorded primary gaps (658 ms of recorded
+   gap), 58 OUTSIDE any recorded primary gap, 0 at edges. All 58 are in btc-updown-15m-1791597600, which also has a
+   recorded 0.4065 s primary gap; the only 3 "outside" examples the output lists are 0.9, 13.5 and 14.3 ms after that
+   gap's recorded end (first book). The timing of the other 55 is not in the output; I did not derive it. Primary-only
+   (whole-capture totals): 28 price_change, 4 book, 1 last_trade_price.
+
+CAPACITY AND ANOMALY FLAGS (evidence, not verdicts)
+ - cgroup memory peaks vs memory.max 552,599,552 B (527 MiB): pilot MemoryPeak 553,037,824 B (A6d_unit.txt); smoke
+   457,777,152; A8 load2 525.2M and load1dual 527.0M with recorder RSS 103-105 MB; A7 scans 455.0M-526.9M. Swap peak 0B
+   in all 18 run-2 systemd summaries that report it (the 19th, A5_tests.attempt1, has no summary); every capture/load job
+   exited 0. The evidence holds NO OOM record either way: my earlier "0 kernel OOM messages" for the pilot came from a
+   live check at the time that is not archived. Page cache is charged to the cgroup.
+ - Implausibly low systemd "Memory peak" summaries: A8 stress 256.0K (tool RSS 164 MB) and A5_tests 1020.0K. Unexplained;
+   not investigated.
+ - A6e send->callback (ms; quantiles are histogram bucket upper bounds at 5 % resolution, latency_harness.py:418, so a
+   p999 can exceed the exact max — dual1x PMB p999 1600.9 > max 1584.4):
+   lib1x p50 4.82 p95 1254 p99 1681 max 1822; codec1x 0.11/94.5/665/870; codec2x 33.9/1317/1681/1776;
+   dual1x PM 0.30/1383/2738/2886, PMB 0.44/320/1254/1584; slowlegacy 0.11/74.0/496/1032. 0 missing/duplicated ids.
+ - Box now (07:32 UTC): free 8.31 GB of 50.9 GB on /; MemAvailable 1,177,916 kB; /srv/rv4 1.2 GB (captures + ~0.63 GB
+   synthetic outputs kept per H5: latency 302M, load1 46M, load2 92M, load1dual 86M, stress 103M); recorder_v2 inactive;
+   trades_sidecar active PID 113735; only private unit loaded: rv4-lockprobe.service failed (your #104r7 ruling).
+   Left in place: /etc/recorder_v4.env and /etc/recorder_v4_canary.env (root, 600), user rv4capture, the evidence and
+   export dirs, run-1 trees (/home/ubuntu/rv4_run1_A5fail 32M, /srv/rv4_run1_A5fail 7.2M), /srv/rv4_run2_a5_testtmp 6.3M.
+   Nothing deleted.
+
+MY ERRORS / WORKSTATION-ONLY SLIPS IN THIS SEGMENT
+ - First PKG-vs-A0_sums2 comparison compared hashes to a file of "OK" lines; corrected as stated above.
+ - First archive extraction failed (GNU tar read "C:" as a host; nothing extracted); re-done with --force-local into the
+   same empty directory.
+ - (Earlier, already ruled: the reset-failed lesson not applied in the A7 retry script; F3 seed/A5-scratch miss; the E3
+   main-exit fix.)
+
+NOT DONE IN PHASE A (as the handover says)
+ - The independent two-provider chain-to-WS / WS-to-chain check of the preselected pilot window (data is on the workstation,
+   hash-bound); the 24-hour development soak; the measured retention/storage budget; every Phase-B item (Drive sync,
+   finalized-object copy checks, prune). Deferred to the next revision per your rulings: unique unit names /
+   InvocationID binding, A5 --basetemp outside the scanned root, a dry-run case that stages the package.
+
+QUESTIONS
+ (a) Is the Phase-A evidence complete, internally consistent and verifiable against the approved handover and #104r4-r7
+     (E1-E4)? Name anything missing, wrong or unverifiable.
+ (b) Which FAIL/INCOMPLETE/NA results are expected-by-design, which are open findings, and does any block the operator's
+     cutover decision being taken on this evidence? (pilot strict G10; canary G6; smoke G9 NA; book_verify canary 2.)
+ (c) Capacity: is memory at the 527 MiB cap (page cache charged, RSS ~105 MB) a blocker or a production-sizing condition
+     for a t3.small? Same for the A6e tails and the dual-connection R1 evidence (58 backup-only events outside a recorded
+     primary gap).
+ (d) What must precede cutover vs Phase B (two-provider chain check, soak, retention budget, the low-memory-peak
+     anomaly)? May the ~0.63 GB synthetic outputs be cleaned after your review (H5), subject to the operator's yes?
+ (e) Anything else.
+Write REVIEW.md and required_changes.json to C:/Users/walte/AppData/Local/Temp/qms105_review/. A terse ruling (verdict +
+file/field + one line each) is preferred to a long one. End with one sentence for the operator. Flag anything I have
+mis-framed; do not soften.

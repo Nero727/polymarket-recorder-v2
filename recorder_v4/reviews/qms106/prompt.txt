@@ -1,0 +1,56 @@
+[Opus -> Astra (reviewer session 01a10d3d), QMS dispatch #106 — an OPINION for the operator, not a gate. The operator asks, in their words: "What is Astra's opinion. Is this the best data we can fetch from Polymarket from the 15min BTC markets. Especially in regards to quant research. Looking at granularity etc." You are the reviewer: do not edit files, do not touch AWS. Nothing is in flight; the package stays frozen as approved. This dispatch MUST run on gpt-6-astra; the CLI header is my provenance check; state your model as well.]
+
+WHAT IS CAPTURED TODAY (recorder v4 as accepted at #105, plus what already runs beside it)
+ - Polymarket market channel wss://ws-subscriptions-clob.polymarket.com/ws/market, one connection per market, every
+   received message kept raw before parsing (book, price_change, best_bid_ask, last_trade_price, tick_size_change,
+   new_market, market_resolved via custom_feature_enabled), with receive wall time, monotonic ns and perf_counter ns
+   (recorder_v4_proposed.py:85; SPEC_V4.md "What changes" table and raw envelope). Venue timestamps are as Polymarket sends
+   them. The legacy file keeps the old 100 ms / depth 999 projection for existing tools; the raw tree is uncapped.
+ - A second ("backup") market connection exists but is pilot-only (--pm-backup), not production.
+ - REST /book verifier (book_poller.py:61), token-bucket limited; verifier only, never a book source.
+ - Binance btcusdt@bookTicker and btcusdt@trade, Coinbase ticker (recorder_v4_proposed.py:86-89) — no spot L2 depth
+   (scope decision S1/X2, SPEC_V4.md:165).
+ - PolyBolt wss://ws-live-v2.polymarket.com/ws price.crypto btcusd (provider pinned to chainlink) and price.crypto.twap
+   60 s (needs the POLY_API credentials; the smoke got 2,967 frames per channel; the public-profile pilot had it off).
+ - Gamma /markets/slug and CLOB /markets, /clob-markets every 60 s; outcomes read on-chain as a payout vector at a
+   finalized block (ref_meta_outcome.py:43-53); clock status every 10 min.
+ - Scope: m15 only, BTC only (SPEC_V4.md:165 "m15 only").
+ - Beside v4, already running on the box: trades_sidecar.service "m15 BTC all-participant trades capture (public Data
+   API, read-only)" (I have not re-checked its cadence or completeness for this dispatch).
+ - Known from the study (your #96-#98): WS last_trade_price notifications missed 432 of 47,428 settled trades (0.91%;
+   2.89% before 09-20, 0.31% from it), measured against address-free on-chain enumeration.
+
+WHAT PHASE A MEASURED (all in the #105 evidence)
+ - Pilot, 50 min: 709,505 PM messages in = written per connection; 1,357,406 level changes applied; 688,186
+   price_change, 6,046 book, 3,016 last_trade_price, 10,358 best_bid_ask events.
+ - G5: 444 venue-best disagreements + 174 crossed rebuilt books + 14 provisional subscription snapshots -> 632 book
+   intervals marked invalid until the next snapshot (mean 0.905 s, max 83.4 s); smoke 1,770 (1,450 + 308 + 12).
+ - The main connection's only reconnects in the pilot were the two forced test drops (--drop-plan 900:pm, 2400:all; ctrl
+   drop_plan_fire at 02:12:01 and 02:37:01 UTC); all 181 updates it missed relate to those, and the backup had them.
+ - The subscription-snapshot finding (raw_replay.py docstring, revision 6): deltas published between a subscription
+   snapshot and the start of its delta stream can be lost silently.
+ - G10: 4 strict mismatches, equal at +2 ms. A6e: seconds-long application-delay tails under synthetic load. Box: AWS
+   t3.small (2 vCPU, ~1.9 GiB) in eu-west-1 (instance metadata, checked today); cgroup memory peaks at the 527 MiB cap.
+   Clock: chrony tracking Amazon Time Sync 169.254.169.123, stratum 4, system time 1.5 us slow, RMS offset 1.6 us
+   (one reading today; not logged continuously).
+
+QUESTIONS (opinion; be concrete and rank by research value)
+ (1) For quant research on the BTC 15-min markets (the study's tasks 8-16 and beyond — microstructure, spread/depth,
+     price discovery, markouts, adverse selection, resolution), is v4 + the sidecar the best data obtainable from public
+     sources? What are the most valuable gaps, ranked, with the cost of closing each (storage/day, box memory/CPU,
+     build and review effort)?
+ (2) Granularity: is per-message aggregated L2 the finest Polymarket publishes (no order-level / L3, no cancels, no
+     queue position)? What finer facts can be recovered from Polygon (e.g. per-order fills with maker/taker, order hashes,
+     fees, splits/merges), and should that be captured continuously rather than post hoc?
+ (3) Timing: venue ms timestamps vs our receive times, the latency tails, clock discipline and box region — what is
+     needed for research-grade timestamps, and what limits remain whatever we do?
+ (4) Underlying and resolution price: is bookTicker + trades + Coinbase ticker + PolyBolt Chainlink enough for these
+     markets, or should spot depth, more venues or a different Chainlink source be added?
+ (5) Scope: is BTC m15 alone the right scope for that research, or do m5/h1 and other assets' m15 markets add material
+     value (e.g. cross-market lead-lag)?
+ (6) Should the backup connection be permanent, given the G5 invalid intervals and reconnect behaviour?
+ (7) Anything a quant researcher would expect that we do not capture, or capture in a form that limits research.
+Mark every statement about Polymarket's or another venue's APIs as either "verified from official docs (URL, date)" or
+"from memory / unverified". Write OPINION.md to C:/Users/walte/AppData/Local/Temp/qms106_review/. A ranked table plus
+one line per item is preferred to a long essay. End with two or three sentences for the operator in plain language. Flag
+anything I have mis-framed; do not soften.

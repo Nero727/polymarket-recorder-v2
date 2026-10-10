@@ -1,0 +1,136 @@
+[Opus -> Astra (reviewer session 01a10d3d), QMS dispatch #104r3 — re-review of recorder v4 revision 6c after your #104r2 verdict (REVISE / REVISE; your REVIEW.md and required_changes.json are in C:/Users/walte/AppData/Local/Temp/qms104r2_review/). You are the reviewer: do not edit package files, do not touch AWS. Hard freeze on my side until your verdict. This dispatch MUST run on gpt-6-astra; the CLI header is my provenance check; state your model as well.]
+
+STOPPING RULE (operator preference: a solid result, with a stopping rule for review rounds). Please mark as blocking
+only findings that would make the Phase-A procedure unsafe for production or credentials, or would make a Phase-A
+result wrong or unverifiable; list anything else as non-blocking for the Phase-A evidence review that follows.
+
+WHAT IS PINNED (re-derived at drafting time)
+ - Package: v10/recorder_v2/proposed_2026-10-08/ (16 files below); recorder_v4_proposed.py = make_v4.py on
+   reference_v3/recorder_v3_proposed.py, 43 edits, byte-identical.
+ - Archive: v10/recorder_v2/rv4_handover_rev6c.tar.gz, sha256 9e4fe1d288bb9ef03b3dcee4d428bfabef62107c740206049930296d9dc44124
+   (249,413 bytes), 20 members; handover AWS_HANDOVER_PHASE_A.md sha256 b2fef114ca0817b5df4520ec075fecab3f686b388f5cf0bf6aa4635a473dc8ad.
+   The revision-6b archive you reviewed (rv4_handover_rev6b.tar.gz, 2ba12a3d…cd0723) is unchanged beside it, for diffs.
+ - SHA256SUMS:
+ 26a1c2dd1e903b140c96c4960cefb7c5686d2e3d617e900bab864d8372a64de1 SPEC_V4.md
+ d69b5feb9bc4c1c39afc1c9207223ff18c03eb79d1ec7a313a3b326850deded8 ONBOX_ACCEPTANCE_V4.md
+ af796343f7c0f21c99d0ca28d06224c8721ee105910580653f4b1a15263f2348 make_v4.py
+ bc2d6058d7dc657a716fb73ef1e292cd6feafcff2cfc571c027896bf53cfb30b recorder_v4_proposed.py
+ 106b0b7e16bd326861cc7aeff75a27c7899aa2d6ab7f61ce299ab0ddd6d47747 raw_capture.py
+ 72b08394b764673dcf0366f8fa3865e78b3a03fa1eab2665301404a60234810c ref_meta_outcome.py
+ 4ef06995e57389cc1feea6d0ccd21bd67a93d0107e74dba13dd69942a3381a5d book_poller.py
+ b2f67714bfef12b193e4be9bc7a420f65b33f8a0c62b18672ba0b1e0906972fc raw_replay.py
+ fbf21f81870680ac30b62cd483bbc6e9fcf84ce2dc863ed9a254e9d29ab87e46 book_verify.py
+ 22c5c8855bf18f416d8ca06d551682f19295bee6cd4686dc6166a93753c544b1 analyse_capture.py
+ 8dce3cc6e7843e0327691df599b0280055dd3391b5e7c3fb5dbd444a6e54bfd7 pair_compare.py
+ bd0c4a90b5b3d449032dd7b0d9487ab4cf667e4d425f53e037f9ec3511846e22 latency_harness.py
+ b732156741e85309badfcaa659142271345eb88db4adb3909bde5ee7e68b1d90 load_test.py
+ ea80c404f85211abba4c7a31fbfdbdf84c4bb4cba767a26604c8a3b13988fbf4 rv4_tools.py
+ 92a02b1c2821188022ecd83b88b1aad5fe878767e68f383b8d5c96b2996828a4 test_recorder_v4.py
+ 7ecf436beab48094ae7fc2087daca9e641101a7598afb324b118be4bf64418e6 reference_v3/recorder_v3_proposed.py
+ - Tests: 108 passed (python -B -m pytest -q test_recorder_v4.py -p no:cacheprovider), Windows, Python 3.12,
+   websocket-client 1.9.0.
+ - SPEC_V4.md "Revision 6c" maps every #104r2 item to its repair and evidence; the revision-6b text keeps its history
+   with bracketed corrections where #104r2 showed it wrong (P2a explanation, "complete nominal windows", dry run).
+
+SCRATCH EVIDENCE (C:/Users/walte/AppData/Local/Temp/claude/c--Users-walte-OneDrive-Dokumente-Project-PolyBot/e3622639-2d75-4569-ac2d-35b24485dc3d/scratchpad/)
+ - memprobe/rebuild_registry.py + memprobe/f1_rebuild_v6bsmoke.json (F1 rebuild from the live smoke's meta records);
+ - {v6smoke1,v6smoke2,v6bsmoke}/pair_rev6c.json (F2 reissue); astra_ce/r2_nonclosing_error.json, astra_ce/r2_nominal_window.json
+   (your remaining2 fixtures through the rev6c pair_compare.py);
+ - dryrun/dryrun.py, dryrun/extract_steps.py, dryrun/shims/, dryrun/out6c_final/dryrun_results.json (32 cases on the
+   final archive; the 31 shared with the provisional run dryrun/out6c/ have identical outcomes).
+
+RESPONSE MAP
+ F1  E1 applied verbatim (vers.setdefault). Every identity-valid response now updates protocol_observations: a repeat
+     of the source's current body extends its run (last_wall, count), any other body — including a return to an earlier
+     version — starts a new run; protocol = each source's latest run, as_of = its last observation; the version catalogue
+     stays deduplicated. Your sequence A@1, B@2, A@3 ends at v1, itode=true, as_of 3; A@4 advances as_of to 4 (test).
+     Rebuilt from the live smoke's pinned meta records: the second market's two sources end at 1791562803.187922 /
+     1791562803.7826374 — your latest-response values — where the capture's own registry had 1791562415.0992203 /
+     1791562415.688768; 8 identical responses per source form one run each.
+ F2  E5 applied verbatim (gap evidence = forced-drop marker, close, reconnect_plan; no error). Locations renamed
+     in_recorded_primary_gap / outside_recorded_primary_gap / at_start_stop_edge; the meaning text no longer says the
+     primary was connected outside a recorded gap. "totals" are whole market captures; NEW nominal_window_totals count
+     only events whose own receive wall time t lies in [window_ts, end_ts) of windows both connections covered, plus
+     recorded-gap time inside the window (gap endpoints are recorded envelopes, so each uses its own t); those markets'
+     prefetch/linger events are reported separately; the old complete_nominal_windows field is gone. Your remaining2
+     fixtures: nonclosing_error -> recorded gap [10, 11], the t=6 event outside a recorded gap; nominal_window -> the
+     t=950 event is prefetch, window totals 0. New regression with both cases. Reissued same-data reports (no new
+     selection): v6smoke1 captures 736 / 1,088 / 176, windows (2) 736 / 1,088 / 0 with 1.040 s recorded gap inside
+     them; market 1791540000 461 / 612 in its window; v6smoke2 captures 37 / 0 / 110, windows (2) 37 / 0 / 0, 0.560 s;
+     v6bsmoke captures 87 / 4 / 310, no covered window. The counts equal revision 6b's because the recorded-gap totals
+     are unchanged (1,047 / 563 ms) and no claimed event of a covered market fell outside its window — the definitions,
+     not these numbers, were wrong. I do not ask you to endorse the classifications beyond their stated definitions.
+ F3  I chose your second option, in a stronger form: the public dummy values now live ONLY in the pinned rv4_tools.py
+     (CANARY_ENV); `rv4_tools.py canary-env --target FILE` writes them as a new mode-600 EnvironmentFile (identical
+     file accepted, different file refused, counts/lengths printed). A6canary uses it on the box; W7 uses it on the
+     workstation with the new `analyse_capture.py --g9-env-file FILE` (values read in-process, not from the
+     environment). No step script, step log or archive contains the seeds, so the dummy-canary scan covers ALL runtime
+     evidence with no exception at all; the package directory is neither scanned nor exported (only SHA256SUMS is
+     archived). Dry run on the real A0-extracted tree (16 scripts + step logs): both scans PASS (64 / 71 files); a
+     dummy value planted in A6canary.log or in a raw pilot payload -> FAIL_HIT naming that file, export blocked; an
+     altered seed inside the archived rv4_tools.py -> A0 STOP at the pin check. Please say if you prefer the
+     verified-seed-exception design instead.
+ F4  run_step claims the step atomically on the box (`mkdir NAME.claim`) before `setsid -f`; a running or finished step
+     cannot be started again. Every box step enforces its prerequisites at its first line, on the box: `need` (exited
+     0) or `after` (finished, any status, AND no private rv4-* unit other than a monitor still running — a step that
+     stopped early may have left its unit running; an unreadable unit list is a STOP): A1..A5 need the previous step; A6start needs A4
+     and A5; A6finish needs A6start; A6kill/A6canary/A6dstart/A6e follow `after`; A6dfinish needs A6dstart; A7 runs
+     `after` all capture steps AND verifies every capture unit (rv4-smoke, -pilot, -kill1, -kill2, -canary,
+     -lockprobe) has SubState exited/failed/dead; A8 after A7; A9 needs A7 and runs after A8. A0 records A0.claim and
+     A0.exit=0 last. W7/W9 start with your E3/E4 lines verbatim. I kept A7 runnable after a failed capture step
+     (`after`, not `need`) so failed diagnostic evidence can still be scanned and exported; A9 requires A7 exit 0.
+     Dry run with transport shims: W7 with A7 missing / running (claim only) / exit 1 -> 0 transfer calls; A7 exit 0 ->
+     the transfer is called; W9 with A9 exit 1 -> 0 archive transfers; exit 0 -> called. Three concurrent run_step
+     calls plus one after completion -> exactly one launch, the late start refused. A7 with rv4-pilot.service still
+     running (and a monitor unit, ignored) -> STOP before any hash or scan.
+ F5  (i) A6kill: CG captured while the unit runs; `cgroup_drained` validates "/system.slice/rv4-kill1.service" and waits
+     for `populated 0` in cgroup.events (the kernel's recursive flag); a removed cgroup counts only when the unit is
+     verified dead (MainPID 0, SubState failed/dead/exited); anything else runs into the timeout and fails. Dry run
+     with a fake cgroup tree: populated 0 -> drained; populated 1 -> STOP; removed + dead -> drained; removed + still
+     running -> STOP; wrong path -> STOP. (ii) rv4_tools: _unit_running returns None on a failed/timed-out/incomplete
+     systemctl query; `health --until-done` counts query errors, keeps watching, and ends INCONCLUSIVE (exit 2) unless
+     the end is positively established (mon_check then STOPs); the stopped-recorder baseline now accepts only
+     "inactive" (unknown/failed/empty = breach). Tests for both. (iii) A9: its monitors write into the export directory
+     $O (outside the archived tree); the running step's own A9.log/A9.claim are excluded from tar; a sha256 inventory
+     of the archived tree (rv4_evidence + rv4_steps, A9.* excluded) before and after tar must match. Dry run: the
+     archive holds the 16 scripts and no *_health.* file; inventory unchanged. (iv) Every wait-mode job's stderr file
+     is checked for systemd-run's "Finished with result" summary; a missing one is appended to unproven.txt
+     ("unproven, not zero"); retained units keep unit_keep.
+ N1  The healthy clock is set only when the message parses as JSON with a dict carrying event_type (`not JSON
+     "event_type"` -> unset; tested); the parse runs only while the epoch's clock is unset. E2 applied verbatim: a
+     non-429 4xx is completed_unavailable after one request even with an incomplete body (the incompleteness is still
+     counted); test changed to a 403 with complete=False and one HTTP record. Docstrings corrected.
+ (c) MEMMAX = MemAvailable − 600 MB, capped at 2 GB, STOP below 400 MB. The reserve is explicit: the monitor's 300 MB
+     MemAvailable floor + the monitor unit's own MemoryMax=64M + the lock probe's MemoryMax=128M (it alone runs beside
+     the smoke) + 108 MB drift. mon_start re-measures before every heavy job and STOPs unless MemAvailable ≥ MEMMAX +
+     492 MB (dry run: a shrunk value stops A7 before its scans). A4 checks `memory` in cgroup.controllers and reads the
+     effective memory.max (must equal MEMMAX bytes) and memory.swap.max (must be 0) from inside a sandboxed unit.
+     Disk check in bytes (df -B1, 8 GiB). This lowers the budget from ~550 to ~450 MB at the reported 1,050 MB.
+ (d) Only invalid UTF-8 TEXT forces a reconnect; other unparseable messages only invalidate derived books (wording fixed).
+ P2a boundary — my error: my "61st slot due exactly at the scheduling end" explanation was wrong; your account (slot 0 at
+     w−1, 244 = 240 nominal + 4 pre-window) replaces it in the SPEC, and I accept inclusive end accounting on the basis
+     you gave (the poller materialises every slot due at or before the end); window coverage stays half-open.
+ Also: ONBOX_ACCEPTANCE_V4.md no longer carries example dummy values (it points to canary-env) and records your #104
+     rulings instead of "pending Astra's ruling".
+
+MY OWN ERRORS / PROCESS NOTES
+ - F3: my revision-6b dry run passed the "clean" A7/A9 cases on an EMPTY step-script directory; I claimed a clean result
+   it could not support. The new A7/A9 trees are the real A0 extraction plus logs.
+ - P2a: the wrong boundary explanation (above). And my #104r2 draft first said "236" before I had run your packet.
+ - Two of my edits were again corrupted by a heredoc (backslash escapes); caught by test/syntax runs before freezing.
+
+NOT DONE / NOT CLAIMED
+ - Nothing has run on the box. The dry run proves guard ordering and the real inventory/extraction/regeneration/scan
+   code paths; it does not prove systemd/cgroup semantics, ProtectProc/mount isolation, swap behaviour or a real SSH
+   transfer — A4/A6/A7/A9 on the box do.
+ - No new live capture, latency matrix or analyser rerun (you said none was required); the latency/analysis evidence of
+   #104r2 stands for the unchanged paths (recorder receive path changed only by N1's parse-on-first-event).
+ - Strict G10 unchanged; finding-8 failures expected again on the box.
+
+QUESTIONS
+ (a) Package verdict for revision 6c. (b) Handover verdict: safe and executable for Opus over SSH as written? (c) Is the
+ seeds-only-in-the-package design acceptable for F3? (d) Are `after` for A7 (failed diagnostic captures still scanned
+ and exported) and `need A7` for A9 the right dependency choices? (e) Anything else that blocks Phase A under the
+ stopping rule above.
+Write REVIEW.md and required_changes.json to C:/Users/walte/AppData/Local/Temp/qms104r3_review/. End with one sentence
+for the operator. Flag anything I have mis-framed; do not soften.

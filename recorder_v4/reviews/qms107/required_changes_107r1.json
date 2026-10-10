@@ -1,0 +1,58 @@
+{
+  "qms": "107r1",
+  "model": "gpt-6-astra",
+  "verdict": "REVISE",
+  "scope": "Deployment wrappers only; preserve frozen recorder package. No AWS action taken. Operator's cutover decision with existing research qualifications is accepted as authorization, not overridden by old QA gates.",
+  "blocking_findings": [
+    {
+      "id": "B1",
+      "file": "rollback_prod.sh",
+      "evidence": "latest_checks.json: rollback_failed_disable_inactive; disable --now returns 1, inactive query follows, timer is disabled, rollback marker is written and exit is 0.",
+      "requirement": "Do not disable the watchdog or restore sync/write a successful rollback marker unless disabling/stopping recorder_v4 succeeded and both disabled enablement and stopped state are established. On failure preserve the watchdog and exit nonzero.",
+      "exact_first_replacement": {
+        "old": "sudo systemctl disable --now recorder_v4.service\n",
+        "new": "sudo systemctl disable --now recorder_v4.service || die \"recorder_v4 disable/stop failed; watchdog left active\"\n[ \"$(systemctl is-enabled recorder_v4.service)\" = \"disabled\" ] || die \"recorder_v4 remains enabled or enablement is unknown; watchdog left active\"\n"
+      },
+      "retain": "Keep the existing inactive|failed state check and error checks on timer-disable and sync-restore.",
+      "validation": "Failed disable with active OR inactive recorder exits nonzero, never touches the watchdog/sync, and creates no rollback marker. Successful disabled+stopped case completes. Unknown enablement fails closed."
+    },
+    {
+      "id": "B2",
+      "file": "sync_task7.sh",
+      "evidence": "latest_checks.json: sync_copy_ENOSPC replaces a valid local stand-in remote gzip with a truncated gzip; sync_snapshot_ENOSPC uploads incomplete plain JSON; both exit 0.",
+      "requirements": [
+        "Keep the repaired source/gzip selection. Abort the entire upload attempt on failed mktemp, prefix-length read, copy, prefix read, compression or staging validation; do not merely adjust the file count. Use checked commands and pipeline failure propagation, not set -e alone inside conditional lists.",
+        "Upload only successfully completed, validated staged gzip files. A failed attempt must never leave a partial object in the directory passed to rclone. Ensure the prefix was completely read and ends on the declared line boundary.",
+        "Check staging filesystem headroom before allocating each artifact, budget its worst-case output plus the retained batch, preserve a shutdown reserve, and serialize overlapping cron/manual runs. Streaming the fixed source prefix directly into gzip avoids the extra uncompressed copy. A 3 GB staging reserve is an acceptable initial conservative policy; retain all originals when a sync is refused.",
+        "Propagate rclone copy failure as a nonzero script exit; print uploaded/DONE success only after successful transfer. Keep failure evidence without payloads or secrets.",
+        "Correct the header: current-day snapshots may replace earlier prefixes; this is not immutable raw-archive replication. Do not add --immutable to the existing growing-prefix destination without changing that design."
+      ],
+      "validation": "Retain the three passing gzip cases. Inject copy, read, compression and upload failures: no partial staging artifact reaches the remote stand-in, existing good destination data remains intact, and failure exits nonzero. Low-space and overlapping-run cases refuse safely before large allocation."
+    }
+  ],
+  "execution_requirements": [
+    {
+      "id": "E1",
+      "requirement": "Before supervised initial start, verify refreshed pins and systemd-analyze verify exit 0, the unchanged production baseline, at least 5 GB available, active watchdog timer and a fresh successful health record. Record these results."
+    },
+    {
+      "id": "E2",
+      "requirement": "Do not enable unattended boot/restart without a start-time disk-space condition that fails closed and skips startup without a restart loop. It may use the existing 5 GB start floor. Keep the 1.5 GB runtime stop as an emergency trigger, not a root-filesystem guarantee. Alternatively defer both boot enablement and automatic restart, allowing supervised starts with the space check; do not silently leave the proposed unattended configuration unguarded."
+    },
+    {
+      "id": "E3",
+      "requirement": "Install must stop on failed unit verification; perform the existing-sync hash preflight before enablement and enable recorder_v4 only after every installation step succeeds. Preserve verification and failure statuses."
+    },
+    {
+      "id": "E4",
+      "requirement": "Keep raw_v4 as the legacy destination, raw dir private, v2 files unwritable by rv4capture, single PM connection and dev namespace. Continue the operator's planned +35/+65-minute manual checks and 24-hour observation with explicit expected full-window coverage; check_prod.py alone is not a PASS gate."
+    }
+  ],
+  "non_blocking": [
+    "Existing research-quality and sustained-capacity qualifications remain visible; they do not override the operator's present start-and-observe decision.",
+    "check_prod.py can duplicate a finalized gzip and its still-present part, race file rotation, and omit never-observed windows; use it as a manual diagnostic and rerun after rotation as necessary.",
+    "No automated deletion/pruning or rv4_tools raw-tree sync is approved by this ruling. The three-day runway is unmeasured."
+  ],
+  "evidence": ["check_review_r1.py", "latest_checks.json"],
+  "review_limits": "Windows local shell/process/filesystem fixtures only; no AWS access, live systemd execution, real credentials or real rclone transfer. All eight reviewed files and all sixteen recorder-package files hash-verified."
+}

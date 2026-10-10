@@ -1,0 +1,8 @@
+[Unit]
+Description=rv4prod-watch - recorder_v4 health line and disk guard (one run)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/rv4prod/rv4prod_watch.py
+TimeoutStartSec=240
+Nice=5

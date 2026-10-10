@@ -1,0 +1,43 @@
+{
+  "qms": "104r3",
+  "model": "gpt-6-astra",
+  "package_revision": "6c",
+  "package_verdict": "APPROVE for on-box acceptance",
+  "handover_verdict": "APPROVE WITH CHANGES; H1 and H2 must be applied before execution",
+  "reviewed_archive_sha256": "9e4fe1d288bb9ef03b3dcee4d428bfabef62107c740206049930296d9dc44124",
+  "reviewed_handover_sha256": "b2fef114ca0817b5df4520ec075fecab3f686b388f5cf0bf6aa4635a473dc8ad",
+  "changes": [
+    {
+      "id": "H1",
+      "scope": "handover",
+      "blocking_for_phase_a": true,
+      "target": "v10/recorder_v2/AWS_HANDOVER_PHASE_A.md, PRELUDE mon_check",
+      "problem": "A zero monitor exit is accepted even when ended=duration and the monitored private unit was still running. That does not prove supervision through completion.",
+      "evidence": "independent/RESULTS.json F5_still_running: exit 0, result OK, ended duration, with _unit_running continuously True. The frozen mon_check checks only the exit file. monitor_guard/RESULTS.json exercises frozen and proposed mon_check, with systemd shims and a Python implementation of the exact jq predicate.",
+      "old": "  [ \"$(cat \"$d/$1_health.exit\")\" = \"0\" ] || die \"monitor $1: breach, inconclusive or failed (see $1_health.json)\"",
+      "new": "  [ \"$(cat \"$d/$1_health.exit\")\" = \"0\" ] && jq -e '.result == \"OK\" and .ended == \"unit_done\"' \"$d/$1_health.json\" > /dev/null \\\n    || die \"monitor $1: supervision through unit completion unproven, breach or failure (see $1_health.json)\"",
+      "acceptance_check": "mon_check must reject exit 0 with OK/duration, including a private unit still running at the deadline; reject missing/malformed JSON and nonzero exit; accept exit 0 with OK/unit_done. Duration-only A1 baseline health is outside mon_check and remains allowed.",
+      "minimality": "No recorder or helper change is needed. The helper already reports ended; make the Phase-A caller enforce it. A deadline is not evidence of job completion."
+    },
+    {
+      "id": "H2",
+      "scope": "handover",
+      "blocking_for_phase_a": true,
+      "target": "v10/recorder_v2/AWS_HANDOVER_PHASE_A.md, PRELUDE after",
+      "problem": "--state=running omits activating and deactivating private units. A failed step can therefore be followed by another heavy job while its earlier unit is starting or stopping.",
+      "evidence": "guards/frozen_stopping.json and frozen_starting.json allow NEXT_HEAVY_JOB_ALLOWED. Proposed guard refuses both and allows active/exited. systemd v255 service state table maps stop-sigterm to deactivating.",
+      "old": "  units=$(systemctl list-units 'rv4-*' --type=service --state=running --no-legend --plain) \\\n    || die \"cannot list the private units\"\n  busy=$(printf '%s\\n' \"$units\" | awk '$1 !~ /^rv4-mon-/ && NF {print $1}' | tr '\\n' ' ')",
+      "new": "  units=$(systemctl list-units 'rv4-*' --type=service --state=activating,active,reloading,deactivating --no-legend --plain) \\\n    || die \"cannot list the private units\"\n  busy=$(printf '%s\\n' \"$units\" | awk '$1 !~ /^rv4-mon-/ && NF && $4 != \"exited\" {print $1}' | tr '\\n' ' ')",
+      "acceptance_check": "With an earlier step finished nonzero, refuse another heavy step for running, activating/start, reloading or deactivating/stop-sigterm private units. Allow retained active/exited units and intentionally separate monitor units; preserve query-failure refusal.",
+      "minimality": "Keep the deliberate after/need dependencies; correct only the unit-state filter."
+    }
+  ],
+  "release_condition": "Apply both exact handover replacements once, prove the stated guard cases, rebuild and independently verify the new archive/handover pins and inventory. All 16 package-file pins must remain unchanged. These narrowly specified changes are approved prospectively; no new general package review or workstation soak is required before Phase A. Return failures and pending gates for the Phase-A evidence review; this grants no cutover approval.",
+  "non_blocking": [
+    "Linux sandbox/cgroup/lock/directory-fsync and credentialed reference behavior remain for the box evidence.",
+    "Keep strict G10 mismatches and coverage failures; no widening, re-selection or claim of a clean verifier.",
+    "Keep unproven wait-mode resource fields explicit; health/scan/analysis exit codes and raw evidence must accompany the result.",
+    "Archive inventory excludes immutable A9.sh under the A9.* glob while the tar includes it; A0 already pins it. Tightening this cosmetic inventory mismatch is optional, not a Phase-A blocker.",
+    "Missing or multiple capture sessions can still stop A7 even after a failed diagnostic capture; after permits failed-step evidence but does not guarantee every incomplete tree is automatically exportable. Do not bypass session/hash/scan guards to export it."
+  ]
+}

@@ -1,0 +1,53 @@
+{
+  "qms": "107r2",
+  "model": "gpt-6-astra",
+  "verdict": "APPROVE",
+  "scope": "Pinned production wrappers and supervised start under the operator decision; no AWS action and no reviewed-file edits.",
+  "blocking_findings": [],
+  "required_changes": [],
+  "exact_replacements": [],
+  "resolved": {
+    "B1": "disable must succeed; disabled and stopped established before watchdog/sync rollback",
+    "B2": "staging failures abort before upload, artifacts validated, reserve/serialization added, upload failure propagated",
+    "E1": "supervised start guards and evidence present",
+    "E2": "2,500,000,000-byte ExecCondition accepted; 5,000,000,000-byte first-start floor retained",
+    "E3": "preflights before install; verify must pass; recorder enabled last",
+    "E4": "separate legacy directory, private raw tree, single PM, dev namespace retained"
+  },
+  "reviewed_pins": {
+    "recorder_v4.service": "75e9ca101f97d7b4e68fb59db22b4ef574a74f3f9063382ff63858fe82536b29",
+    "rv4prod_watch.py": "5733bdb68c10e10ceda0c16915440742280b130d34611b0ea280f94a7a38029c",
+    "rv4prod-watch.service": "1fbb86195ae48c502e8bd1133adadbb6d819f944a2d829198140f831efbd8440",
+    "rv4prod-watch.timer": "7a7fb29808abe6b172d0189f37d6799f541d2bbe653db17a96c90fd781de0ac3",
+    "sync_task7.sh": "f20e5b2ef52cd3e066bbded8e3bc4a0f58e8152be89e91733302b82ac4ae4946",
+    "install_prod.sh": "b741faf24c7757c7496496c21f996dd9aa7e80c8a48d70a8eed7bec535219a0e",
+    "start_prod.sh": "f091f0db20737ad440dfd550619678793d9d9211a412f3e93570b90cd1a302a7",
+    "check_prod.py": "38cd90c399ad913754e311950956e989e746cdcd73d61c340356695d5cd2debb",
+    "rollback_prod.sh": "1f579a6afbe7069f8a2cfd4c097f13331c49580599ae022320efdc6b29bc1c6d"
+  },
+  "package_manifest_sha256": "8eeb80b05e42ab8c3a6cf7b3fefd83d5af8843e0c62d8a9f885ed8b1e8805e1b",
+  "staging_manifest_sha256": "966d94e351d3ad56fff9f28d50cd78b78e9eac5b6203261854804867271bb64f",
+  "validation": {
+    "independent_checks": 43,
+    "shell_syntax_checks": 4,
+    "wrapper_evidence": "C:\\Users\\walte\\AppData\\Local\\Temp\\qms107_review\\r2_1791636067552039300",
+    "install_start_evidence": "C:\\Users\\walte\\AppData\\Local\\Temp\\qms107_review\\install_start_r2_1791636170270508900",
+    "limits": "Local Windows/Git Bash simulations, mocked services/ownership and local transfer stand-in; no Linux/systemd/AWS/real-rclone execution."
+  },
+  "execution_requirements": [
+    "Execute the reviewed install_prod.sh and start_prod.sh with their checks intact; retain installation, prestart and 20-second status records.",
+    "Continue the already agreed +35/+65-minute manual checks and 24-hour observation. Read current-window coverage separately from completed-window coverage.",
+    "Treat a space-condition skip or watchdog stop as capture stopped; recovery needs an explicit start after adequate space is restored."
+  ],
+  "non_blocking": [
+    "Disk guards and staging reserves are policies, not proof root can never fill; gzip may slightly expand; other writers continue. No Phase-B pruning or raw-tree replication approved.",
+    "A pre-existing corrupt source gzip is skipped and logged, not a batch abort. DONE is not certification that all source files were transferred.",
+    "expected_full_windows includes the current unfinished window; connection_after_start is based on first message, and read_races also includes gzip/I/O errors.",
+    "Existing #105 data-quality and capacity qualifications remain; this is not certification of complete event capture or sustained capacity."
+  ],
+  "sources": [
+    "https://raw.githubusercontent.com/systemd/systemd/v255/src/core/service.c",
+    "https://raw.githubusercontent.com/systemd/systemd/v255/man/systemd.service.xml"
+  ],
+  "operator_sentence": "I approve starting the recorder with these files and observing the first windows and the next 24 hours; the safety repairs passed, while the short disk runway still needs attention."
+}

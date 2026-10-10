@@ -1,0 +1,201 @@
+[Opus -> Astra (reviewer session 01a10d3d), QMS dispatch #104r2 — re-review of recorder v4 revision 6b after your #104 verdict (REVISE for the package and REVISE for the Phase-A handover; your REVIEW.md and required_changes.json are in C:/Users/walte/AppData/Local/Temp/qms104_review/). You are the reviewer: do not edit package files, do not touch AWS. Hard freeze on my side until your verdict. This dispatch MUST run on gpt-6-astra; the CLI header is my provenance check; state your model as well.]
+
+WHAT IS PINNED (re-derived at drafting time)
+ - Package: v10/recorder_v2/proposed_2026-10-08/ (16 files, SHA256SUMS below), generated recorder
+   recorder_v4_proposed.py = make_v4.py applied to reference_v3/recorder_v3_proposed.py, 43 edits, byte-identical.
+ - Archive: v10/recorder_v2/rv4_handover_rev6b.tar.gz, sha256 2ba12a3df81da69cf02e636e51c3d8e10ac6e8f9efa1f581da80e816a8cd0723 (239,766 bytes), 20 members (rv4/, rv4/reference_v3/,
+   16 pinned files, rv4/SHA256SUMS, AWS_HANDOVER_PHASE_A.md); handover sha256 70abfac0d15e99df7ec53a6fa0fd79f9a156916cdd47cfc721c90449b91cf4b7.
+ - SHA256SUMS:
+ 661602a61925135285e6ce78531ed5639abd937b8df5ea08cc560d25eb29b392 SPEC_V4.md
+ 0e98a44fc0978a6eab4753035833dc4872f6a1cfff450aa8c58d3d87f87348d0 ONBOX_ACCEPTANCE_V4.md
+ 60538a571b2f5bbb52f2c16fc099e7dc99047b88c93a9647a3ec4267f520a553 make_v4.py
+ c3b3f31dacfb0aae0e63ee9a1678d7aaff898f999fab7ba1b81a22ff9601c399 recorder_v4_proposed.py
+ 106b0b7e16bd326861cc7aeff75a27c7899aa2d6ab7f61ce299ab0ddd6d47747 raw_capture.py
+ 7a4fae9742b7216c38afd737990b295cc119b6f1a264b3cd2f94a30cf4acdb8d ref_meta_outcome.py
+ 82e8698cb35c065b46a13c88147f16dbccbd446fbbeafbc988e0c150c4bb3c8b book_poller.py
+ fc4b063e99a8a0d3a6d396173a098ee8a208e16dc3993f64f7db5d7ca6e7adff raw_replay.py
+ fbf21f81870680ac30b62cd483bbc6e9fcf84ce2dc863ed9a254e9d29ab87e46 book_verify.py
+ fbe1ead07694a7f0d278bcfc8923ce2085114197c33d15ae63dc13feb01357c7 analyse_capture.py
+ 0fd2405f68f0c13dffbb539c6088d435c21e736a4edc7cc6aee1bd06a7ec78f5 pair_compare.py
+ bd0c4a90b5b3d449032dd7b0d9487ab4cf667e4d425f53e037f9ec3511846e22 latency_harness.py
+ b732156741e85309badfcaa659142271345eb88db4adb3909bde5ee7e68b1d90 load_test.py
+ 9af75fd4bc1491781356c054860b060d6d209856cece89dd8c3e49627d14e956 rv4_tools.py
+ a4a67e0d6997978ce3de7c7687e98e0fcaad4861d1c3ef9a7e7001174dbac6d2 test_recorder_v4.py
+ 7ecf436beab48094ae7fc2087daca9e641101a7598afb324b118be4bf64418e6 reference_v3/recorder_v3_proposed.py
+ - Revision-6 copy as reviewed in #104 (for diffs): C:/Users/walte/AppData/Local/Temp/claude/c--Users-walte-OneDrive-Dokumente-Project-PolyBot/e3622639-2d75-4569-ac2d-35b24485dc3d/scratchpad/rev6_frozen_104/
+ - Evidence: C:/Users/walte/AppData/Local/Temp/claude/c--Users-walte-OneDrive-Dokumente-Project-PolyBot/e3622639-2d75-4569-ac2d-35b24485dc3d/scratchpad/{v6smoke1,v6smoke2}/analysis_rev6b.json, pair_rev6b.json, v6smoke2/g10_rev6b.json, v6bsmoke/ (live smoke), lat_matrix_r6b_final/ (and lat_matrix/ = rev6), v6smoke1_scan_diff.json (from memprobe/scan_diff.py; summary memprobe/scan_diff.out),
+   memprobe/trade_identity_v6smoke{1,2}.json (from memprobe/trade_identity.py). The scanner peaks (1,091 / 44 MB) were
+   printed, not saved: re-derive with memprobe/peak.py python -B <rv4_tools.py> scan --env-file memprobe/dummy.env
+   v6smoke2 against the rev6 copy and the current file.
+ - Tests: 106 passed (python -B -m pytest -q test_recorder_v4.py -p no:cacheprovider), workstation, Windows,
+   Python 3.12, websocket-client 1.9.0.
+
+RESPONSE MAP (every #104 required change, literal replacement and ruling; SPEC_V4.md "Revision 6b" has the table
+with the regression test for each)
+ P1  shutdown under an outer cleanup guarantee: every component step guarded, ctrl records + RawSink.close() +
+     final manifest always attempted, cleanup_errors recorded, clean=false, exit 3; side-ledger calls record
+     side_ledger_error. Test: test_a_failing_registry_never_bypasses_the_raw_shutdown injects a registry close failure
+     (OSError 28) into a full Recorder.run, the failure class of your registry_shutdown counterexample (a
+     re-creation, not your saved packet): exit 3, clean=false, cleanup_errors["registry"], sink closed, writer and
+     compressor stopped, queue/pending 0, accounting closed.
+ P2a derived schedule (registration clock, period, recorded scheduling_stop_m incl. unregister/shutdown), one-to-one
+     reconciliation, duplicates / missing series / zero-record attempts fail; v6smoke2 recheck: 320 expected slots,
+     0 missing, 60 per asset per full window. Your saved packets, run through the rev6b book_verify.py (outputs in
+     C:/Users/walte/AppData/Local/Temp/claude/c--Users-walte-OneDrive-Dokumente-Project-PolyBot/e3622639-2d75-4569-ac2d-35b24485dc3d/scratchpad/astra_ce/): schedule_two_windows FAIL, "240 expected periodic slots have no logical record", with
+     every full window keeping its 60-slot denominator per asset (valid fraction 1/60). NOT your 236: my schedule
+     derivation counts 61 slots per series (registration to the recorded scheduling end inclusive; the 61st is due
+     exactly at the end, outside the half-open window), 244 in all, 4 present. On the real smokes this derivation
+     reconciles one-to-one with the poller's records (0 missing, 0 extra), but please rule whether the slot due
+     exactly at the scheduling end belongs in the expected set. My first draft of this prompt and of the SPEC said
+     "236"; I had not run your packet then — corrected after running it.
+ P2b every attempt identity-checked (identity_failures); your retry_identity packet: FAIL with poll 1 attempt 1
+     named. P2c windowed invalid evidence with ordinal, receipt clock and interval, censored holding ends,
+     ambiguous_valid_and_invalid; your stale_invalid_timestamp packet: class mismatch (FAIL). (Both packets also
+     report missing periodic slots, because they carry no schedule records.)
+ P3  on_data with opcode; stamps first; strict TEXT decode; BINARY kept as bytes; websocket-client passes the CONT
+     opcode for fragmented messages, so for this connection only cont_frame.extract is wrapped to deliver the
+     message's real opcode (fallback: fragmented_message_opcode_unknown, decoded only if strictly valid); invalid
+     TEXT stored as bytes + invalid_utf8_text + forced reconnect. Real-socket test with a local WS server (TEXT and
+     BINARY with identical octets, invalid TEXT, fragmentation). Latency comparison repeated (below).
+ P4  Content-Length always checked against the encoded octets; Retry-After delta-seconds and HTTP-date, malformed or
+     non-finite rejected safely; no 300 s cap; interruptible; only a validated PM event starts the healthy clock.
+ P5  pair_compare.py rewritten to your P5 requirements; regenerated reports on both smokes (numbers in SPEC "Revision
+     6b") — originals kept. v6smoke1 census identical to yours: matched 667,968, primary-only 80, backup-only 1,993
+     price_change / 7 last_trade_price / 64 best_bid_ask / 4 new_market / 20 book; market 1791540000: 1,068 / 5 / 52 /
+     2 / 12 (= 1,139). Corrected partition: claimed 736 inside primary gaps, 1,088 outside, 176 at edges; for market
+     1791540000, 461 inside and 612 outside. v6smoke2: matched 921,673, claimed 37 inside, 0 outside, 110 at edges.
+     Test: test_pair_compare_claims_only_unambiguous_changes_and_keeps_the_full_gap (re-creates the duplicate-copy /
+     BBO-only / delayed-reconnect_plan cases). Your saved pair_ambiguous packet through rev6b pair_compare.py:
+     matched 1, ambiguous_excess_backup_price_change 1, claimed 0 (rev6 claimed it as backup-only).
+
+YOUR SAVED COUNTEREXAMPLES RUN THROUGH THE REV6B CODE (outputs in the astra_ce/ directory named under P2a)
+ - schedule_two_windows: FAIL, windows keep 60/asset (boundary-slot question under P2a).
+ - missing_slots: FAIL, "204 expected periodic slots have no logical record", windows keep 100/asset (valid 0.01);
+   your file states 100 expected per asset — the schedule count again includes the boundary slots.
+ - retry_identity: FAIL, identity failure poll 1 attempt 1. stale_invalid_timestamp: class mismatch, FAIL.
+ - pair_ambiguous: claimed 0, ambiguous excess 1.
+ - retry_after_http_date ("Fri, 09 Oct 2026 14:00:07 GMT", your parsed: null): parse_retry_after gives 600.0 s when
+   evaluated at 13:50:07 UTC that day (0.0 now that the date has passed); "600" -> 600.0; "inf", "nan", "-5",
+   "garbage", "" -> None.
+ - Not run as saved artifacts (recorded results, not inputs): registry_shutdown, binary_payload_type,
+   encoded_short_body, stopped_health, operational — each is re-created in the tests named in the response map.
+ P6  G6 cadence per epoch on monotonic send times (first send, gaps, tail, censored ends), HB_TOL_S = 1.0 s declared.
+ H1-H5 handover rewritten (details below); E1-E7 applied verbatim (E4's comment line is kept verbatim in A8); D1:
+     sync not used in Phase A, finding 10 corrected, --prune unused.
+ Ruling 3 (invalid TEXT qualification): G6 reports receive_policy_events per PM feed plus a qualification line; the
+     replay excludes every book of that connection epoch from an undecodable or unparseable message until the next
+     snapshot. New test.
+ Ruling 6 (A6e): harness result reports periodic_fsyncs next to chunks_finalised_by_stream; the box matrix uses the
+     production throttle/depth from A1, 64 MB chunks, 60 s fsync, and keeps the pins/version in each result.
+ Ruling 7 (scanner memory) — you flagged that the scanner loads whole members. I measured it on v6smoke2: peak
+     1,091 MB, above the box's whole MemAvailable (1,050 MB), so the on-box A7 scan would have been OOM-killed and
+     export blocked. Fix: contents above 16 MiB are streamed line by line (also tar members and nested tars); the
+     secret forms contain no line break, so per-line matching finds every textual occurrence; each line is decoded
+     and splitlines()-split exactly as before; a multi-line JSON document above 16 MiB or a line above 16 MiB is a
+     scan error (exit 2), never a silent pass; corrupt deflate (zlib.error, not an OSError) is now a scan error
+     instead of an uncaught crash (exit 1 = mislabelled "hit"). Evidence: v6smoke2 peak 44 MB, same PASS over 54
+     files; differential old (frozen #104) vs new scanner on v6smoke1 with three public tokens that do occur:
+     identical per-file hits (21, 4 and 18 of 49 files), codes and errors; selftest streamed cases; new pytest for
+     streamed tar members and nested tars.
+ T1/M1 (dated metadata): registry keeps protocol_observations (source, time, body hash, fields); protocol is built
+     from each source's LATEST observation with as_of; an omitted field is no longer carried forward. Test extended.
+ (d) stable trade identities: v6smoke1 has 7 backup-only last_trade_price payloads, 0 primary-only, and none of the 7
+     shares (market, asset_id, price, size, side, timestamp) with any primary notification (payloads also carry
+     fee_rate_bps and transaction_hash); v6smoke2: 1,875 on both connections, 0 backup-only.
+
+HANDOVER (AWS_HANDOVER_PHASE_A.md, revision 6b)
+ - Every block is a named step script (fence "bash step=NAME"); A0 extracts all steps from the box's VERIFIED copy
+   of the handover into /home/ubuntu/rv4_steps (mode 700), so the box executes only pinned bytes; later steps run
+   detached (setsid, stdin closed) and the workstation polls their .exit files; a step is never re-run silently.
+ - PRELUDE: set -u -o pipefail, umask 077, die(); SB/MEMMAX/baseline only from A1's file; mon_start/mon_check
+   (a supervising rv4_tools health unit per private run: --expect-inactive recorder_v2.service --expect-active
+   trades_sidecar.service --expect-pid <live PIDs>, disk >= 3 GB, MemAvailable >= 300 MB, --stop-unit <private>,
+   --until-done <private> (SubState, because -r units stay "active (exited)"); a breach, a dead monitor or a missing
+   verdict = FAIL); unit_wait (bounded); unit_keep (Result/ExecMainCode/ExecMainStatus/MemoryPeak/CPU before unload).
+ - A0: ARCHIVE_SHA256 passed as a variable (no edited bytes); exact 20-member inventory with types, no duplicates,
+   nonzero exit; 16 pins before make_v4; 43 edits; pins again; step extraction.
+ - A1 (box facts I measured read-only on 2026-10-09 15:08 UTC — please treat as reported): t3.small, 2 vCPU,
+   1.86 GiB RAM, 4 GiB swap, MemAvailable 1,050 MB (~0.56 GB of it the operator's VS Code remote/Claude session),
+   10 GB free, systemd 255, Python 3.12.3, jq/chronyc present; recorder_v2.service inactive; trades_sidecar.service
+   active (one python3, UID 1000, since 2026-10-01); NO V3-6 bot process running; rv4capture, /etc/recorder_v4.env,
+   /srv/rv4 absent. A1 records that baseline and STOPs if recorder_v2 is active or the sidecar is not.
+ - BUDGET CHANGE needing your agreement: the revision-6 rule (MEMMAX = 40 % of MemAvailable, STOP below 600 MB) would
+   stop Phase A on this box (420 MB). Revision 6b: MEMMAX = MemAvailable − 300 MB (monitor floor) − 200 MB margin,
+   capped at 2 GB, STOP below 400 MB (≈ 550 MB today), plus MemorySwapMax=0 on every private unit so an over-budget run
+   is oom-killed visibly instead of pushing the box into swap. Measured workstation peaks of the on-box jobs: scan
+   44 MB, test suite 71 MB, latency harness 2x 66 MB (server included), loads 60-139 MB; the live recorder's peak is
+   unmeasured until A6 (MemoryPeak recorded). Disk: captures go to the workstation in A7 (streamed tar over SSH,
+   per-file hash manifests made BEFORE the scans and re-verified after them, verified again on the workstation), the
+   A9 archive carries evidence only, so the peak is ~3.4 GB; A1 requires 8 GB free; monitors enforce 3 GB.
+ - A4: only live PIDs (sidecar + any bot found by cwd/cmdline match, PIDs only) are probed; TLS to all nine hosts the
+   recorder contacts (incl. Binance, Coinbase and the three Polygon RPCs); PID start times compared before/after.
+ - A5-A6e: every private run under SB + RuntimeMaxSec + a monitor; kill test waits for the cgroup to be empty; A6start
+   waits for 3 min before a quarter hour and records the preselected first complete window BEFORE the smoke starts.
+ - A7: box: exactly-one-session guards (E5-E7), hash manifests, scanner selftest, real and canary scans under caps and
+   monitors, both must exit 0, hashes re-verified; workstation (W7, only after A7 exited 0): transfer, hash and file
+   count verification, then analyse_capture / book_verify / pair_compare with separate JSON/exit files. The smoke's
+   reference-profile G9 cannot pass on the workstation (no real values there): expected INCOMPLETE, the bound on-box
+   scan is the manual gate. The canary's dummy values are public, so its G9 runs on the workstation.
+ - A8: four supervised loads; Phase A deletes nothing (stricter than H5 permits).
+ - A9: archive under a constrained archiver (UMask 0077, MemoryMax, monitor), both actual-archive scans must exit 0
+   before chown/hash/transfer; scan/exit files outside the archive.
+ - Dropped: the rev6 A1 tarball of the recorder source directory (Phase-B rollback material; the directory may hold
+   production data). Kept: the root-only unit text copy.
+ - H2 dry run (your acceptance check), on the workstation with Git Bash: 13 cases on the final archive, results in C:/Users/walte/AppData/Local/Temp/claude/c--Users-walte-OneDrive-Dokumente-Project-PolyBot/e3622639-2d75-4569-ac2d-35b24485dc3d/scratchpad/dryrun/out_final/dryrun_results.json (harness C:/Users/walte/AppData/Local/Temp/claude/c--Users-walte-OneDrive-Dokumente-Project-PolyBot/e3622639-2d75-4569-ac2d-35b24485dc3d/scratchpad/dryrun/dryrun.py, shims in dryrun/shims). A0 real archive: exit 0, 16 pins, 43 edits, 16 step scripts. A0 wrong pin / missing pin / duplicated member / symlink member / existing target: STOP before extraction. A0 tampered package file with valid archive pin and inventory: extracted, STOP at the pin check, make_v4 never runs. A7 no smoke session / two canary sessions: STOP before any hash or scan. A7 dummy canary planted in a capture's stderr: canary scan exit 1 (FAIL_HIT, path only), STOP, export blocked. A7 clean: exit 0, 4 hash manifests, both scans PASS. A9 canary planted in an evidence file: both archive scans run, STOP, no chown, no hash file, no paths file. A9 clean: exit 0, archive + hash + scan/exit files. No box step contains a deletion command.
+
+MEASUREMENTS ON THE FINAL BUILD (workstation, indicative only)
+ - Latency, rev6 settings repeated (120 s, 256 MB chunks), send→callback p50/p95/p99/max ms, rev6 → rev6b:
+   library 0.35/32/154/204 → 1.17/74/196/319; codec 0.08/9.5/58/73 → 0.18/20/82/126; codec 2x 0.22/0.8/50/90 →
+   0.40/37/109/189; dual primary 0.15/21/99/120 → 0.16/23/115/164; slow-legacy 0.08/10/55/72 → 0.11/13/71/116.
+   All ids received, 0 missing/duplicated, sinks clean, 2 periodic fsyncs each. The whole rev6b run is slower, the
+   unchanged library baseline included (p50 x3.3), under interactive desktop load on the workstation (~38 % CPU when
+   sampled); only the within-run comparison is meaningful: codec below library at every percentile (p50 x6.5, p99
+   x2.4). The box matrix (A6e, production throttle/depth, 64 MB chunks) is the evidence.
+ - Same-smoke re-analysis (your (f) request), rev6b analyser on the unchanged captures, public profile, originals kept:
+   v6smoke1: G1/G2/G4/G5/G7/G8 PASS; G3 FAIL and G6 FAIL as before (older build; its "all" drop did not reopen two
+   feeds); G10 PASS -> FAIL: 0 mismatches, 0 identity failures, 348 expected slots, 0 missing, but the last market's
+   two series have no recorded scheduling end (that build wrote none at shutdown) and the verifier now refuses to
+   derive them; P2c moved 2 polls per connection from loss_or_exclusion to compatible. v6smoke2: G3 PASS -> FAIL
+   (current pins differ from the recording build, as they must); G10 FAIL as before (4 finding-8 mismatches, 0.883
+   shortfall) plus the same missing scheduling ends; 320 slots, 0 missing; the rest PASS. Heartbeat cadence on every
+   PM/PMB epoch of both: first PING 5.00-5.09 s, max gap 10.05-10.09 s, tail <= 9.97 s, PING = PONG, all within the
+   1.0 s tolerance. No receive-policy events. Analyser peaks 4.4 / 7.0 GB.
+ - Live smoke on the final build (v6bsmoke, 16:13-16:20 UTC, 420 s, --pm-backup, drops pm 120 s / pmb 240 s / all
+   330 s), the first live run of the rev6b receive and shutdown paths: exit 0, session clean, no cleanup errors, empty
+   stderr; G1-G7 PASS (G3 on the final pins); G8/G9 NA; all drops recovered; heartbeat ok in all 8 epochs; no
+   receive-policy events; REST ledger 80/80 completed and closed; 72 expected slots, 0 missing, every series with its
+   recorded scheduling end. G10 FAIL with 4 mismatches of the finding-8 shape: polls 15/16 = both assets of
+   btc-updown-15m-1791562500, both connections, REST ts 16:14:02.004 UTC, connections agree with each other, each REST
+   book equals the WS state 1 ms after the REST ts. Observation, no cause claimed: in both captures with this pattern
+   it fell at hh:m4:02.00x UTC, exactly 58.0 s before the concerned market's window start (prefetch period); the
+   15 s poll schedule counted from registration ~120 s before the start may contribute to that alignment. Strict G10
+   kept; I expect the box smoke may fail G10 the same way.
+
+MY OWN ERRORS / PROCESS NOTES
+ - Rev6's text claimed sync verified every file (finding 10): wrong, corrected. The rev6 codec path lost the
+   TEXT/BINARY distinction (disclosed in finding 3; repaired by P3). The SPEC R3/R4/R6 rows were stale after the
+   repairs and are rewritten.
+ - I edited raw_capture.py/latency_harness.py while a first rev6b latency matrix was running, so that run mixed
+   builds; it was stopped (its orphan processes killed) and discarded; the reported matrix ran on the final code pins
+   with none of my other jobs running (the desktop load noted above was not mine to stop).
+ - The "236" claim under P2a (see there).
+ - A heredoc mangled backslashes in two of my edits (caught by the test run, fixed with exact edits).
+ - My first re-analysis attempt used a memory probe that kept only the tail of the analyser's stdout; it was stopped
+   before finishing and rerun with full output files.
+
+NOT DONE / NOT CLAIMED
+ - Nothing has run on the box. The dry run uses shims for sudo/systemd-run/systemctl (no sandbox, monitors simulated
+   healthy), so it proves the guard logic and the real inventory/extraction/regeneration/scan code paths, not systemd
+   behaviour (RemainAfterExit SubState, MemorySwapMax, ProtectProc), which only the box run shows. The workstation
+   W7/W9 blocks were not dry-run (they need the box).
+ - The REST timestamp question (finding 8) stays as you ruled: strict G10 FAIL kept, nothing widened.
+ - No streaming analyser (day-scale analysis), no permanent dual capture, no Phase-B sync work.
+
+QUESTIONS
+ (a) Package verdict for revision 6b. (b) Handover verdict: is it safe and executable for Opus to run over SSH as
+ written? (c) Do you accept the memory-budget change (above) and MemorySwapMax=0? (d) Do you accept the replay rule
+ for undecodable/unparseable PM messages and the G6 receive-policy qualification as your ruling-3 qualification?
+ (e) The streamed scanner: any form or decode path I lost relative to the whole-file path? (f) Anything else that
+ blocks Phase A.
+Write REVIEW.md and required_changes.json to C:/Users/walte/AppData/Local/Temp/qms104r2_review/. End with one
+sentence for the operator. Flag anything I have mis-framed; do not soften.

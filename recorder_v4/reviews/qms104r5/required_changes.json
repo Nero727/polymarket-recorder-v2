@@ -1,0 +1,40 @@
+{
+  "qms": "104r5",
+  "model": "gpt-6-astra",
+  "retry_verdict": "APPROVE",
+  "before_A6": "No package or handover-file change required for this supervised run; fresh A5 PASS and the listed manual invocation/timeline checks remain mandatory.",
+  "retry_script_sha256": "b0812a691f355b0191d4c9271d41cacc5217e487796a0526425f478ed7a5aa52",
+  "archive_sha256": "58499cb53723b21ffd6dfd0fab0ef6c9a4902fa545f8df8961b17cde9b5898cc",
+  "changes": [],
+  "blocking_findings": [],
+  "approved_scope": "Run the exact pinned preparation script once, then run_step A5 once. No production change, broad reset-failed, repeated claim clearing or cutover approval.",
+  "execution_requirements": [
+    {
+      "id": "E1",
+      "requirement": "Verify and record LoadState=not-found for each upcoming exact private target and monitor name before launching; include loaded/failed units. Unexpected existing state means STOP, not automatic cleanup."
+    },
+    {
+      "id": "E2",
+      "requirement": "Preserve attempt1 files, stale-unit evidence, retry hash/output/exit and the new A5 launcher/exit/test/monitor evidence. Label attempt1 tests-not-run. Fresh A5 must pass the unchanged exit-0 and 108-passed gate."
+    },
+    {
+      "id": "E3",
+      "requirement": "Bind acceptance manually to the current launch/outcome and its recorded invocation/timing. Use allowlisted status fields or the --wait launch/exit records. Monitor OK alone is insufficient; premature end or unestablished overlap makes supervision unproven. Stop only the named private job if it is still running after its monitor ends."
+    },
+    {
+      "id": "E4",
+      "requirement": "Carry all attempt and exception records through the existing secret scans/hash bindings and Phase-A evidence review; preserve every FAIL/INCOMPLETE."
+    }
+  ],
+  "deferred_hardening": {
+    "blocking_for_this_supervised_run": false,
+    "requirement": "Before unattended retries or general name reuse, use unique run/attempt unit identities or verified name freshness, bind the monitor to the expected InvocationID, and distinguish not-started/running/finished/unknown. Archive failed status before cleanup."
+  },
+  "evidence": [
+    "check_retry.py",
+    "checks.json",
+    "cases/",
+    "reviewed_retry.sh"
+  ],
+  "limitations": "No AWS query or Linux reset executed in this review. Shell guard fixtures use stubs; box assertions in the dispatch are reported. All 16 rev6e package pins remain unchanged."
+}

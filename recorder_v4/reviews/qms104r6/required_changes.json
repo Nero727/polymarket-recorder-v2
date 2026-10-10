@@ -1,0 +1,48 @@
+{
+  "qms": "104r6",
+  "model": "gpt-6-astra",
+  "retry_verdict": "APPROVE",
+  "scratch_move_verdict": "APPROVE",
+  "retry_script_sha256": "014ac7a5527ca2fb3d11a3020ebed31d01947eca95395c114e8e3206fadad4b9",
+  "archive_sha256": "58499cb53723b21ffd6dfd0fab0ef6c9a4902fa545f8df8961b17cde9b5898cc",
+  "handover_sha256": "5098c652cb6453edcc4991d3c55ee65cbb63a9609b8cab430d06cefd079450ce",
+  "changes": [],
+  "blocking_findings": [],
+  "approved_scope": "Run the exact pinned A7 preparation script once, then one run_step A7 with #104r5 E1-E4. Preserve synthetic A5 scratch outside the scan root. No package, scanner, production or cutover change.",
+  "execution_requirements": [
+    {
+      "id": "E1",
+      "requirement": "Preserve A7 attempt-1 scans, FAIL_HIT, claim, hashes, step logs and invocation/monitor records. Record retry script hash, output and exit. Unexpected guard state means STOP; no automatic further retry."
+    },
+    {
+      "id": "E2",
+      "requirement": "Carry A7_attempt1_a5_testtmp_inventory.sha256 in final evidence. After moving, verify all hashes and complete destination file count using explicit a5/ to /srv/rv4_run2_a5_testtmp/ mapping; record verification and old/new roots, reason, file count and bytes. Keep the moved scratch on the box; do not exclude or move any runtime capture/evidence/log tree."
+    },
+    {
+      "id": "E3",
+      "requirement": "Before the new A7 launch verify fresh LoadState=not-found for each target and monitor and preserve current-invocation supervision proof under #104r5. Require selftest success, both fresh scans exit 0 with no hits/errors, and unchanged post-scan capture hashes. Prior real-value PASS is not a replacement."
+    },
+    {
+      "id": "E4",
+      "requirement": "W7 only after new A7.exit=0; verify transferred hashes and file counts. Preserve all analysis FAIL/INCOMPLETE and both smoke supervision assessments with their timestamp provenance. A9 still requires successful real and canary scans of the actual final archive."
+    }
+  ],
+  "next_revision": {
+    "blocking_for_current_run": false,
+    "requirement": "Locate A5 private pytest basetemp outside the runtime capture/scan root, retaining ownership/resource limits and scratch preservation. Keep test output, stderr, exit and monitor evidence scanned. Test the actual staged-package copy in the dry run; prefer this separation to a narrower scan that omits diagnostic logs."
+  },
+  "deferred_evidence_review": [
+    "Reported memory headroom and latency tails do not establish production capacity or justify ongoing dual capture.",
+    "The main-exit mtime substitution and current-invocation overlap remain to be checked against actual evidence; preserve initial UNPROVEN and replacement PROVEN records."
+  ],
+  "verification": {
+    "all_16_package_pins_unchanged": true,
+    "archive_and_handover_pins_match": true,
+    "local_shell_guard_cases": 10,
+    "valid_case": "exit 0; scratch and attempt evidence preserved",
+    "nine_altered_cases": "exit 1 before moving scratch",
+    "scanner_check": "Actual pinned scanner detects the staged helper; passes after removing only test scratch from the scan root; still detects a planted runtime canary.",
+    "artifacts": ["check_retry.py", "checks.json", "reviewed_retry.sh", "cases_run2/"],
+    "limitations": "No AWS access or repository edits. Actual box scan reports are dispatch assertions. Local fixtures use remapped paths, sudo/systemctl shims and a substitute for the two exact jq predicates; only public dummy canaries are used."
+  }
+}
