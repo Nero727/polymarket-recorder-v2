@@ -1,7 +1,7 @@
 #!/bin/bash
-# Hourly push of recorder v4's raw capture into the Google Drive folder "Recorder v4 raw" (operator instruction,
+# Daily push of recorder v4's raw capture into the Google Drive folder "Recorder v4 raw" (operator instruction,
 # 2026-10-09 and 2026-10-10: "Have the Data of the V4 pushed into a specific folder. A new folder like Task 7 had.").
-# Cron (user ubuntu): 35 * * * *   -- away from the hourly chunk rotation (:00) and the Task 7 sync (:15 / :20).
+# Cron (user ubuntu): 35 0 * * *   -- once a day (operator, 2026-10-10), after the Task 7 sync at 00:20.
 #
 # What it uploads, mirroring /srv/rv4prod/raw/<namespace>/ as "Recorder v4 raw/<namespace>/":
 #   - every FINALISED chunk: session_*/*.jsonl.gz and its *.manifest.json (written once by the recorder through an
