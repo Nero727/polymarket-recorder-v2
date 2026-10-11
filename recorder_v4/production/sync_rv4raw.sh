@@ -12,11 +12,13 @@
 # compares the md5 Drive stores for each uploaded chunk with the local file; any missing or different file makes the
 # run exit 1 and is logged.  Nothing is ever deleted on Drive.
 # LOCAL CLEANUP (operator, 2026-10-10: "delete when its been fully uploaded to drive"), in the style of prune_csv.sh:
-# after a successful verification, every finalised chunk/manifest older than RETAIN_MIN, and every rotated v4
-# legacy-format day file (raw_v4/recorder_*.jsonl.gz, no .jsonl beside it) older than RETAIN_MIN, is deleted ONLY if
-# its local md5 equals the md5 Drive stores for the same file ("Recorder v4 raw" / "Task 7 GM Data").  Anything not
-# on Drive or different is KEPT and logged.  The last RETAIN_MIN minutes stay on the box.  The open .part files,
-# session manifests, registry and ledger are never touched.  DRYRUN=1 logs what would be deleted, deletes nothing.
+# after a successful verification, every ORDINARY finished chunk pair older than RETAIN_MIN (X.jsonl.gz + its
+# X.manifest.json with status=complete, part_kept=false, and no X.jsonl.part / X.recovered.* beside it -- QMS #110),
+# and every rotated v4 legacy-format day file (raw_v4/recorder_*.jsonl.gz, no .jsonl beside it) older than RETAIN_MIN,
+# is deleted ONLY if its local md5 equals the md5 Drive stores for the same file ("Recorder v4 raw" / "Task 7 GM
+# Data"); a pair is deleted only when both files match.  Anything not on Drive or different is KEPT and logged.  The
+# last RETAIN_MIN minutes stay on the box.  Failure/recovery markers, retained spools, open .part files, session
+# manifests, registry and ledger are never touched.  DRYRUN=1 logs what would be deleted, deletes nothing.
 # Serialized with flock; nothing is staged on the local disk except the few small state snapshots.
 set -u -o pipefail
 LOG=/home/ubuntu/.config/gdrive/sync_rv4raw.log
@@ -55,51 +57,77 @@ fail() { echo "  FAILED: $*"; echo "[$(date -u +'%F %T UTC')] rv4raw sync ABORTE
   # dated snapshots of the mutable state (atomically replaced by the recorder, so a copy is a consistent version)
   day=$(date -u +%Y%m%d)
   mkdir "$T/state" || fail "state directory"
+  # QMS #110: every copy that should exist must succeed (fail closed), and the uploaded snapshot is verified
   for f in market_registry.json outcome_ledger.json; do
-    [ -f "$SRC/$NS/$f" ] && cp "$SRC/$NS/$f" "$T/state/$f"
+    if [ -e "$SRC/$NS/$f" ]; then cp "$SRC/$NS/$f" "$T/state/$f" || fail "copying $f"; fi
   done
   for m in "$SRC/$NS"/session_*/session_manifest.json; do
-    [ -f "$m" ] && cp "$m" "$T/state/$(basename "$(dirname "$m")").session_manifest.json"
+    [ -e "$m" ] || continue
+    cp "$m" "$T/state/$(basename "$(dirname "$m")").session_manifest.json" || fail "copying $m"
   done
   for s in "$T"/state/*.json; do
     [ -e "$s" ] || continue
     python3 -I -c "import json, sys; json.load(open(sys.argv[1]))" "$s" || fail "state snapshot $(basename "$s") is not valid JSON"
   done
   rclone copy "$T/state" "$DEST/$NS/state/$day" --stats-one-line || fail "state snapshot upload exit $?"
-  echo "  state snapshots: $(ls "$T/state" | wc -l) file(s) -> $NS/state/$day"
-  # --- local cleanup: delete only what Drive holds byte-identically (md5), keep the last RETAIN_MIN minutes
+  rclone check "$T/state" "$DEST/$NS/state/$day" --one-way > /dev/null 2>&1 || fail "state snapshot md5 check"
+  echo "  state snapshots: $(ls "$T/state" | wc -l) file(s) -> $NS/state/$day (md5 verified)"
+  # --- local cleanup: delete only what Drive holds byte-identically (md5), keep the last RETAIN_MIN minutes.
+  # QMS #110: only ORDINARY finished chunk pairs are pruned -- X.jsonl.gz together with X.manifest.json, where the
+  # manifest says status=complete and part_kept=false, its gz is X.jsonl.gz, and no X.jsonl.part and no X.recovered.*
+  # file exists.  Failure/recovery markers (*.failed.manifest.json, *.recovered.*), retained spools and anything a
+  # retained spool depends on are never pruned (raw_capture's recovery skips a spool only while its marker exists).
   rclone md5sum "$DEST/$NS" > "$T/remote_raw.md5" || fail "listing Drive md5 (nothing deleted)"
   rclone md5sum "$LEGACY_DEST" > "$T/remote_legacy.md5" || fail "listing Drive md5 of the legacy folder (nothing deleted)"
   del=0; delb=0; kept=0
-  prune() {   # prune LOCALFILE NAME_ON_DRIVE MD5_LIST
-    local f=$1 rel=$2 list=$3 l r sz
-    r=$(awk -v n="$rel" '{h=$1; sub(/^[0-9a-f]+  /, ""); if ($0 == n) {print h; exit}}' "$list")
-    l=$(md5sum "$f" | cut -c1-32) || { echo "  KEEP (local md5 failed): $rel"; kept=$((kept+1)); return; }
-    if [ -n "$r" ] && [ "$r" = "$l" ]; then
-      sz=$(stat -c %s "$f")
-      if [ "$DRYRUN" = "1" ]; then
-        echo "  WOULD DELETE (md5 verified on Drive): $rel"
-      elif sudo -n rm -f -- "$f"; then
-        echo "  DELETED (md5 verified on Drive): $rel"
-      else
-        echo "  KEEP (rm failed): $rel"; kept=$((kept+1)); return
-      fi
-      del=$((del+1)); delb=$((delb+sz))
-    else
-      echo "  KEEP (${r:+md5 differs from Drive}${r:-not on Drive}): $rel"; kept=$((kept+1))
-    fi
+  on_drive() {   # on_drive LOCALFILE NAME_ON_DRIVE MD5_LIST: 0 when Drive holds the identical bytes
+    local r l
+    r=$(awk -v n="$2" '{h=$1; sub(/^[0-9a-f]+  /, ""); if ($0 == n) {print h; exit}}' "$3")
+    l=$(md5sum "$1" | cut -c1-32) || return 1
+    [ -n "$r" ] && [ "$r" = "$l" ]
   }
-  while IFS= read -r rel; do
-    case "$rel" in session_*/*.jsonl.gz|session_*/*.manifest.json) ;; *) continue ;; esac
-    case "$rel" in *..*|*/*/*|session_manifest.json|*/session_manifest.json) continue ;; esac
-    prune "$SRC/$NS/$rel" "$rel" "$T/remote_raw.md5"
-  done < <(cd "$SRC/$NS" && find . -mindepth 2 -maxdepth 2 -path './session_*/*' -type f \
-             \( -name '*.jsonl.gz' -o -name '*.manifest.json' \) -mmin +"$RETAIN_MIN" -printf '%P\n' | sort)
+  remove() {     # remove LOCALFILE LABEL
+    local sz; sz=$(stat -c %s "$1")
+    if [ "$DRYRUN" = "1" ]; then echo "  WOULD DELETE (md5 verified on Drive): $2"
+    elif sudo -n rm -f -- "$1"; then echo "  DELETED (md5 verified on Drive): $2"
+    else echo "  KEEP (rm failed): $2"; kept=$((kept+1)); return 1; fi
+    del=$((del+1)); delb=$((delb+sz))
+  }
+  python3 -I - "$SRC/$NS" "$RETAIN_MIN" > "$T/pairs.tsv" <<'PY' || fail "selecting prunable chunk pairs (nothing deleted)"
+import glob, json, os, sys, time
+root, retain_s = sys.argv[1], int(sys.argv[2]) * 60
+for man in sorted(glob.glob(os.path.join(root, "session_*", "*.manifest.json"))):
+    name = os.path.basename(man)
+    if name == "session_manifest.json" or ".failed." in name or ".recovered." in name:
+        continue
+    stem = man[:-len(".manifest.json")]
+    gz = stem + ".jsonl.gz"
+    try:
+        m = json.load(open(man))
+    except ValueError:
+        continue
+    if m.get("status") != "complete" or m.get("part_kept") is not False or m.get("gz") != os.path.basename(gz):
+        continue
+    if not os.path.isfile(gz) or os.path.exists(stem + ".jsonl.part") or glob.glob(glob.escape(stem) + ".recovered.*"):
+        continue
+    if time.time() - os.path.getmtime(gz) < retain_s:
+        continue
+    print(os.path.relpath(gz, root) + "\t" + os.path.relpath(man, root))
+PY
+  while IFS=$'\t' read -r grel mrel; do
+    case "$grel$mrel" in *..*) continue ;; esac
+    if on_drive "$SRC/$NS/$grel" "$grel" "$T/remote_raw.md5" && on_drive "$SRC/$NS/$mrel" "$mrel" "$T/remote_raw.md5"; then
+      remove "$SRC/$NS/$grel" "$grel" && remove "$SRC/$NS/$mrel" "$mrel"
+    else
+      echo "  KEEP (pair not identical on Drive): $grel"; kept=$((kept+1))
+    fi
+  done < "$T/pairs.tsv"
   for f in "$LEGACY"/recorder_*_*.jsonl.gz; do
     [ -f "$f" ] || continue
     [ -e "${f%.gz}" ] && continue                      # the recorder is still compressing that day file
     [ -n "$(find "$f" -mmin +"$RETAIN_MIN")" ] || continue
-    prune "$f" "$(basename "$f")" "$T/remote_legacy.md5"
+    if on_drive "$f" "$(basename "$f")" "$T/remote_legacy.md5"; then remove "$f" "$(basename "$f")"
+    else echo "  KEEP (not identical on Drive): $(basename "$f")"; kept=$((kept+1)); fi
   done
   echo "  local cleanup: $([ "$DRYRUN" = 1 ] && echo 'DRY RUN, would delete' || echo deleted) $del file(s)" \
        "($((delb / 1000000)) MB), kept $kept; disk free now $(df -h / | awk 'NR==2{print $4}')"

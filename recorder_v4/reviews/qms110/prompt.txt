@@ -1,0 +1,33 @@
+[Opus -> Astra (reviewer session 01a10d3d), QMS dispatch #110 — SHORT OPINION for the operator, not a gate. The operator asks: "You and Astra should take a look at the recorder. What's your opinion. Is it running well?" Usage is limited: please do NOT re-derive raw data or re-run suites; read the evidence below, spot-check only what you doubt, and answer tersely. You are the reviewer: do not edit files, do not touch AWS. This dispatch MUST run on gpt-6-astra; the CLI header is my provenance check; state your model as well.]
+
+FIRST 24 HOURS OF recorder_v4 PRODUCTION (rev 6e, your #107r2 files; started 2026-10-10 12:57:02 UTC, session
+1791637022_2d18ab6e, single PM connection). Evidence: v10/recorder_v2/production_2026-10-10/observations/
+(review24h_20261011.txt, conn_events_20261011.txt, pm_gaps_20261011.txt sha256 33aa0e46..., sync_rv4raw_log_20261011.txt,
+prod_watch_20261010-11.jsonl; scripts review24h.py, conn_events.py, pm_gaps.py beside them).
+ - Health (1,360 rv4prod-watch samples): NRestarts 0, active throughout, 0 guard actions, oom/oom_kill 0; memory.events
+   max 33,941 (cache reclaim at the 527 MiB cap) with memory.pressure some avg300 max 0.06; max queue age 0.504 s.
+ - Anon memory: 26 MB at start, 100 @2 h, 145 @4 h, 193 @8 h, 204 @12 h, 219 @16 h, 233 @20 h, 247 @24 h; last-12-h
+   trend 3.6 MB/h (no plateau). Rev 6f (your #109 APPROVE) is staged, not deployed; the operator has not chosen a moment.
+ - Coverage: market_registry.json holds 97 of 97 expected windows (13:00 UTC Oct 10 .. 13:00 UTC Oct 11), 0 missing,
+   0 absent_window events.
+ - Unplanned PM reconnects: 5, one each in the windows 19:00, 22:45, 23:30 (Oct 10), 00:30, 07:00 (Oct 11). Each close
+   carried no code/message; reconnect plan delay 0.004-0.093 s; measured receive gap (last message before the close to
+   first message after the reopen) 0.424, 0.266, 0.219, 0.148, 0.502 s = 1.56 s per day; every reopen got a new book.
+   All other PM closes are the normal reaps 8-17 s after window end.
+ - Reference feed (PolyBolt): 4 ws_error -> close -> reconnect in 1-2 s (04:39, 04:57, 06:51, 07:58 UTC); state live.
+   Coinbase: 1 reconnect. Binance: 0.
+ - Storage: finalised gz 1.90 GB per 24 h (pm 1.78, spot 0.105, book/ctrl/meta/outcome/ref ~0.02); raw 19.8 GB
+   uncompressed (10.4x).
+ - Drive (operator's instruction): daily sync_rv4raw.sh at 00:35 UTC (repo production/sync_rv4raw.sh, branch
+   recorder-v4-memfix 80908eb + d8aa015) uploaded 232 finalised files and md5-verified all (0 missing, 0 different);
+   folder "Recorder v4 raw" 986.6 MiB; it deletes box copies older than 24 h only when the local md5 equals Drive's
+   (dry run verified 76/76; first real deletion tonight). Drive free 49.5 GiB (~26 days at 1.9 GB/day). Box free 21 GB.
+   Your #105 Q5 asked for a reviewed design before pruning; the operator ordered the push and the deletion directly —
+   please review that script as part of this opinion (it is short).
+ - Not measured in production yet: book consistency (G5/G10) and receive-delay tails on natural load.
+
+QUESTIONS (terse): (1) Is it running well? One-line verdict. (2) The three most important next actions, ranked (e.g.
+deploy 6f now?; permanent backup given 5 drops/1.56 s per day?; G5/G10 on production data?; Drive capacity), each
+with one line of why. (3) Any blocking defect in sync_rv4raw.sh's delete path. (4) Two or three plain sentences for
+the operator. Write OPINION.md to C:/Users/walte/AppData/Local/Temp/qms110_review/. Flag anything I have mis-framed;
+do not soften.
