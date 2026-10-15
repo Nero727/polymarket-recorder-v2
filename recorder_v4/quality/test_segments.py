@@ -60,8 +60,10 @@ class View:
         return self.add("book", t, k, p, f="BOOK", e=0)
 
     def other(self, st: str, t: float) -> dict:
-        if st == "book":
-            return self.book(t, "poll", {"event": "test_noop"})
+        if st == "book":                                              # another market's poll series around the window
+            ev = "series_start" if t < W else "series_end"
+            return self.book(t, "poll", {"event": ev, "cid": "0xprev", "asset": "9", "period_s": 15.0,
+                                         "t0_m": mono(t), "end_m": mono(t), "window_ts": W - 900, "end_ts": W})
         return self.add(st, t, "msg", "x", f=st.upper(), e=0)
 
     def write(self, sd: Path, drop: tuple = ()) -> Path:
@@ -130,8 +132,11 @@ def main_content(v: View) -> View:
     return v
 
 
-def add_ledger(v: View, reconnects=(), window_end: bool = True) -> None:
-    """A closed poll ledger for both assets: series, registration, two periodic slots, reconnects, window end."""
+def add_ledger(v: View, reconnects=(), window_end: bool = True, zero_attempt: bool = False, ghost_owner: bool = False,
+               expired: bool = False) -> None:
+    """A closed poll ledger for both assets: series, registration, two periodic slots, reconnects, window end.
+    Variants for A: a completed registration poll with no attempt; periodic slot 1 owned by a poll that does not
+    exist; an extra registration poll that expired (a legal zero-attempt outcome)."""
     pid = iter(range(100, 1000))
     for a in (A, B):
         t0 = W - 119
@@ -141,21 +146,32 @@ def add_ledger(v: View, reconnects=(), window_end: bool = True) -> None:
         polls += [("reconnect", None, W + 301, {"feed": f, "epoch": e}) for f, e in reconnects]
         if window_end:
             polls.append(("window_end", None, W + 901, {}))
+        if expired and a == A:
+            polls.append(("registration", None, W - 117, {"_state": "expired"}))
         for reason, slot, t, extra in polls:
+            if ghost_owner and a == A and slot == 1:
+                v.book(t, "poll", {"event": "coalesced", "poll_id": 998, "cid": CID, "asset": a, "reason": reason,
+                                   "slot": 1, "due_m": mono(t), "into": 999})
+                continue
             p = next(pid)
             base = {"poll_id": p, "cid": CID, "asset": a}
+            extra = dict(extra)
+            state = extra.pop("_state", "completed")
             v.book(t, "poll", {**base, "event": "created", "reason": reason, "slot": slot, "due_m": mono(t), **extra})
-            v.book(t + 0.1, "http", {**base, "attempt": 1, "status": 200})
+            if state == "expired" or (zero_attempt and a == A and reason == "registration"):
+                v.book(t + 0.2, "poll", {**base, "event": "terminal", "attempts": 0, "state": state})
+                continue
+            v.book(t + 0.1, "http", {**base, "attempt": 1, "status": 200, "complete": True})
             v.book(t + 0.2, "poll", {**base, "event": "terminal", "attempts": 1, "state": "completed"})
         if window_end:
             v.book(W + 925, "poll", {"event": "series_end", "cid": CID, "asset": a, "end_m": mono(W + 921),
                                      "reason": "unregistered"})
 
 
-def finish(v: View, reconnects=(), ledger: bool = True, window_end: bool = True) -> View:
+def finish(v: View, reconnects=(), ledger: bool = True, window_end: bool = True, **variant) -> View:
     """The window's poll ledger, then context after the window for every stream."""
     if ledger:
-        add_ledger(v, reconnects, window_end)
+        add_ledger(v, reconnects, window_end, **variant)
     v.add("pm", W + 990, "msg", "PONG", f="PM:next")
     for st in CONTEXT:
         v.other(st, W + 995)
@@ -167,11 +183,14 @@ def main_view() -> View:
     return finish(main_content(begin()), reconnects=[(FEED, 2)])
 
 
-def g10_doc(sd: Path, full=True, frac=1.0, mismatches=(), per_poll=None, tamper=False, result=True) -> dict:
+def g10_doc(sd: Path, full=True, frac=1.0, mismatches=(), per_poll=None, tamper=False, result=True,
+            session=None) -> dict:
     sm = json.loads((sd / "session_manifest.json").read_text())
     b = sg.g10_binding(sd, sm, PKG)
     if tamper:
         b["files"][0]["gz_sha256"] = "0" * 64
+    if session is not None:
+        b["session"] = session
     ev = {"result": result, "floors": {"identity_valid": 0.95, "comparable_primary": 0.9},
           "windows": {CID: {"full": full, "assets": {a: {"slots": 60, "valid_fraction": frac,
                                                          "comparable_fraction": frac} for a in (A, B)}}},
@@ -180,13 +199,17 @@ def g10_doc(sd: Path, full=True, frac=1.0, mismatches=(), per_poll=None, tamper=
 
 
 def run(tmp_path: Path, v: View, g10: str | None = "bound", registry: dict | None = None, day: int | None = None,
-        drop: tuple = (), name: str = "out", **g10kw) -> dict:
+        drop: tuple = (), name: str = "out", extra_g10: tuple = (), **g10kw) -> dict:
     sd = v.write(tmp_path / "view" / "session_S", drop=drop)
     paths = []
     if g10 == "bound":
         p = tmp_path / "g10.json"
         p.write_text(json.dumps(g10_doc(sd, **g10kw)))
         paths = [str(p)]
+    for i, kw in enumerate(extra_g10):                                # further evidence files
+        p = tmp_path / f"g10_extra{i}.json"
+        p.write_text(json.dumps(g10_doc(sd, **kw)))
+        paths.append(str(p))
     reg = tmp_path / "reg.json"
     reg.write_text(json.dumps(REGISTRY if registry is None else registry))
     return sg.run(str(PKG), str(sd), str(reg), str(tmp_path / name), paths, day)
@@ -366,6 +389,30 @@ def test_an_open_poll_ledger_disqualifies_the_window(tmp_path):
     assert leg(res, A)["admitted_ns"] == 0 and leg(res, A)["valid_unqualified_ns"] == 880 * NS
 
 
+@pytest.mark.parametrize("variant, text", [
+    ({"zero_attempt": True}, "completed with no attempt"),
+    ({"ghost_owner": True}, "owned by no closed poll"),
+    ({"ghost_owner": True}, "points into 999"),
+])
+def test_a_malformed_poll_ledger_disqualifies_the_window(tmp_path, variant, text):
+    res = run(tmp_path, finish(main_content(begin()), reconnects=[(FEED, 2)], **variant))
+    assert any(text in r for r in window(res)["unqualified_reasons"]), window(res)["unqualified_reasons"]
+    assert leg(res, A)["admitted_ns"] == 0
+
+
+def test_a_legal_zero_attempt_outcome_is_counted_not_an_error(tmp_path):
+    res = run(tmp_path, finish(main_content(begin()), reconnects=[(FEED, 2)], expired=True))
+    assert window(res)["qualified"], window(res)["unqualified_reasons"]
+    assert window(res)["poll_ledger"]["UP"]["terminal_states"] == {"completed": 5, "expired": 1}   # +reg, 2 slots, rc, end
+
+
+def test_an_unattributable_book_record_disqualifies_every_window(tmp_path):
+    v = main_content(begin())
+    v.book(W + 500, "poll", {"event": "mystery"})
+    res = run(tmp_path, finish(v, reconnects=[(FEED, 2)]))
+    assert any("cannot be attributed" in r for r in window(res)["unqualified_reasons"])
+
+
 def test_a_missing_reconnect_trigger_disqualifies_the_window(tmp_path):
     res = run(tmp_path, finish(main_content(begin()), reconnects=()))
     assert any("no reconnect trigger" in r for r in window(res)["unqualified_reasons"])
@@ -378,12 +425,27 @@ def test_absent_g10_is_not_zero_mismatches(tmp_path):
     assert leg(res, A)["admitted_ns"] == 0 and leg(res, A)["valid_unqualified_ns"] == 880 * NS
 
 
-def test_g10_of_another_view_is_unbound_but_its_mismatches_still_quarantine(tmp_path):
-    ev = dict(mismatches=[{"poll_id": 7, "stream": "pm", "asset": A}],
-              per_poll={"7": {"pm": {"class": "mismatch", "feed": FEED, "epoch": 2}}}, tamper=True)
-    res = run(tmp_path, main_view(), **ev)
-    assert any("not bound to this view" in r for r in window(res)["unqualified_reasons"])
-    assert leg(res, A)["quarantined_ns"] == 590 * NS and res["inputs"]["g10"][0]["bound"] is False
+MISMATCH = dict(mismatches=[{"poll_id": 7, "stream": "pm", "cid": CID, "asset": A}],
+                per_poll={"7": {"pm": {"class": "mismatch", "feed": FEED, "epoch": 2}}})
+
+
+def test_foreign_session_evidence_changes_nothing(tmp_path):
+    res = run(tmp_path, main_view(), extra_g10=[dict(session="OTHER", **MISMATCH)])
+    assert res["quarantine"] == [] and window(res)["qualified"]
+    assert leg(res, A)["admitted_ns"] == 880 * NS and leg(res, A)["quarantined_ns"] == 0
+    assert [g["bound"] for g in res["inputs"]["g10"]] == [True, False]
+
+
+def test_evidence_of_unresolved_provenance_disqualifies_without_quarantining(tmp_path):
+    res = run(tmp_path, main_view(), extra_g10=[dict(tamper=True, **MISMATCH)])
+    assert res["quarantine"] == [] and leg(res, A)["quarantined_ns"] == 0
+    assert any("unresolved provenance" in r for r in window(res)["unqualified_reasons"])
+    assert leg(res, A)["admitted_ns"] == 0 and leg(res, A)["valid_unqualified_ns"] == 880 * NS
+
+
+def test_only_unbound_evidence_is_not_qualification(tmp_path):
+    res = run(tmp_path, main_view(), tamper=True)
+    assert any("unresolved provenance" in r for r in window(res)["unqualified_reasons"])
 
 
 def test_g10_window_scope_survives_unrelated_boundary_problems(tmp_path):

@@ -25,6 +25,10 @@ python segments.py ../package VIEW/session_1791733632_b24e1484 market_registry.j
   No clock step or reversal was flagged (6,979 samples).
 - 6 windows (13:15 to 14:30) are fully inside the view and all 6 qualify. The 14:45 window is not inside, so both
   of its legs are unknown for their nominal 900 s.
+- Each qualified window-asset's own poll ledger closes: 70–71 polls, all `completed` with a complete 200 behind
+  each, consistent attempts and identities, every periodic slot owned by a closed poll, no refused slot, no dropped
+  trigger and no unattributable book-stream record.
+- Only the bound G10 evidence quarantines; no other evidence was supplied.
 
 **Exposure, the 6 qualified windows × 2 legs.** Nominal cohort 10,800 s; mapped elapsed 10,800.000 s (each window
 within 1 µs of 900 s).

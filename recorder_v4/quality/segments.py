@@ -1,4 +1,4 @@
-"""segments.py -- recorder v4 research-quality pipeline, part 1 (QMS #112 R1-R3; revised for QMS #113 B1-B7).
+"""segments.py -- recorder v4 research-quality pipeline, part 1 (QMS #112 R1-R3; revised for QMS #113 B1-B7, C1-C2).
 
 Validated book segments and per-asset-window exposure from a view of one raw v4 session.  The pinned replay rules
 (raw_replay.BookReplay) are used unchanged; this tool only observes them.
@@ -36,8 +36,10 @@ Exposure (R2, R3; B1, B5, B6)
   The four parts sum to mapped_elapsed_ns exactly.  A leg that cannot be mapped (missing market or identities,
   window not inside the view) is unknown for its whole nominal 900 s.
   Research admission is separate (B5): admitted = valid only for a QUALIFIED window, i.e. market identities valid,
-  inside the view, no clock step, complete inventory for its hours, its own poll ledger closed (R1), covered by G10
-  evidence bound to this view's input files (full window, floors met), no epoch overlap, and a run without failure.
+  inside the view, no clock step, complete inventory for its hours, its own poll ledger closed (R1, C1: legal
+  terminal states with consistent attempts and identities, every slot and coalesced record resolving to a closed
+  poll), covered by G10 evidence bound to this view's input files (full window, floors met) and named by no evidence
+  of unresolved provenance (C2), no epoch overlap, and a run without failure.  Only bound evidence quarantines.
   Unqualified windows report their valid time as valid_unqualified with the reasons.
 
 View (R1, B4)
@@ -75,7 +77,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Iterable, Iterator, Optional
 
-RULE_VERSION = "segments/2 (QMS #113 revision)"
+RULE_VERSION = "segments/3 (QMS #113 revision 2)"
 WINDOW_S = 900
 NOMINAL_NS = WINDOW_S * 10 ** 9
 PREFETCH_S = 180          # a window's connection opens about 2 minutes before its start
@@ -645,70 +647,178 @@ def expected_windows(registry: dict, rng: dict, day: Optional[int] = None) -> li
     return out
 
 
-# ---------------------------------------------------------------- per-window poll ledger closure (R1, B4)
-def ledger_index(bv, book_envs: list[dict]) -> dict:
-    B = bv._load_book_stream(None, {"book": book_envs})
-    reasons = defaultdict(set)
-    created, terminal_only = defaultdict(list), defaultdict(list)
-    owners = defaultdict(list)
-    for pid, p in B["polls"].items():
-        c, t = p["created"], p["terminal"]
-        if c:
-            created[(c["cid"], c["asset"])].append((pid, p))
-            reasons[(c["cid"], c["asset"])].add((c["reason"], c.get("feed"), c.get("epoch")))
-            if c.get("slot") is not None:
-                owners[(c["cid"], c["asset"], c["slot"])].append(pid)
-        elif t:
-            terminal_only[(t.get("cid"), t.get("asset"))].append(pid)
-    for c in B["coalesced"]:
-        reasons[(c["cid"], c["asset"])].add((c["reason"], c.get("feed"), c.get("epoch")))
-        if c.get("slot") is not None:
-            owners[(c["cid"], c["asset"], c["slot"])].append(c.get("into"))
-    for c in B["refused"]:
-        if c.get("slot") is not None:
-            owners[(c["cid"], c["asset"], c["slot"])].append(None)
-    for d in B["dropped"]:
-        reasons[(d["cid"], d["asset"])].add((d["reason"], d.get("feed"), d.get("epoch")))
-    return {"B": B, "reasons": reasons, "created": created, "terminal_only": terminal_only, "owners": owners}
+# ---------------------------------------------------------------- per-window poll ledger closure (R1, B4, C1)
+ATTEMPTED_STATES = ("completed", "completed_unavailable", "failed")   # reached only after a recorded attempt
+INFO_EVENTS = ("retry_after_unparsed", "scheduler_error")
 
 
-def window_ledger(L: dict, cid: str, asset: str, w0: int, end_ts: float, reconnects: list) -> list[str]:
-    """This window-asset's own poll ledger: series from before the start to a recorded scheduling end after the end,
-    registration / window-end / reconnect triggers, every created poll terminal with consistent attempts, and every
-    periodic slot owned exactly once."""
-    B, out = L["B"], []
-    s = B["series"].get((cid, asset))
+def load_ledger(book_envs: list[dict], terminal_states: tuple) -> dict:
+    """The book stream as a poll ledger with every error attributed to its (cid, asset); an error that names no
+    market and asset is a global error (it disqualifies every window)."""
+    L = {"series": {}, "created": {}, "terminal": {}, "http": defaultdict(list), "coalesced": [], "refused": [],
+         "dropped": [], "finish_error": set(), "errors": defaultdict(list), "global_errors": [], "notes": Counter(),
+         "terminal_states": terminal_states}
+    for e in book_envs:
+        try:
+            p = json.loads(e["p"]) if e["pt"] == "json" else None
+        except (ValueError, TypeError):
+            p = None
+        if not isinstance(p, dict):
+            L["global_errors"].append(f"undecodable book record at ordinal {e['o']}")
+            continue
+        key, pid, ev = (p.get("cid"), p.get("asset")), p.get("poll_id"), p.get("event")
+        attributable = key[0] is not None and key[1] is not None
+
+        def err(text: str) -> None:
+            (L["errors"][key].append(text) if attributable
+             else L["global_errors"].append(f"{text} (ordinal {e['o']})"))
+
+        if e["k"] == "http":
+            L["http"][pid].append({**p, "_t": e["t"]})
+        elif e["k"] == "poll_summary":
+            continue
+        elif e["k"] != "poll":
+            err(f"unknown book record kind {e['k']}")
+        elif ev == "created":
+            if pid in L["created"]:
+                err(f"poll {pid} created twice")
+            else:
+                L["created"][pid] = p
+        elif ev == "terminal":
+            if pid in L["terminal"]:
+                err(f"poll {pid} has two terminal records")
+            else:
+                L["terminal"][pid] = p
+        elif ev == "coalesced":
+            L["coalesced"].append(p)
+        elif ev == "refused":
+            L["refused"].append(p)
+        elif ev == "series_start":
+            if key in L["series"]:
+                err("second series_start")
+            else:
+                L["series"][key] = {**p, "_t": e["t"], "end_t": None, "end_m": None}
+        elif ev == "series_end":
+            s = L["series"].get(key)
+            if s is None:
+                err("series_end without series_start")
+            elif s["end_m"] is not None:
+                err("second series_end")
+            else:
+                s["end_t"], s["end_m"] = e["t"], p.get("end_m")
+        elif ev in ("trigger_dropped_shutdown", "trigger_dropped_unregistered"):
+            L["dropped"].append(p)
+        elif ev == "finish_error":
+            L["finish_error"].add(pid)
+            L["notes"][ev] += 1
+        elif ev in INFO_EVENTS:
+            L["notes"][ev] += 1
+        else:
+            err(f"unknown poll event {ev}")
+    L["by_key"] = defaultdict(list)
+    for pid, p in L["created"].items():
+        L["by_key"][(p.get("cid"), p.get("asset"))].append(pid)
+    return L
+
+
+def window_ledger(L: dict, cid: str, asset: str, w0: int, end_ts: float, reconnects: list) -> tuple[list, dict]:
+    """This window-asset's own poll ledger (problems, accounting):
+      - its book-stream errors; a series from before the start to a recorded scheduling end after the end;
+      - registration, window-end and per-reconnect triggers (created, coalesced or explicitly dropped);
+      - every created poll has one terminal of the same market and asset in a legal state, http attempts 1..n of the
+        same identity with n = its attempts, an attempt behind every attempted state, none behind 'expired', a
+        complete 200 behind 'completed' and a non-429 4xx behind 'completed_unavailable' (a 'failed' poll with a
+        finish_error record may lack its last http record);
+      - no terminal or http record of this market and asset without its created record;
+      - every periodic slot owned exactly once, by a created-and-terminal poll of this market and asset or by an
+        explicit refusal; every coalesced record points into such a poll.
+    Refused slots and dropped triggers are explicit outcomes: counted, not errors."""
+    key, out = (cid, asset), list(L["errors"].get((cid, asset), []))
+    s = L["series"].get(key)
     if s is None:
-        return ["no poll series"]
+        return out + ["no poll series"], {}
     if s["_t"] > w0:
         out.append("poll series starts after the window start")
     if s.get("end_m") is None or s.get("end_t") is None or s["end_t"] < end_ts:
         out.append("no recorded scheduling end after the window end")
-    rs = L["reasons"][(cid, asset)]
+    mine = set(L["by_key"].get(key, []))
+
+    def closed(pid) -> bool:
+        t = L["terminal"].get(pid)
+        return pid in mine and t is not None and (t.get("cid"), t.get("asset")) == key
+
+    reasons = {(L["created"][pid]["reason"], L["created"][pid].get("feed"), L["created"][pid].get("epoch"))
+               for pid in mine}
+    for c in L["coalesced"]:
+        if (c.get("cid"), c.get("asset")) == key:
+            reasons.add((c.get("reason"), c.get("feed"), c.get("epoch")))
+            if not closed(c.get("into")):
+                out.append(f"coalesced poll {c.get('poll_id')} points into {c.get('into')}, not a closed poll of "
+                           f"this market and asset")
+    dropped = [d for d in L["dropped"] if (d.get("cid"), d.get("asset")) == key]
+    reasons |= {(d.get("reason"), d.get("feed"), d.get("epoch")) for d in dropped}
     for need in ("registration", "window_end"):
-        if not any(r[0] == need for r in rs):
+        if not any(r[0] == need for r in reasons):
             out.append(f"no {need} trigger")
     for f, ep in reconnects:
-        if not any(r[0] == "reconnect" and r[1] == f and r[2] == ep for r in rs):
+        if not any(r[0] == "reconnect" and r[1] == f and r[2] == ep for r in reasons):
             out.append(f"no reconnect trigger for {f} epoch {ep}")
-    for pid, p in L["created"][(cid, asset)]:
-        t = p["terminal"]
-        nums = sorted(r.get("attempt") for r in B["http"].get(pid, []))
+    states = Counter()
+    for pid in sorted(mine):
+        t = L["terminal"].get(pid)
+        hs = sorted(L["http"].get(pid, []), key=lambda r: r.get("attempt") or 0)
         if t is None:
             out.append(f"poll {pid} has no terminal record")
-        elif nums != list(range(1, len(nums) + 1)) or t.get("attempts") != len(nums):
-            out.append(f"poll {pid}: attempts {nums} do not match its ledger")
-    if L["terminal_only"][(cid, asset)]:
-        out.append(f"{len(L['terminal_only'][(cid, asset)])} terminal records without a created record")
+            continue
+        st, n = t.get("state"), t.get("attempts")
+        states[st] += 1
+        if (t.get("cid"), t.get("asset")) != key or any((h.get("cid"), h.get("asset")) != key for h in hs):
+            out.append(f"poll {pid}: terminal or http record names another market or asset")
+        nums = [h.get("attempt") for h in hs]
+        if st not in L["terminal_states"]:
+            out.append(f"poll {pid}: illegal terminal state {st}")
+        elif not isinstance(n, int) or nums != list(range(1, len(nums) + 1)):
+            out.append(f"poll {pid}: http attempts {nums} / terminal attempts {n} are not a sequence")
+        elif not (len(nums) == n or (st == "failed" and pid in L["finish_error"] and len(nums) == n - 1)):
+            out.append(f"poll {pid}: {len(nums)} http records for {n} attempts")
+        elif st in ATTEMPTED_STATES and n < 1:
+            out.append(f"poll {pid}: {st} with no attempt")
+        elif st == "expired" and n != 0:
+            out.append(f"poll {pid}: expired after {n} attempts")
+        elif st == "completed" and not (hs and hs[-1].get("status") == 200 and hs[-1].get("complete")):
+            out.append(f"poll {pid}: completed without a complete 200 response")
+        elif st == "completed_unavailable" and not (hs and isinstance(hs[-1].get("status"), int)
+                                                   and 400 <= hs[-1]["status"] < 500 and hs[-1]["status"] != 429):
+            out.append(f"poll {pid}: completed_unavailable without a 4xx response")
+    orphan_t = [pid for pid, t in L["terminal"].items() if (t.get("cid"), t.get("asset")) == key and pid not in mine]
+    orphan_h = sorted({pid for pid, hs in L["http"].items() if pid not in mine
+                       and any((h.get("cid"), h.get("asset")) == key for h in hs)}, key=str)
+    if orphan_t or orphan_h:
+        out.append(f"{len(orphan_t)} terminal and {len(orphan_h)} polls' http records without a created record")
+    refused = 0
     if s.get("end_m") is not None:
+        owners = defaultdict(list)
+        for pid in mine:
+            if L["created"][pid].get("slot") is not None:
+                owners[L["created"][pid]["slot"]].append(pid)
+        for c in L["coalesced"]:
+            if (c.get("cid"), c.get("asset")) == key and c.get("slot") is not None:
+                owners[c["slot"]].append(c.get("into"))
+        for c in L["refused"]:
+            if (c.get("cid"), c.get("asset")) == key and c.get("slot") is not None:
+                owners[c["slot"]].append(None)
         per = int(float(s["period_s"]) * 1e9)
-        n = (s["end_m"] - s["t0_m"]) // per + 1 if s["end_m"] >= s["t0_m"] else 0
-        miss = [k for k in range(int(n)) if not L["owners"].get((cid, asset, k))]
-        dup = [k for k in range(int(n)) if len(L["owners"].get((cid, asset, k), [])) > 1]
-        extra = [k for (c, a, k) in L["owners"] if (c, a) == (cid, asset) and not 0 <= k < n]
-        if miss or dup or extra:
-            out.append(f"periodic slots: {len(miss)} missing, {len(dup)} duplicate, {len(extra)} extra")
-    return out
+        n = int((s["end_m"] - s["t0_m"]) // per + 1) if s["end_m"] >= s["t0_m"] else 0
+        miss = [k for k in range(n) if not owners.get(k)]
+        dup = [k for k in range(n) if len(owners.get(k, [])) > 1]
+        extra = [k for k in owners if not 0 <= k < n]
+        ghost = [k for k in range(n) if len(owners.get(k, [])) == 1 and owners[k][0] is not None
+                 and not closed(owners[k][0])]
+        refused = sum(1 for k in range(n) if owners.get(k) == [None])
+        if miss or dup or extra or ghost:
+            out.append(f"periodic slots: {len(miss)} missing, {len(dup)} duplicate, {len(extra)} extra, "
+                       f"{len(ghost)} owned by no closed poll of this market and asset")
+    return out, {"terminal_states": dict(states), "refused_slots": refused, "dropped_triggers": len(dropped)}
 
 
 # ---------------------------------------------------------------- G10 evidence (R3, B5)
@@ -748,9 +858,12 @@ def load_g10(paths: list[str], scan: dict, sm: dict, package: Path) -> list[dict
 
 
 def g10_quarantine(g10: list[dict]) -> set:
-    """(feed, epoch, asset) of every comparable unexplained REST mismatch in ANY evidence given, bound or not (R3)."""
+    """(feed, epoch, asset) of every comparable unexplained REST mismatch in evidence BOUND to this view (R3, C2).
+    Evidence of another session is ignored; feed and epoch numbers can repeat across sessions."""
     q = set()
     for g in g10:
+        if not g["bound"]:
+            continue
         ev = g["evidence"]
         for m in ev.get("mismatches", []):
             pp = (ev.get("per_poll") or {}).get(str(m["poll_id"]), {}).get(m["stream"], {})
@@ -760,14 +873,31 @@ def g10_quarantine(g10: list[dict]) -> set:
     return q
 
 
+def g10_unresolved(g10: list[dict]) -> dict:
+    """cid -> paths of evidence whose provenance is unresolved: not bound to this view and not shown to belong to
+    another session.  Its mismatches are not applied; the windows it names are unqualified (C2)."""
+    out = defaultdict(list)
+    for g in g10:
+        if g["bound"] or "other session" in g["why"]:
+            continue
+        ev = g["evidence"]
+        cids = set((ev.get("windows") or {}).keys()) | {m.get("cid") for m in ev.get("mismatches") or []}
+        for c in cids:
+            out[c].append(g["path"])
+    return out
+
+
 def g10_window(g10: list[dict], cid: str, assets: list[str], L: dict) -> list[str]:
     """Empty when some BOUND evidence covers the window fully with both assets above the G10 floors and no identity
-    failure of its polls."""
+    failure of its polls, and no evidence of unresolved provenance names the window."""
     if not g10:
         return ["no G10 evidence"]
+    unresolved = g10_unresolved(g10).get(cid)
+    if unresolved:
+        return ["G10 evidence of unresolved provenance names this window: " + ", ".join(unresolved)]
     bound = [g for g in g10 if g["bound"]]
     if not bound:
-        return ["G10 evidence not bound to this view: " + "; ".join(sorted({w for g in g10 for w in g["why"]}))]
+        return ["no G10 evidence bound to this view: " + "; ".join(sorted({w for g in g10 for w in g["why"]}))]
     last = []
     for g in bound:
         ev = g["evidence"]
@@ -783,7 +913,7 @@ def g10_window(g10: list[dict], cid: str, assets: list[str], L: dict) -> list[st
                         or (x.get("comparable_fraction") or 0) < floors.get("comparable_primary", 1):
                     probs.append(f"G10 coverage below the floors for ..{a[-6:]}")
         bad_ids = {f.get("poll_id") for f in ev.get("identity_failures") or []}
-        polls = {pid for a in assets for pid, _ in L["created"][(cid, a)]}
+        polls = {pid for a in assets for pid in L["by_key"].get((cid, a), [])}
         if bad_ids & polls or (bad_ids and None in bad_ids):
             probs.append("G10 identity failure")
         if not probs:
@@ -857,15 +987,18 @@ def exposure(seg: Segmenter, clock: Clock, windows: list[dict], quarantine: set,
             reasons.append("missing or unresolved chunks in hours " + ",".join(hours_hit))
         if seg.after_end.get(feed):
             reasons.append(f"{seg.after_end[feed]} messages after an epoch's end (overlapping epochs)")
+        if L["global_errors"]:
+            reasons.append(f"{len(L['global_errors'])} book-stream records cannot be attributed to a window")
         row = {"window_ts": w0, "slug": slug, "cid": cid, "market_status": w["market_status"], "inside_view": inside,
-               "mapped": None, "legs": []}
+               "mapped": None, "poll_ledger": {}, "legs": []}
         mappable = w["market_status"] == "ok" and inside and m0 is not None and m1 is not None
         if mappable:
             row["mapped"] = {"m0": m0, "m1": m1, "mapped_elapsed_ns": m1 - m0}
             reconnects = [(f, e) for (f, e), ep in eps if e > 1 and ep["start_how"] == "open"]
             for lg in w["legs"]:
-                reasons += [f"ledger ..{lg['asset'][-6:]}: {x}"
-                            for x in window_ledger(L, cid, lg["asset"], w0, w0 + WINDOW_S, reconnects)]
+                probs, acct = window_ledger(L, cid, lg["asset"], w0, w0 + WINDOW_S, reconnects)
+                reasons += [f"ledger ..{lg['asset'][-6:]}: {x}" for x in probs]
+                row["poll_ledger"][lg["leg"]] = acct
             reasons += g10_window(g10, cid, [lg["asset"] for lg in w["legs"]], L)
         for lg in w["legs"]:
             a = lg["asset"]
@@ -947,7 +1080,7 @@ def totals(expo: list[dict]) -> dict:
 def run(package: str, view: str, registry_path: str, out_prefix: str, g10_paths: Optional[list] = None,
         day: Optional[int] = None) -> dict:
     sys.path.insert(0, package)
-    import book_verify as bv
+    import book_poller as bp
     import raw_capture as rc
     import raw_replay as rr
     pkg, sd = Path(package), Path(view)
@@ -970,11 +1103,12 @@ def run(package: str, view: str, registry_path: str, out_prefix: str, g10_paths:
             break
     g10 = load_g10(g10_paths or [], scan, sm, pkg)
     quarantine = g10_quarantine(g10)
-    L = ledger_index(bv, scan["book"])
+    L = load_ledger(scan["book"], bp.TERMINAL_STATES)
     windows = expected_windows(json.load(open(registry_path, encoding="utf-8")), scan["range"], day)
     expo = exposure(seg, clock, windows, quarantine, scan, L, g10, failures)
     qualify(expo, failures)
-    inputs = {"package": {n: sha(pkg / n) for n in ("raw_replay.py", "raw_capture.py", "book_verify.py", "SHA256SUMS")},
+    inputs = {"package": {n: sha(pkg / n) for n in ("raw_replay.py", "raw_capture.py", "book_poller.py", "book_verify.py",
+                                                           "SHA256SUMS")},
               "tool_sha256": sha(Path(__file__)), "rule_version": RULE_VERSION,
               "session_manifest_sha256": sha(sd / "session_manifest.json"),
               "registry_sha256": sha(Path(registry_path)),
