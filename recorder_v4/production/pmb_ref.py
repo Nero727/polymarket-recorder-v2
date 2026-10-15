@@ -21,13 +21,16 @@ each written to a ".refwip" file (never matched by the raw sink's recovery globs
 complete when both files exist, the body's sha256 equals the manifest's and the rebuild is verified.
 Stage 2 deletes nothing except its own uncommitted .refwip files.
 
-Disk and time bounds (QMS #120 S2-R2b, #121): the run starts only with >= ADMIT_FREE_B free; a chunk starts only with
->= RESERVE_B + its source gz size + MANIFEST_MAX_B + HEADROOM_B free.  A guard (free space >= RESERVE_B + HEADROOM_B,
-and the chunk's time limit CHUNK_MAX_S or the run's --max-minutes deadline, whichever is first) runs at every phase
-boundary (witness verification, before and after the body, before publication) and inside the encode and rebuild
-loops at least every 2,000 lines, CHECK_BYTES of output, CHECK_LINES lines or CHECK_S seconds.  Output is bounded: the
-body by the source gz size, the manifest by MANIFEST_MAX_B (serialized and measured before it is written).  An abort
-removes only the attempt's .refwip files.  The rebuild never writes.  Memory: the rebuild holds witness payloads for
+Disk and time bounds (QMS #120 S2-R2b, #121, #121r1): the run starts only with >= ADMIT_FREE_B free; a chunk starts
+only with >= RESERVE_B + its source gz size + MANIFEST_MAX_B + HEADROOM_B free.  A guard (free space >= RESERVE_B +
+HEADROOM_B, and the chunk's time limit CHUNK_MAX_S or the run's --max-minutes deadline, whichever is first) runs
+immediately BEFORE every write of the body (each batch of at most 2,000 lines or 1 MiB, the final batch, and the
+compressor's final flush) and of the manifest, at every phase boundary, and cooperatively every 2,000 lines read on
+either stream (source, witnesses, body).  The checks are cooperative, not a hard time bound; between two of them the
+tool does at most 2,000 lines of work (well under a second on the box), while HEADROOM_B covers about two minutes of
+all capture at the 2026-10-15 peak (~4 MB/s raw).  Output is bounded: the body by the source gz size (checked after
+each write), the manifest by MANIFEST_MAX_B (serialized and measured before it is written).  An abort removes only the
+attempt's .refwip files.  The rebuild never writes.  Memory: the rebuild holds witness payloads for
 the +-(30 + 5) s window only, capped at MAX_WINDOW_BYTES (the chunk is skipped above it; the source stays).
 
 Usage:  pmb_ref.py compact RAW_ROOT [--aux-ns second] [--main-ns dev] [--max-chunks 20] [--max-minutes 45]
@@ -55,10 +58,7 @@ MARGIN_NS = 5 * 10 ** 9                         # tolerance for receive-time jit
 MAX_WINDOW_BYTES = 160 * 2 ** 20
 ADMIT_FREE_B = 8_000_000_000
 RESERVE_B = 6_000_000_000
-HEADROOM_B = 500_000_000                        # concurrent writers between two checks: main + aux peak ~4 MB/s raw
-CHECK_BYTES = 4 * 2 ** 20                       # (2026-10-15) for <= CHECK_S, plus this chunk's own output
-CHECK_LINES = 50_000
-CHECK_S = 5.0
+HEADROOM_B = 500_000_000                        # ~2 min of all capture at the 2026-10-15 peak (~4 MB/s raw)
 CHUNK_MAX_S = 900.0                             # one chunk's time limit (a 270k-line chunk took ~110 s at 50 % CPU)
 MANIFEST_MAX_B = 4 * 2 ** 20
 WIP = ".refwip"
@@ -261,10 +261,13 @@ def msg_fields(ln: str, prefix: str) -> Optional[tuple[int, str, str]]:
     return m, ln[i + 5 + len(prefix):j], ln[pi + 5:pe if pe > pi else len(ln) - 2]
 
 
-def witness_stream(paths: list[Path]) -> Iterator[tuple[int, int, int, str, str]]:
-    """(m, witness index, line number, slug, payload literal) of every text msg line of the witnesses, merged by m."""
+def witness_stream(paths: list[Path], tick: Callable[[], None] = lambda: None) -> Iterator[tuple[int, int, int, str, str]]:
+    """(m, witness index, line number, slug, payload literal) of every text msg line of the witnesses, merged by m.
+    tick() (the caller's guard) runs every 2,000 witness lines read, whatever their kind."""
     def one(wi: int, p: Path):
         for no, ln in enumerate(lines(p)):
+            if no % 2000 == 1999:
+                tick()
             x = msg_fields(ln, "PM:")
             if x is not None:
                 yield (x[0], wi, no, x[1], x[2])
@@ -305,7 +308,8 @@ def lit(v: str) -> str:
     return json.dumps(v, ensure_ascii=False)
 
 
-def encode(src_path: Path, witness_paths: list[Path], out_fh, on_progress: Callable[[int], None]) -> dict:
+def encode(src_path: Path, witness_paths: list[Path], out_fh, on_progress: Callable[[int], None],
+           check: Callable[[], None] = lambda: None) -> dict:
     """Writes the coded lines to out_fh (a binary gzip stream); returns dictionaries and statistics.  Payloads are
     stored and referenced as their exact JSON string literals."""
     shapes, strs = Dict(), Dict()
@@ -314,7 +318,7 @@ def encode(src_path: Path, witness_paths: list[Path], out_fh, on_progress: Calla
     last_line: dict = defaultdict(int)
     win: dict = defaultdict(deque)                            # (slug, digest) -> deque[(m, wi, no)]
     order: deque = deque()                                    # (m, key) for eviction
-    wit = witness_stream(witness_paths)
+    wit = witness_stream(witness_paths, tick=check)
     pending = next(wit, None)
     stats = defaultdict(int)
     out = bytearray()
@@ -401,10 +405,12 @@ def encode(src_path: Path, witness_paths: list[Path], out_fh, on_progress: Calla
                     b = fbits(v)
                     put(b - prev["f:" + k], out)
                     prev["f:" + k] = b
-        if len(out) >= 1 << 20 or n % 2000 == 0:            # the caller's checks run at least every 2,000 lines
+        if len(out) >= 1 << 20 or n % 2000 == 0:            # at least every 2,000 lines or 1 MiB
+            check()                                           # the guard runs BEFORE every write
             out_fh.write(out)
             out.clear()
             on_progress(n)
+    check()
     out_fh.write(out)
     on_progress(n)
     return {"dictionary": {"shapes": [[list(kc) for kc in s] for s in shapes.vals], "strs": strs.vals},
@@ -425,7 +431,7 @@ def rebuild(body_path: Path, dictionary: dict, witness_paths: list[Path],
     have: dict = {}                                           # (wi, no) -> payload literal
     order: deque = deque()                                    # (m, (wi, no), size)
     held = peak = 0
-    wit = witness_stream(witness_paths)
+    wit = witness_stream(witness_paths, tick=tick)
     pending = next(wit, None)
     h = hashlib.sha256()
     n = 0
@@ -433,6 +439,8 @@ def rebuild(body_path: Path, dictionary: dict, witness_paths: list[Path],
     with gzip.open(body_path, "rb") as fh:
         r = Reader(fh)
         while not r.at_end():
+            if n % 2000 == 1999:
+                tick()                                        # the caller's guard, every 2,000 lines of any kind
             sid = r.get()
             if sid == 0:
                 b = r.take(r.get())
@@ -487,8 +495,6 @@ def rebuild(body_path: Path, dictionary: dict, witness_paths: list[Path],
                     parts.append(kl + float.__repr__(bitsf(prev["f:" + k])))
             h.update(("{" + ",".join(parts) + "}\n").encode("utf-8"))
             n += 1
-            if n % 2000 == 0:
-                tick()                                        # the caller's time and disk guard
     return {"raw_sha256": h.hexdigest(), "raw_lines": n, "window_peak_bytes": peak}
 
 
@@ -552,18 +558,12 @@ def compact_one(src: dict, main_ns: Path, root: Path, run_deadline: float = floa
         wpaths = [Path(w["_dir"]) / w["gz"] for w in wit]
         guard("before the body")
         with open(wip, "wb") as raw_fh:
-            last = {"size": 0, "t": time.monotonic()}
-
-            def progress(n: int) -> None:
-                size = raw_fh.tell()
-                if size > src["gz_bytes"]:
+            def written(n: int) -> None:                      # after each write: the body bound
+                if raw_fh.tell() > src["gz_bytes"]:
                     raise Abort("reference body larger than its source")
-                now = time.monotonic()
-                if size - last["size"] >= CHECK_BYTES or n % CHECK_LINES == 0 or now - last["t"] >= CHECK_S:
-                    last.update(size=size, t=now)
-                    guard("encoding")
             with gzip.GzipFile(fileobj=raw_fh, mode="wb", compresslevel=9, mtime=0) as gz:
-                enc = encode(Path(src["_dir"]) / src["gz"], wpaths, gz, progress)
+                enc = encode(Path(src["_dir"]) / src["gz"], wpaths, gz, written, check=lambda: guard("encoding"))
+                guard("closing the body")                     # before the compressor's final flush
             raw_fh.flush()
             os.fsync(raw_fh.fileno())
         if wip.stat().st_size > src["gz_bytes"]:

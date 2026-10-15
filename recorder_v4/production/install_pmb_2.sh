@@ -74,7 +74,7 @@ die() {
   [ -e $L/restored.ok ] && echo "restored; a rerun may follow" >&2 || echo "RESTORE INCOMPLETE: see $L" >&2
   exit 1
 }
-trap 'die "interrupted by a signal"' INT TERM HUP     # QMS #121: every way out of this script restores
+trap 'die "interrupted by a signal"' INT TERM HUP     # QMS #121: every handled way out restores (not SIGKILL or a host failure)
 trap '[ -e $L/done ] || [ -e $L/stopped.txt ] || die "unexpected exit"' EXIT
 main_inv=$(systemctl show $U -p InvocationID --value)
 [ "$(systemctl is-active $U)" = active ] || die "main recorder not active"

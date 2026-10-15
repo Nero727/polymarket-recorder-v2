@@ -128,7 +128,6 @@ def test_low_disk_aborts_and_removes_only_its_scratch(tmp_path, monkeypatch):
     src = scenario(tmp_path)
     free = iter([20e9, 20e9] + [1e9] * 100)                           # admitted, then the disk fills
     monkeypatch.setattr(P, "free_bytes", lambda p: next(free))
-    monkeypatch.setattr(P, "CHECK_LINES", 50)
     s, rows = run(tmp_path)
     assert rows[0]["result"] == "failed" and "reserve" in rows[0]["why"]
     assert src.is_file() and not ref_manifest(src).exists() and not list(tmp_path.rglob("*" + P.WIP))
@@ -207,3 +206,45 @@ def test_a_damaged_body_of_the_same_size_is_redone(tmp_path):
     body.write_bytes(bytes(b))
     s, rows = run(tmp_path)
     assert s["done"] == 1 and P.verify(str(ref_manifest(src)), str(tmp_path))["ok"]
+
+
+class Events:
+    def __init__(self):
+        self.ev = []
+
+    def write(self, b):
+        self.ev.append("write")
+
+
+def test_every_encoded_write_is_preceded_by_the_guard(tmp_path):
+    src = scenario(tmp_path, n=5000)
+    wit = sorted((tmp_path / "dev/session_M1").glob("pm_*.jsonl.gz"))
+    out = Events()
+    P.encode(src, wit, out, lambda n: None, check=lambda: out.ev.append("check"))
+    writes = [i for i, e in enumerate(out.ev) if e == "write"]
+    assert len(writes) >= 3
+    prev = -1
+    for i in writes:
+        assert "check" in out.ev[prev + 1:i]                             # a guard since the previous write
+        prev = i
+
+
+def test_the_witness_reader_runs_the_guard(tmp_path):
+    lines = [env("pm", "PM:" + SLUG, "M1", 2 + i, i * 0.001, p=payload(i)) for i in range(5000)]
+    write_chunk(tmp_path, "dev", "M1", "pm", 1, lines)
+    ticks = []
+    list(P.witness_stream(sorted((tmp_path / "dev/session_M1").glob("pm_*.jsonl.gz")), tick=lambda: ticks.append(1)))
+    assert len(ticks) == 2
+
+
+def test_raw_lines_get_the_rebuild_guard_too(tmp_path):
+    lines = ['{"odd": [%d]}\n' % i for i in range(4500)]                   # all kept whole (RAW)
+    src = write_chunk(tmp_path, "second", "A1", "pmb", 1, lines)
+    body = tmp_path / "body.gz"
+    with gzip.open(body, "wb") as gz:
+        enc = P.encode(src, [], gz, lambda n: None)
+    assert enc["stats"]["raw_lines"] == 4500
+    ticks = []
+    r = P.rebuild(body, enc["dictionary"], [], tick=lambda: ticks.append(1))
+    assert r["raw_lines"] == 4500 and len(ticks) == 2
+    assert r["raw_sha256"] == hashlib.sha256("".join(lines).encode()).hexdigest()
