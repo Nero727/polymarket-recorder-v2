@@ -9,12 +9,17 @@ Subcommands (namespace NS_DIR = /srv/rv4prod/raw/second):
   supervise-rebuild - OUT --drive-md5-second F --drive-md5-dev F --remote REMOTE
                              (ubuntu, OUTSIDE the cap; QMS #125 S3-R1)  admits the run only with free >= RESERVE_B +
                              HEADROOM_B + SCRATCH_MAX_B, starts the worker in a named systemd scope (250 MB, half a
-                             core), and every 2 s checks the disk reserve, the scratch size (<= SCRATCH_MAX_B) and the
-                             external deadline TOTAL_MAX_S (download, hashing and rebuild together); a breach kills
-                             the whole scope (rclone included).  It always removes the scratch (a cleanup error makes
-                             the result aborted) and publishes exactly one result under a unique name
-                             OUT/remote_rebuild_<time>_<pid>_<random>.json; a worker that died without a valid result
-                             for this invocation gives "aborted".  The last output line is that file's path.
+                             core, systemd RuntimeMaxSec as a lifetime backstop), and every 2 s checks the disk
+                             reserve, the scratch size and the external deadline TOTAL_MAX_S (download, hashing and
+                             rebuild together) -- polling detects, it is not a quota; the byte bound comes from
+                             rclone's hard --max-transfer cutoffs (the 10 MiB manifest allowance plus the declared
+                             bytes, which may not exceed SCRATCH_MAX_B), a transfer limit, not a filesystem quota.  A
+                             breach or a supervisor error kills the whole scope (rclone included) and the scope must be
+                             confirmed empty; only then is the scratch removed, otherwise it is kept and reported.  On
+                             the handled paths it publishes one result under a unique name
+                             OUT/remote_rebuild_<time>_<pid>_<random>.json (a worker that died without a valid result
+                             for this invocation gives "aborted"); if publication itself fails, no path is printed and
+                             the prune stays blocked.  The last output line is that file's path.
   remote-rebuild-worker      (the capped worker)  chooses one reference pair on Drive whose source hour lies in the last
                              48 h (lowest sha256 of its name), downloads it, its source manifest and every witness
                              (rclone, --max-transfer as a second cap), checks every file against the recorded sizes,
@@ -177,7 +182,8 @@ def remote_rebuild_worker(scratch: Path, result_path: Path, invocation: str, sec
                           dev_md5_file: str, remote: str, now: Optional[float] = None, copy: Callable = rclone_copy) -> dict:
     """The capped worker: download one pair and its witnesses from Drive into scratch (created by the supervisor),
     verify every file, rebuild, and write its result to result_path.  The supervisor enforces the disk reserve, the
-    scratch limit and the deadline from outside, kills this worker on a breach and always removes scratch."""
+    scratch limit and the deadline from outside, kills this worker on a breach and removes the scratch once the
+    scope is confirmed empty."""
     now = time.time() if now is None else now
     second_md5, dev_md5 = read_md5_list(second_md5_file), read_md5_list(dev_md5_file)
     res = {"tool": "pmb_stage3.py remote-rebuild", "invocation": invocation, "at": now, "result": None}
@@ -281,7 +287,9 @@ def scope_reset(unit: str) -> None:
 
 
 def terminate(unit: str, proc, kill: Callable, alive: Callable, escalate_s: float, errors: list) -> bool:
-    """Kill the scope, confirm it is empty, repeat the kill every 5 s up to escalate_s; True when confirmed empty."""
+    """Kill the scope, confirm it is empty, and repeat the kill until escalate_s has passed; each kill call may itself
+    block up to 30 s, so the retries are about 5 s apart only when systemctl answers promptly and the total can exceed
+    escalate_s by one kill call.  True when confirmed empty."""
     end = time.monotonic() + escalate_s
     while True:
         if not kill(unit, proc):
@@ -307,8 +315,8 @@ def supervise_rebuild(out_dir: str, second_md5_file: str, dev_md5_file: str, rem
     RuntimeMaxSec on the worker's scope; and this supervisor, which admits the run with free >= reserve + headroom +
     SCRATCH_MAX_B and every poll_s checks the disk reserve, the scratch size and its own deadline (polling detects, it
     is not a quota).  On a breach, on any error of its own, or when the worker ends, it confirms the scope empty (kill,
-    re-kill every 5 s, up to escalate_s).  Only a confirmed-empty scope lets it remove the scratch; otherwise the
-    scratch is kept and reported.  Every path ends in one try/finally that publishes exactly one result for this
+    re-kill until escalate_s, see terminate()).  Only a confirmed-empty scope lets it remove the scratch; otherwise
+    the scratch is kept and reported.  The handled paths end in one try/finally that publishes one result for this
     invocation under a unique name (pass only when the worker's own result for this invocation says pass and nothing
     else went wrong); if publishing itself fails, the exception propagates and no result path is printed, so the
     prune stays blocked.  Returns (result, path)."""
@@ -358,13 +366,19 @@ def supervise_rebuild(out_dir: str, second_md5_file: str, dev_md5_file: str, rem
             except BaseException as e:  # noqa: BLE001
                 errors.append(f"termination error: {type(e).__name__}: {str(e)[:200]}")
                 empty = False
-            reset(unit)
-        if empty and scratch.exists():
-            shutil.rmtree(scratch, onerror=lambda f, p, e: errors.append(f"cleanup {p}: {e[1]}"))
-            if scratch.exists():
-                errors.append("scratch still present after cleanup")
-        elif not empty:
-            errors.append(f"scratch kept ({scratch.name}): the worker scope was not confirmed empty")
+            try:
+                reset(unit)
+            except BaseException as e:  # noqa: BLE001
+                errors.append(f"reset error: {type(e).__name__}")
+        try:
+            if empty and scratch.exists():
+                shutil.rmtree(scratch, onerror=lambda f, p, e: errors.append(f"cleanup {p}: {e[1]}"))
+                if scratch.exists():
+                    errors.append("scratch still present after cleanup")
+            elif not empty:
+                errors.append(f"scratch kept ({scratch.name}): the worker scope was not confirmed empty")
+        except BaseException as e:  # noqa: BLE001
+            errors.append(f"cleanup error: {type(e).__name__}: {str(e)[:200]}")
         try:
             if wres.exists():
                 wres.unlink()
@@ -372,7 +386,9 @@ def supervise_rebuild(out_dir: str, second_md5_file: str, dev_md5_file: str, rem
             errors.append(f"worker result file not removed: {e}")
         if res is None or errors:
             base = res if isinstance(res, dict) else {}
-            res = {**base, "result": "aborted", "why": "; ".join(filter(None, [base.get("why")] + errors))[:1000],
+            why = base.get("why")
+            why = why if isinstance(why, str) else (json.dumps(why)[:200] if why is not None else None)
+            res = {**base, "result": "aborted", "why": "; ".join(filter(None, [why] + errors))[:1000],
                    "errors": errors[:20]}
         res = {**res, "invocation": inv, "supervised_at": time.time()}
         tmp = out / f".{final.name}.tmp"
@@ -386,7 +402,8 @@ def supervise_rebuild(out_dir: str, second_md5_file: str, dev_md5_file: str, rem
 
 def current_rebuild(path: Optional[str], now: float) -> Optional[dict]:
     """The result of THIS run's supervised rebuild (QMS #125 S3-R1b): the wrapper passes exactly the file the
-    supervisor printed; it must carry an invocation and supervised_at (not in the future).  None when unusable."""
+    supervisor printed; it must carry an invocation and supervised_at (at most 5 minutes in the future, a clock
+    tolerance).  None when unusable."""
     if not path:
         return None
     try:
