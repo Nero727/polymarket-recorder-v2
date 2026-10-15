@@ -1,0 +1,37 @@
+{
+  "qms": "112",
+  "model": "gpt-6-astra",
+  "reviewed_commit": "043065c",
+  "verdict": "APPROVE WITH CHANGES",
+  "scope": "Offline design/source review only; no data rerun, AWS action or reviewed-file modification.",
+  "pins": {
+    "recorder_v4/quality/DESIGN.md": "1dcefe723ec9f28cdf51f663828b6a40bb7f5c83b5ad1dfe23eb07ade4a43f76",
+    "recorder_v4/quality/investigation_1415.md": "d714af3007d404b75bec21360cf853d951af8e51922668f79aacbcb2fdde266b"
+  },
+  "required_changes": [
+    {"id":"R1","target":"DESIGN.md inputs/unit of work","requirement":"Hash-bind full registration-to-terminal-poll context across dates and expected windows; close window ledgers without requiring session shutdown and distinguish intentionally omitted ordinal ranges from actual loss."},
+    {"id":"R2","target":"DESIGN.md section 1","requirement":"Use half-open session/feed/epoch/asset segments with monotonic/UTC/ordinal/event-index provenance; split snapshot rebases; reconcile admitted, excluded/quarantined and unknown exposure to each expected nominal 900-second asset-window."},
+    {"id":"R3","target":"DESIGN.md section 1 REST quarantine","requirement":"Quarantine the whole affected asset-epoch for an unexplained mismatch, separately from replay validity; narrower localization needs prospective evidence-based rules, not arbitrary time padding."},
+    {"id":"R4","target":"DESIGN.md section 2 scope/completeness","requirement":"Define settlement-time and notification-time cohorts separately with padding/late-settlement policy; prove selected deployment/topic/token coverage and finality; unresolved coverage or versions forbid a complete label."},
+    {"id":"R5","target":"DESIGN.md section 2 linkage/outputs","requirement":"Keep terminal matches and constituent fills separately identified by canonical chain/log keys; treat (tx,token) as a candidate bucket and retain ambiguous, failed, unknown and out-of-cohort outcomes with closed accounting, idempotent canonical checkpoints and independent decoding checks."},
+    {"id":"R6","target":"DESIGN.md section 3 result rule","requirement":"Remove the 10*(p99-p50) safe-horizon claim; provide per-feed/type diagnostics and prespecified horizon robustness under offset, differential latency, burst and missingness assumptions; otherwise timing remains unqualified."},
+    {"id":"R7","target":"DESIGN.md section 4","requirement":"Label outputs assumption-dependent queue scenarios, not identified probability/time bounds; specify order population/size/acceptance/priority/side, route-aware constituent executions, hidden activity, depletion reconciliation, censoring and negligible-impact assumption."},
+    {"id":"R8","target":"DESIGN.md episode paragraph and investigation_1415.md","requirement":"Withdraw venue-side cause and local-stall exclusion; describe captured sparsity and unexplained disagreement, distinguish receive/venue state selection, event dictionaries/frames and pooled/per-feed counts, and avoid claiming every latent state was reconstructed."}
+  ],
+  "answers": {
+    "1a":"Yes with R1/R2; nominal denominator is per expected asset-window, and valid under rule is distinct from verified full-depth truth.",
+    "1b":"Whole affected asset-epoch by default; narrow only with prospectively justified localization.",
+    "2a":"Linked but separate settlement and notification tables; specify terminal versus constituent count and preserve ambiguity.",
+    "2b":"Daily resumable batch with catch-up; weekly sampling is pilot evidence, not complete population coverage.",
+    "3a":"Reject safe-horizon formula; constant differential delay defeats it, and quantile spread is not an uncertainty bound.",
+    "4a":"Accept conditional queue scenarios; reject identified bounds/probabilities without stronger assumptions and a declared population."
+  },
+  "implementation_order": ["segments and boundary-complete input contract", "timing diagnostics", "chain reconciliation", "conditional fill scenarios"],
+  "review_process": "Adopt requirements before implementation; one focused implementation/output review per part. No additional design round required unless the contract changes.",
+  "investigation_limits": [
+    "No data were rerun to verify the reported closest-state or delay values.",
+    "episode_1415.py selects on receive wall time and excludes replay-skipped changes from observer outputs; this differs from G10 venue-time selection.",
+    "delay_1415.py pools feeds and counts event dictionaries; no receive-second output is produced by the checked script.",
+    "Independent observation or venue evidence would be needed to establish publication-side attribution."
+  ]
+}

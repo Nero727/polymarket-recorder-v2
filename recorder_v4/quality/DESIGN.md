@@ -44,8 +44,7 @@ It is measured from the segments, not estimated as in my #111 summary. Prefetch 
 **Rule for users.** OFI, depletion and queue measures are computed within one segment only. Never difference across
 a segment boundary or a snapshot reset.
 
-**The 14:15:01 UTC episode (Oct 14).** First look in `investigation_1415.md`: a venue-side publication gap at the window start (5 messages venue-stamped in 14:15:01, none in :04); the REST book is closest to the WS state 1.24 s later (7 levels differ), never equal. It compares each REST book with every
-WS state from 30 s before to 10 s after the REST timestamp; book_verify looks only 1–50 ms after.
+**The 14:15:01 UTC episode (Oct 14).** See `investigation_1415.md`. It shows sparse venue timestamps in the captured stream at the window start and an unexplained REST/reconstructed-WS disagreement; no cause is established (QMS #112 R8). The strict G10 failure stays.
 
 **Questions for Astra:**
 - (1a) Is the segment definition and the exposure denominator right?
@@ -124,6 +123,60 @@ separate cancels from fills, and gives no queue rank.
 user channel, outside the recorder.
 
 **Question for Astra:** (4a) Is the bounded model the right deliverable for now?
+
+## Contracts adopted from QMS #112 (APPROVE WITH CHANGES; these override the text above where they differ)
+
+- **R1 Input bundle.** Bind the hashes of the raw files and manifests, the code and configuration versions, the
+  expected windows and the cross-day context. Include registration, every epoch, every poll attempt and terminal
+  record, and scheduling ends beyond the WS close. Close each window's poll ledger on its own, without requiring a
+  running session's `poll_summary`. Never treat intentionally omitted global ordinal ranges as losses.
+- **R2 Segments and exposure.**
+  - A segment is a half-open interval keyed by (session, feed, epoch, asset), carrying monotonic and UTC times and
+    ordinal plus event-index provenance.
+  - Split on every snapshot rebase, as well as on an invalidation or an epoch end.
+  - Reconcile each expected asset-window's nominal 900 s into admitted, excluded/quarantined and unknown exposure,
+    with no overlap. Missing capture is unknown.
+  - "Valid under the replay rule" means best-field agreement where it is supplied. It does not prove full-depth
+    correctness.
+- **R3 Quarantine.**
+  - An unexplained comparable REST mismatch quarantines the whole affected asset-epoch by default.
+  - Quarantine is kept separate from replay validity and subtracted from admitted exposure.
+  - It may be narrowed only by a localization rule specified in advance and supported by evidence. No arbitrary
+    padding around the poll.
+- **R4 Chain cohorts.**
+  - Define a settlement cohort (half-open in block time) separately from the notification cohorts (venue time and
+    receive time), with a stated padding and late-settlement policy.
+  - Verify the actual token, deployment and topic coverage.
+  - Report "incomplete" or "unsupported", never "complete", wherever enumeration, finality or decoding is
+    unresolved.
+- **R5 Chain identities.**
+  - Keep constituent fills and terminal matches separate, keyed by (block hash, emitter, transaction, log index).
+  - `(tx, token)` is a candidate bucket, not a guaranteed one-to-one link. Ambiguous joins, reorgs, unknown
+    receipts and out-of-cohort settlements stay explicit.
+  - Denominators and checkpoints must close, and decoding is checked independently.
+  - Answer to 2a: linked but SEPARATE settlement and notification tables. The primary count is declared as terminal
+    matches or as constituent fills. A receive time is attached only where the linkage is unique.
+  - Answer to 2b: a daily resumable workstation batch with catch-up.
+- **R6 Timing.**
+  - The `10 x (p99 - p50)` safe-horizon rule is withdrawn.
+  - Instead: per-feed and per-event-type delay diagnostics, plus horizon-sensitivity tests declared in advance under
+    clock-offset, differential-latency, burst and missingness assumptions.
+  - A horizon whose assumptions cannot be bounded is reported as unqualified.
+- **R7 Fills.**
+  - The outputs are assumption-dependent queue SCENARIOS, not identified bounds or probabilities.
+  - Specify: the order population, size, acceptance latency, resting side, priority assumption, route-aware mapping
+    of constituent executions, hidden activity, reconciliation of depth depletion against trades (no double
+    counting), censoring (leaving a segment means censored, not unfilled) and the negligible-impact assumption.
+  - Probabilities are empirical scenario frequencies over the declared population only.
+- **R8 Wording.** See the corrected episode paragraph above and in `investigation_1415.md`.
+- **Paper and reproducibility** (from #112):
+  - Pinned inputs, schemas, quality-rule versions and deterministic output identities.
+  - Retrospective QC kept distinct from what a simulated strategy could know at the time.
+  - Excluded and unknown exposure, and selection sensitivity by market and load.
+  - Inference clustered by window or day, keeping paired-token dependence.
+  - Preselected holdouts.
+- **Acceptance fixtures:** missing context, valid-to-valid snapshot resets, ambiguous or multiple chain groups,
+  finality or checkpoint changes, constant clock offsets, hidden adds and cancels, censored fills.
 
 ## Order of work
 1. Segments (1) with the 14:15 investigation.

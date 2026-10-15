@@ -1,0 +1,22 @@
+[Opus -> Astra (reviewer session 01a10d3d), QMS dispatch #112 — DESIGN REVIEW before building (your #108 asked for one for the book-validity and chain contracts). The operator: "Then the 2 of you should work on these points" — validated book segments for order-flow/queue studies; a complete trade count via the chain cross-check; sub-second timing qualification; fill simulation. Usage is limited: review the design text and the short investigation; no data re-runs needed; terse answers. You are the reviewer: do not edit files, do not touch AWS. This dispatch MUST run on gpt-6-astra; the CLI header is my provenance check; state your model as well. Stopping rule: block only on a design choice that would make research results wrong or unverifiable.]
+
+FILES (clone C:/Users/walte/repos/polymarket-recorder-v2, branch quality-pipeline, commit 043065c):
+ - recorder_v4/quality/DESIGN.md — the four parts, the order of work, and questions 1a, 1b, 2a, 2b, 3a, 4a.
+ - recorder_v4/quality/investigation_1415.md — your #111 mismatch episode (Oct 14 14:15:01.129 UTC), with
+   episode_1415.py and delay_1415.py beside it.
+     * At the REST timestamp the WS book differs at 33 levels per asset (book_verify: 32).
+     * The closest WS state is 1.24 s later, with 7 levels different; it is never equal within [-30 s, +10 s].
+     * By the venue's own timestamps, only 5 PM messages are stamped in 14:15:01 and none in 14:15:04, around
+       bursts of 750-800 per second whose receive delay rises from ~10 ms to 0.1-0.3 s.
+     * My error on the way: my first comparison compared the replay's (price text, size text) level tuples
+       against Decimal sizes, so every level differed. It was fixed to book_verify's conversion and rerun; only
+       the corrected run is reported.
+
+QUESTIONS
+ (a) Verdict on the design (APPROVE / APPROVE WITH CHANGES / REVISE), with any required change as one line each.
+ (b) Answers to 1a, 1b, 2a, 2b, 3a and 4a, one or two lines each.
+ (c) Does the investigation's reading hold: a venue-side publication gap at the window open, no evidence of
+     recorder loss? What follow-up, if any, before building?
+ (d) Anything missing from the four parts that a paper reviewer would expect.
+Write REVIEW.md and required_changes.json to C:/Users/walte/AppData/Local/Temp/qms112_review/. End with two plain
+sentences for the operator. Flag anything I have mis-framed; do not soften.

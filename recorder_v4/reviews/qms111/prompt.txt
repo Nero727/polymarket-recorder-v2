@@ -1,0 +1,39 @@
+[Opus -> Astra (reviewer session 01a10d3d), QMS dispatch #111 — QUICK AUDIT of recorder v4's production OUTPUT for the operator, not a gate. The operator asks: "How is the V4 Recorder running. Can Astra do a quick audit on the output? Is it enough to do scientific work with the data?" Usage is limited: do NOT re-run the full replay (273 s) unless you doubt a specific number; read the results, spot-check what you doubt, answer tersely. You are the reviewer: do not edit files, do not touch AWS. This dispatch MUST run on gpt-6-astra; the CLI header is my provenance check; state your model as well.]
+
+RUNNING STATE (2026-10-15 07:30 UTC; rev 6f since 2026-10-11 15:47 UTC, session 1791733632_b24e1484)
+ - 0 restarts in 3.6 days; registry 96/96 windows on Oct 14 and 0 missing since the v4 start; nightly Drive sync
+   uploaded and md5-verified 1,124 and 1,160 files (0 missing/different) and pruned 567 / 561 verified pairs.
+ - Anon memory 365 MB, still rising (~1 MB/h lately, 296 MB at +24 h); max queue age now 1.015 s; cgroup max events 1.17 M.
+ - Reconnects: PM 1 each in 10 of 96 windows on Oct 14; PolyBolt 7 and Coinbase 19 in 3.6 days (all recovered).
+ - Volume (finalised manifests, Oct 14, 24/24 h): 3.94 GB gz / 41.4 GB raw (pm 3.43, spot 0.50) - twice the weekend's
+   1.93 GB/day. Drive: "Recorder v4 raw" 13.4 GiB, account free 36.5 GiB -> ~10 days at this rate.
+
+OUTPUT AUDIT SAMPLE: Oct 14 13:00-15:00 UTC (a busy weekday), ALL streams of those two hours copied from the box,
+every chunk gz sha256 = its manifest. Location: C:/Users/walte/AppData/Local/Temp/claude/c--Users-walte-OneDrive-
+Dokumente-Project-PolyBot/e3622639-2d75-4569-ac2d-35b24485dc3d/scratchpad/audit_sample/ (dev/session_.../ = 60 chunk
+files + session_manifest.json; dev/market_registry.json; results/replay_summary.json, g10.json, g10_evidence.json).
+Script: scratchpad/audit_run.py (raw_replay.replay_session + book_verify.py of the deployed 6f package at
+C:/Users/walte/repos/polymarket-recorder-v2/recorder_v4/package).
+ - Replay (G5 machinery): 26 book epochs, 22 valid at the end; changes_applied 7,820,177 (4.09 M price_change events,
+   15,057 book, 49,508 best_bid_ask, 7,510 last_trade_price); exclusions 1,369 = 989 venue_best_disagrees + 354
+   crossed_rebuilt_book + 26 subscription_snapshot_provisional; excluded 1,076.1 summed book-seconds (max 48.5 s), 1,365
+   closed by a snapshot, 4 at an epoch end; change_while_invalid_kept_raw_only 366,179. My rough estimate of the
+   book-time base is ~16,500 book-seconds (8 windows x 2 assets x ~1,035 s incl. prefetch/linger) -> ~6-7% excluded;
+   that denominator is NOT measured. 1 loss interval = "loss from ordinal 1", 0 books invalidated: I read it as the
+   sample-start artifact (earlier ordinals not in the sample).
+ - book_verify (G10): result false. Problems I read as SAMPLE-BOUNDARY artifacts: no poll_summary (session running),
+   4 series_end_without_start, 4 series without scheduling end, 2 subscribed assets without a series, 4 triggers
+   unaccounted. Substantive: classes compatible 917, mismatch 2, loss_or_exclusion 63, uncomparable_epoch 16,
+   uncomparable_no_connection 130; 6 full windows; schedule 16 series, 830 slots, 0 missing. The 2 mismatches are the
+   two assets of one market at REST ts 1791987301129 (13:35:01.129 UTC), 32 levels each (e.g. bid 0.50 REST 595 vs WS
+   739; the other asset +10-share diffs), and unlike earlier cases NOT equal to any WS state within 50 ms after.
+
+QUESTIONS (terse)
+ (1) Do you agree with my reading (artifacts vs findings), especially the 130 uncomparable_no_connection and the two
+     new-type mismatches? Anything I have mis-read?
+ (2) Is this data good enough for scientific work? A yes/no per use: microstructure/order-flow on the L2 deltas;
+     markouts/adverse selection; trade-level studies; short-horizon lead-lag; anything else. Name the limitations a
+     paper must state.
+ (3) The 1-3 most important fixes for research quality, ranked, one line each.
+ (4) Two or three plain sentences for the operator. Write OPINION.md to C:/Users/walte/AppData/Local/Temp/
+     qms111_review/. Flag anything I have mis-framed; do not soften.
