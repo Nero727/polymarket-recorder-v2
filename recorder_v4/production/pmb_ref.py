@@ -422,10 +422,11 @@ def encode(src_path: Path, witness_paths: list[Path], out_fh, on_progress: Calla
 
 # ------------------------------------------------------------------------------------------------------- decoder
 def rebuild(body_path: Path, dictionary: dict, witness_paths: list[Path],
-            tick: Callable[[], None] = lambda: None) -> dict:
+            tick: Callable[[], None] = lambda: None, on_line: Optional[Callable[[bytes], None]] = None) -> dict:
     """Streams the rebuild: {raw_sha256, raw_lines, window_peak_bytes}.  Each line is assembled from exact JSON pieces
     (key literals, dictionary literals, int and float text, payload literals); nothing is written.  Raises ValueError
-    when a reference cannot be resolved or the window would exceed MAX_WINDOW_BYTES."""
+    when a reference cannot be resolved or the window would exceed MAX_WINDOW_BYTES.  on_line (restore test, QMS
+    #127r1) receives every rebuilt line's bytes, newline included, in order; without it nothing else changes."""
     shapes = [tuple((json.dumps(k) + ":", c, k) for k, c in s) for s in dictionary["shapes"]]
     strs = [json.dumps(v, ensure_ascii=False) for v in dictionary["strs"]]
     prev: dict = defaultdict(int)
@@ -448,6 +449,8 @@ def rebuild(body_path: Path, dictionary: dict, witness_paths: list[Path],
             if sid == 0:
                 b = r.take(r.get())
                 h.update(b)
+                if on_line is not None:
+                    on_line(b)
                 n += 1
                 continue
             parts = []
@@ -496,7 +499,10 @@ def rebuild(body_path: Path, dictionary: dict, witness_paths: list[Path],
                 else:
                     prev["f:" + k] += r.get()
                     parts.append(kl + float.__repr__(bitsf(prev["f:" + k])))
-            h.update(("{" + ",".join(parts) + "}\n").encode("utf-8"))
+            line = ("{" + ",".join(parts) + "}\n").encode("utf-8")
+            h.update(line)
+            if on_line is not None:
+                on_line(line)
             n += 1
     return {"raw_sha256": h.hexdigest(), "raw_lines": n, "window_peak_bytes": peak}
 

@@ -248,3 +248,14 @@ def test_raw_lines_get_the_rebuild_guard_too(tmp_path):
     r = P.rebuild(body, enc["dictionary"], [], tick=lambda: ticks.append(1))
     assert r["raw_lines"] == 4500 and len(ticks) == 2
     assert r["raw_sha256"] == hashlib.sha256("".join(lines).encode()).hexdigest()
+
+
+def test_rebuild_hands_every_line_to_on_line_in_order(tmp_path):
+    src = scenario(tmp_path, backup_only=(5,), weird=True)
+    P.compact(str(tmp_path), emit=lambda x: None)
+    rm = json.loads(ref_manifest(src).read_text())
+    body = src.parent / rm["ref"]["name"]
+    wit = [tmp_path / w["namespace"] / w["session"] / w["gz"] for w in rm["witnesses"]]
+    got = []
+    r = P.rebuild(body, rm["dictionary"], wit, on_line=got.append)
+    assert b"".join(got) == gzip.decompress(src.read_bytes()) and len(got) == r["raw_lines"]
