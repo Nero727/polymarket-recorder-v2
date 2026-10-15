@@ -647,10 +647,11 @@ class RawSink:
         with self._lock:
             if self.state == "running":
                 self.state = "closing"
+        deadline = time.monotonic() + timeout                     # rev 7: one deadline for writer and compressor
         self._stop.set()
         self.pause.clear()
-        self._writer.join(timeout=timeout)
-        self._compressor.join(timeout=timeout)
+        self._writer.join(timeout=max(0.0, deadline - time.monotonic()))
+        self._compressor.join(timeout=max(0.0, deadline - time.monotonic()))
         with self._lock:
             done = not self._writer.is_alive() and not self._compressor.is_alive()
             if self.state == "closing":

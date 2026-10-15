@@ -5,6 +5,8 @@
 # the main install, verifies all 6f pins, starts once and checks that the new session captures trades again.
 # Run as: ssh PolyBot 'bash -s' < rollback_7.sh
 set -u -o pipefail
+echo "STOP: stage 1b (the handoff) is not reviewed yet (QMS #118 R3, R4, R7, R8, R9); this script is inert" >&2
+exit 1
 R=/home/ubuntu/rv4; B=/home/ubuntu/rv4_6f_rollback7; U=recorder_v4.service; RAW=/srv/rv4prod/raw/dev
 OLD_MAN=09b5e4378097f11acc9ba2dcc38dc6f8b642e1fc8160967501eb50579a0fa94a
 FILES="make_v4.py recorder_v4_proposed.py test_recorder_v4.py rv4_aux.py test_rv4_aux.py"

@@ -505,7 +505,7 @@ class _WS:
             raise RuntimeError("INJECTED send failure")
         self.sent.append(op)
 
-    def close(self):
+    def close(self, **k):
         pass
 
 
@@ -861,7 +861,29 @@ def test_a_feed_slower_than_two_seconds_to_stop_keeps_the_session_clean(tmp_path
         code = rec.run()
     smf = json.loads((rec.raw.dir / "session_manifest.json").read_text())
     assert seen and seen[0] == V4.STOP_FEED_S and code == 0 and smf["clean"] is True
-    assert V4.STOP_FEED_S <= V4.STOP_BUDGET_S < 180
+    assert V4.STOP_FEED_S <= V4.SHUTDOWN_TOTAL_S - V4.SINK_RESERVE_S and V4.SHUTDOWN_TOTAL_S < 180
+
+
+def test_a_stuck_feed_cannot_push_the_shutdown_past_its_deadline(tmp_path):   # rev 7 (QMS #118 R2)
+    args = V4.build_argparser().parse_args(["--out-dir", str(tmp_path / "legacy"), "--raw-dir", str(tmp_path / "raw"),
+                                            "--duration-s", "0.3"])
+    rec = V4.Recorder(args)
+    seen = []
+    real_stop = V4.WsFeed.stop
+
+    def stuck_stop(self, timeout=2.0):
+        if self.name == "BIN_TRADE":
+            seen.append(timeout)
+            time.sleep(timeout)                                       # never ends within what it is given
+            return False
+        return real_stop(self, timeout)
+
+    with patch.object(V4.WsFeed, "start", return_value=True),             patch.object(V4.RollingManager, "tick", return_value=None),             patch.object(V4, "_ntp_status", return_value={}), patch.object(V4.WsFeed, "stop", stuck_stop),             patch.object(V4, "SHUTDOWN_TOTAL_S", 6.0), patch.object(V4, "SINK_RESERVE_S", 3.0):
+        t = time.monotonic()
+        code = rec.run()
+        took = time.monotonic() - t
+    smf = json.loads((rec.raw.dir / "session_manifest.json").read_text())
+    assert seen and seen[0] <= 3.0 and took < 0.3 + 6.0 and code == 3 and smf["clean"] is False
 
 
 # =========================================================================== R2: restart binding

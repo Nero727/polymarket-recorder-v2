@@ -103,7 +103,8 @@ V4_SOURCES = ("recorder_v4_proposed.py", "raw_capture.py", "ref_meta_outcome.py"
 PM_HEALTHY_S = 30.0                                                 # revision 6 (R4) reconnect policy
 PM_BACKOFF_S = (0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0)
 STOP_FEED_S = 10.0          # rev 7: a raw-only feed may take this long to stop (BIN_TRADE took > 2 s on 2026-10-15)
-STOP_BUDGET_S = 90.0        # rev 7: every stop step and the producer check together (unit TimeoutStopSec = 180)
+SHUTDOWN_TOTAL_S = 170.0    # rev 7: the whole shutdown, sink included, ends within this (unit TimeoutStopSec = 180)
+SINK_RESERVE_S = 60.0       # rev 7: the part of SHUTDOWN_TOTAL_S kept for draining and closing the raw sink
 
 
 def _build_id() -> str:
@@ -455,18 +456,18 @@ rep('''    def stop(self) -> None:
         if self._thread is not None:
             self._thread.join(timeout=2)
 ''', '''    def stop(self, timeout: float = 2.0) -> bool:
+        deadline = time.monotonic() + timeout                               # rev 7: one deadline for the whole stop
         self._running = False
         self._wake.set()                                                    # v4 rev6: end heartbeat / reconnect waits
         w = self._ws
         if w is not None:
-            try:
-                w.close()
+            try:                                                            # rev 7: the close handshake too
+                w.close(timeout=max(0.0, min(3.0, deadline - time.monotonic())))
             except Exception:  # noqa: BLE001
                 pass
-        if self._thread is not None:
-            self._thread.join(timeout=timeout)
-        if self._hb_thread is not None:
-            self._hb_thread.join(timeout=timeout)
+        for th in (self._thread, self._hb_thread):
+            if th is not None:
+                th.join(timeout=max(0.0, deadline - time.monotonic()))
         return not self.alive_threads()                                     # v4: did every feed thread end?
 ''')
 
@@ -1168,6 +1169,7 @@ rep('''                self._stop.wait(0.25)
                                                                        "chrony": _chrony_tracking()})
                 self._stop.wait(0.25)
         finally:
+            t0 = time.monotonic()                                         # rev 7: start of the shutdown deadline
             stop_errors: dict = {}                                        # v4 rev6b (QMS #104 P1)
             try:
                 self.log({"t": time.time(), "ev": "session_stop", "session_id": self.session_id})
@@ -1183,11 +1185,11 @@ rep('''            self.bin.stop()
             except Exception as e:  # noqa: BLE001
                 stop_errors["spot"] = type(e).__name__ + ": " + str(e)[:200]
             if self.raw is not None:                                      # v4: quiesce producers, then the sink
-                self._raw_shutdown(pm_feeds, stop_errors, anchor_wall)
+                self._raw_shutdown(pm_feeds, stop_errors, anchor_wall, t0)
             self.evlog.close()
         return 0 if (self.raw is None or self.raw_clean) else 3
 
-    def _raw_shutdown(self, pm_feeds: list, stop_errors: dict, anchor_wall: float) -> None:
+    def _raw_shutdown(self, pm_feeds: list, stop_errors: dict, anchor_wall: float, t0: float) -> None:
         """v4 rev6b (QMS #104 P1): every cleanup step is guarded and recorded; whatever fails, the remaining
         producers are still stopped and verified, the raw sink is ALWAYS drained and closed, the final session
         manifest is attempted with clean=false and the process exits 3.  A failed side ledger (registry, outcome
@@ -1195,10 +1197,10 @@ rep('''            self.bin.stop()
         stopped: dict = {k: False for k in stop_errors}
         errors: dict = dict(stop_errors)
         alive: list = []
-        budget_end = time.monotonic() + STOP_BUDGET_S                     # rev 7: one budget below TimeoutStopSec
+        producers_end = t0 + SHUTDOWN_TOTAL_S - SINK_RESERVE_S            # rev 7: producers stop by here, then the sink
 
         def remaining(cap: float) -> float:
-            return max(0.5, min(cap, budget_end - time.monotonic()))
+            return max(0.0, min(cap, producers_end - time.monotonic()))
 
         def step(name: str, fn: Callable[[], Any]) -> None:
             try:
@@ -1211,10 +1213,10 @@ rep('''            self.bin.stop()
             for f in [self.trades, self.ref] + list(self.mgr.backups.values()):
                 if f is not None:                                         # rev 7: up to STOP_FEED_S per feed
                     step("stop " + f.name, lambda f=f: f.stop(timeout=remaining(STOP_FEED_S)))
-            step("meta", self.meta.stop)
-            step("ledger", self.ledger.stop)
+            step("meta", lambda: self.meta.stop(timeout=remaining(30.0)))
+            step("ledger", lambda: self.ledger.stop(timeout=remaining(30.0)))
             if self.poller is not None:                                   # v4 rev6: closed REST poll ledger
-                step("book_poller", self.poller.stop)
+                step("book_poller", lambda: self.poller.stop(timeout=remaining(30.0)))
             step("registry_census", lambda: self._registry_census(anchor_wall))
             step("registry", self.registry.close_session)
             producers = [self.bin, self.cb] + [f for f in (self.trades, self.ref) if f is not None] + pm_feeds
@@ -1237,7 +1239,7 @@ rep('''            self.bin.stop()
             except Exception as e:  # noqa: BLE001
                 errors["ctrl_records"] = type(e).__name__ + ": " + str(e)[:200]
             try:
-                final = self.raw.close()
+                final = self.raw.close(timeout=max(1.0, t0 + SHUTDOWN_TOTAL_S - 5.0 - time.monotonic()))
                 self.raw_clean = self.raw.clean(final) and all(stopped.values()) and not errors
             except Exception as e:  # noqa: BLE001
                 final = {"state": "close_raised", "error": type(e).__name__ + ": " + str(e)[:200]}

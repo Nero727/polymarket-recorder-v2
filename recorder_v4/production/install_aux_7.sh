@@ -1,39 +1,80 @@
 #!/bin/bash
-# Stage 1 step 1 of rev 7 (DESIGN_REV7.md; QMS #117r1): start the second capture process NEXT TO the unchanged main
+# Stage 1a of rev 7 (DESIGN_REV7.md; QMS #117r1, #118): start the second capture process NEXT TO the unchanged main
 # recorder, which keeps capturing Binance trades (the overlap that Gate A measures).  The main recorder is not touched.
-#  - /home/ubuntu/rv4_7: a verified copy of the rev 7 package (18 pins), read by the aux unit only;
+#  - /home/ubuntu/rv4_7: a verified copy of the rev 7 package (18 pins plus SHA256SUMS), read by the aux unit only;
 #  - recorder_v4_aux.service: Binance trades into raw namespace "second";
-#  - rv4prod_watch.py rev 7 (aux health and the aux disk guard at 4 GB; the main guard is unchanged);
+#  - rv4prod_watch.py rev 7 (aux health and the aux disk guard at 4 GB; the main guard is unchanged and runs first);
 #  - sync_rv4raw.sh rev 7 (uploads and prunes namespaces dev and second);
 #  - bin_continuity.py and continuity_hourly.sh with an hourly cron line (:09).
-# Every replaced file is kept in $L first.  Anything unexpected = STOP (the main recorder is never touched).
-# The workstation first copies recorder_v4/package (18 files) and the rev 7 production files into
+# Order: every check that needs no change runs first (pins, unit syntax, Python syntax, disk).  The package copy is
+# built in $A.new and moved to $A only when complete.  Every replaced file is kept in $L first; if a later step fails,
+# the replaced files are put back, the aux unit is stopped and disabled, and $L/restored.ok is written: a retry then
+# moves that $L aside (to $L.failed_<time>; nothing is deleted) and starts again.  Any other leftover = STOP.
+# The workstation first copies recorder_v4/package (18 files plus SHA256SUMS) and the rev 7 production files into
 # /home/ubuntu/rv4_7_incoming/{package,production}.  Run as: ssh PolyBot 'bash -s' < install_aux_7.sh
 set -u -o pipefail
 umask 022
 I=/home/ubuntu/rv4_7_incoming; A=/home/ubuntu/rv4_7; Q=/home/ubuntu/rv4_quality; L=/home/ubuntu/rv4prod_records/install_aux_7
 G=/home/ubuntu/.config/gdrive/sync_rv4raw.sh; W=/usr/local/lib/rv4prod/rv4prod_watch.py
-U=recorder_v4.service; AUX=recorder_v4_aux.service
-NEW_MAN=c86d14cfd4a41905422c0be75526798d7f5ad30b690fe45c226f4a9d16785b50
-[ ! -e $L ] || { echo "STOP: $L exists (run once)" >&2; exit 1; }
+U=recorder_v4.service; AUX=recorder_v4_aux.service; CRON="9 * * * * $Q/continuity_hourly.sh >> $Q/continuity_hourly.log 2>&1"
+NEW_MAN=a27fd6c81d2ff4dae31ab01a872bdc588190f532cdf413cc4664d58953e439e4
+ts=$(date -u +%Y%m%dT%H%M%SZ)
+stage=checks
+if [ -e $L ]; then
+  [ -e $L/restored.ok ] && [ ! -e $L/done ] || { echo "STOP: $L exists and is not a restored failed run" >&2; exit 1; }
+  mv $L $L.failed_$ts || { echo "STOP: cannot move the failed run's records aside" >&2; exit 1; }
+fi
 mkdir -p -m 700 $L || exit 1
-die() { echo "STOP: $*" >&2; echo "$*" >> $L/stopped.txt; exit 1; }
+restore() {                                     # put back what this run replaced (records stay in $L)
+  local ok=1
+  if [ "$stage" = prod ] || [ "$stage" = start ]; then
+    if systemctl cat $AUX >/dev/null 2>&1; then
+      sudo systemctl disable --now $AUX >> $L/restore.txt 2>&1 || ok=0
+      sudo mv /etc/systemd/system/$AUX $L/$AUX.removed && sudo systemctl daemon-reload || ok=0
+    fi
+    [ ! -e $L/rv4prod_watch.py.before ] || sudo install -m 644 -o root -g root $L/rv4prod_watch.py.before $W || ok=0
+    [ ! -e $L/sync_rv4raw.sh.before ] || { install -m "$(stat -c %a $L/sync_rv4raw.sh.before)" \
+      $L/sync_rv4raw.sh.before $G.new && mv $G.new $G; } || ok=0
+    [ ! -e $L/crontab.before ] || crontab $L/crontab.before || ok=0
+  fi
+  [ $ok = 1 ] && date -u +%FT%TZ > $L/restored.ok
+}
+die() {
+  echo "STOP ($stage): $*" >&2; echo "$stage: $*" >> $L/stopped.txt
+  if [ "$stage" = checks ]; then date -u +%FT%TZ > $L/restored.ok                     # nothing was changed
+  else restore || true; fi
+  [ -e $L/restored.ok ] && echo "restored; a rerun may follow" >&2 || echo "RESTORE INCOMPLETE: see $L" >&2
+  exit 1
+}
 main_inv=$(systemctl show $U -p InvocationID --value)
-[ "$(systemctl is-active $U)" = active ] || die "main recorder not active; nothing changed"
-[ ! -e $A ] || die "$A exists; nothing changed"
-[ "$(sha256sum $I/package/SHA256SUMS | cut -c1-64)" = "$NEW_MAN" ] || die "incoming manifest is not rev 7; nothing changed"
-(cd $I/package && sha256sum -c --quiet SHA256SUMS) || die "incoming package pins; nothing changed"
+[ "$(systemctl is-active $U)" = active ] || die "main recorder not active"
+[ "$(sha256sum $I/package/SHA256SUMS | cut -c1-64)" = "$NEW_MAN" ] || die "incoming manifest is not rev 7"
+(cd $I/package && sha256sum -c --quiet SHA256SUMS) && [ "$(wc -l < $I/package/SHA256SUMS)" = "18" ] \
+  || die "incoming package pins"
 for f in recorder_v4_aux.service rv4prod_watch.py sync_rv4raw.sh bin_continuity.py continuity_hourly.sh; do
-  [ -f $I/production/$f ] || die "incoming production/$f missing; nothing changed"
+  [ -f $I/production/$f ] || die "incoming production/$f missing"
 done
+sudo systemd-analyze verify $I/production/$AUX > $L/verify.txt 2>&1 || die "aux unit does not verify ($L/verify.txt)"
+python3 -I -c "import ast, sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]" $I/production/rv4prod_watch.py \
+  $I/production/bin_continuity.py $I/package/rv4_aux.py || die "python syntax"
+bash -n $I/production/sync_rv4raw.sh && bash -n $I/production/continuity_hourly.sh || die "shell syntax"
 free=$(df -B1 --output=avail / | tail -1 | tr -d ' ')
-[ "$free" -ge 6000000000 ] || die "less than 6 GB free; nothing changed"
-# --- the rev 7 copy (world-readable: the aux unit reads it through its sandbox bind mount)
-mkdir -m 755 $A $A/reference_v3 || die "rv4_7 directories"
-(cd $I/package && for f in $(awk '{print $2}' SHA256SUMS | tr -d '*'); do install -m 644 "$f" "$A/$f" || exit 1; done) \
-  || die "rv4_7 copy"
-(cd $A && sha256sum -c --quiet SHA256SUMS) && [ "$(wc -l < $A/SHA256SUMS)" = "18" ] || die "rv4_7 pins"
+[ "$free" -ge 6000000000 ] || die "less than 6 GB free"
+if [ -e $A ]; then                              # left by a restored earlier run: reuse only if it verifies as rev 7
+  [ "$(sha256sum $A/SHA256SUMS 2>/dev/null | cut -c1-64)" = "$NEW_MAN" ] && (cd $A && sha256sum -c --quiet SHA256SUMS) \
+    || die "$A exists and is not a verified rev 7 copy"
+else
+  stage=copy
+  [ ! -e $A.new ] || mv $A.new $A.new.failed_$ts || die "cannot move an old $A.new aside"
+  mkdir -m 755 $A.new $A.new/reference_v3 || die "rv4_7 directories"
+  (cd $I/package && for f in $(awk '{print $2}' SHA256SUMS | tr -d '*') SHA256SUMS; do
+     install -m 644 "$f" "$A.new/$f" || exit 1; done) || die "rv4_7 copy (partial copy left in $A.new)"
+  [ "$(sha256sum $A.new/SHA256SUMS | cut -c1-64)" = "$NEW_MAN" ] && (cd $A.new && sha256sum -c --quiet SHA256SUMS) \
+    && [ "$(wc -l < $A.new/SHA256SUMS)" = "18" ] || die "rv4_7 pins (copy left in $A.new)"
+  mv $A.new $A || die "rv4_7 rename"
+fi
 # --- production files (keeping the replaced ones)
+stage=prod
 sudo cp -p $W $L/rv4prod_watch.py.before && cp -p $G $L/sync_rv4raw.sh.before && crontab -l > $L/crontab.before \
   || die "backups"
 sudo install -m 644 -o root -g root $I/production/rv4prod_watch.py $W || die "watchdog"
@@ -42,8 +83,8 @@ install -m 644 $I/production/bin_continuity.py $Q/bin_continuity.py && install -
   $Q/continuity_hourly.sh || die "continuity tools"
 sudo install -m 644 -o root -g root $I/production/$AUX /etc/systemd/system/$AUX && sudo systemctl daemon-reload \
   || die "aux unit"
-sudo systemd-analyze verify /etc/systemd/system/$AUX > $L/verify.txt 2>&1; echo $? > $L/verify.exit
 # --- start aux
+stage=start
 sudo systemctl enable --now $AUX || die "aux start"
 sleep 20
 systemctl show $AUX -p ActiveState -p SubState -p NRestarts -p ExecMainStartTimestamp > $L/aux_after_start.txt
@@ -64,7 +105,8 @@ ok = out["sources_match"] and all(out["sources_match"].values()) and out["aux_so
      and (out["components"] or {}).get("binance_trades") is True and not (out["components"] or {}).get("pm")
 sys.exit(0 if ok else 1)
 PY
-# --- hourly continuity (cron, ubuntu)
-(crontab -l; echo "9 * * * * $Q/continuity_hourly.sh >> $Q/continuity_hourly.log 2>&1") | crontab - || die "cron"
+# --- hourly continuity (cron, ubuntu); never twice
+(crontab -l | grep -vxF "$CRON"; echo "$CRON") | crontab - || die "cron"
 [ "$(systemctl show $U -p InvocationID --value)" = "$main_inv" ] || die "the main recorder's invocation changed (INCIDENT)"
+date -u +%FT%TZ > $L/done
 echo "aux running: session $(basename $sess); main recorder untouched; records in $L"

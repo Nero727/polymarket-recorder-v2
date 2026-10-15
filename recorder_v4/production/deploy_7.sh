@@ -13,6 +13,8 @@
 # Anything unexpected = STOP with the recorder in a stated state; never rolls back automatically (rollback_7.sh).
 # Run as: ssh PolyBot 'bash -s' < deploy_7.sh
 set -u -o pipefail
+echo "STOP: stage 1b (the handoff) is not reviewed yet (QMS #118 R3, R4, R7, R8, R9); this script is inert" >&2
+exit 1
 umask 077
 R=/home/ubuntu/rv4; S=/home/ubuntu/rv4_7; B=/home/ubuntu/rv4_6f_rollback7; L=/home/ubuntu/rv4prod_records/deploy_7
 I=/home/ubuntu/rv4_7_incoming; Q=/home/ubuntu/rv4_quality

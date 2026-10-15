@@ -496,9 +496,9 @@ class BookPoller:
     def stop(self, timeout: float = 30.0) -> bool:
         """Stop scheduling, let in-flight attempts finish (bounded), close every open poll as skipped_shutdown and
         publish the closed ledger.  False when a worker or the scheduler did not end (not a clean shutdown)."""
+        deadline = time.monotonic() + timeout                     # rev 7: one deadline for the whole stop
         self._stop.set()
-        self._sched.join(timeout=timeout)
-        deadline = time.monotonic() + timeout
+        self._sched.join(timeout=max(0.0, deadline - time.monotonic()))
         while time.monotonic() < deadline:
             with self._lock:
                 if not self._inflight_assets:
@@ -507,7 +507,7 @@ class BookPoller:
         for _ in self._threads:
             self._work.put(None)
         for th in self._threads:
-            th.join(timeout=max(0.1, deadline - time.monotonic()))
+            th.join(timeout=max(0.0, deadline - time.monotonic()))
         alive = [th.name for th in [self._sched] + self._threads if th.is_alive()]
         with self._lock:
             stop_w, stop_m = time.time(), time.monotonic_ns()     # rev6b (QMS #104 P2a): the scheduling-stop clock
