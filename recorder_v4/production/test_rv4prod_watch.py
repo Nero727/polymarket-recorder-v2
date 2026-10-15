@@ -13,6 +13,7 @@ Usage = namedtuple("Usage", "total used free")
 def test_decide():
     assert W.decide(10 * GB, "active", "loaded", "active") == (False, False)
     assert W.decide(3 * GB, "active", "loaded", "active") == (False, True)
+    assert W.decide(5 * GB, "active", "loaded", "active") == (False, True)          # stage 2: aux guard 6 GB
     assert W.decide(3 * GB, "active", None, None) == (False, True)          # failed aux query counts as running
     assert W.decide(3 * GB, "active", "not-found", "inactive") == (False, False)
     assert W.decide(3 * GB, "active", "loaded", "failed") == (False, False)
@@ -47,3 +48,12 @@ def test_a_failing_aux_stop_never_skips_the_main_guard(tmp_path, monkeypatch):
     monkeypatch.setattr(W.shutil, "disk_usage", lambda p: Usage(0, 0, 1 * GB))
     W.main()
     assert calls == [W.AUX_UNIT, W.UNIT]
+
+
+def test_pmb_bytes_counts_only_the_backup_stream(tmp_path):
+    d = tmp_path / "session_A"
+    d.mkdir()
+    (d / "pmb_A_2026101514_001.jsonl.gz").write_bytes(b"x" * 100)
+    (d / "pmb_A_2026101514_001.ref.gz").write_bytes(b"x" * 10)
+    (d / "spot_A_2026101514_001.jsonl.gz").write_bytes(b"x" * 1000)
+    assert W.pmb_bytes(str(tmp_path)) == 110 and W.pmb_bytes(str(tmp_path / "missing")) is None

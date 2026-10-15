@@ -1,5 +1,5 @@
 [Unit]
-Description=recorder_v4 aux (rev 7 stage 1) - second capture process: Binance trades into raw namespace "second"
+Description=recorder_v4 aux (rev 7 stage 2) - second capture process: Binance trades and a Polymarket backup connection into raw namespace "second"
 After=network-online.target
 Wants=network-online.target
 
@@ -9,11 +9,13 @@ User=rv4capture
 Group=rv4capture
 # No EnvironmentFile: the aux process holds no credentials (it runs no PolyBolt reference feed).
 Environment=PYTHONDONTWRITEBYTECODE=1
-WorkingDirectory=/home/ubuntu/rv4_7
-# QMS #117r1 S1-R2: every start needs >= 4 GB free (the main recorder needs 2.5 GB), and rv4prod-watch stops this unit
-# at runtime below 4 GB, so the aux process always gives way before the main recorder's reserve is touched.
-ExecCondition=/usr/bin/python3 -I -c "import shutil, sys; sys.exit(0 if shutil.disk_usage('/').free >= 4000000000 else 1)"
-ExecStart=/home/ubuntu/rv4/.venv/bin/python -B /home/ubuntu/rv4_7/rv4_aux.py --raw-dir /srv/rv4prod/raw --raw-namespace second --book-poll-s 0 --binance-trades
+WorkingDirectory=/home/ubuntu/rv4_7b
+# QMS #117r1 S1-R2, #120: every start needs >= 6 GB free (the main recorder needs 2.5 GB), and rv4prod-watch stops this
+# unit at runtime below 6 GB, so the aux process always gives way before the main recorder's reserve is touched.
+# Stage 2: --pm-backup (raw-only backup feeds, stream pmb) with the main recorder's PM defaults and staleness rule, so
+# the backup subscription and supervision equal the main recorder's.
+ExecCondition=/usr/bin/python3 -I -c "import shutil, sys; sys.exit(0 if shutil.disk_usage('/').free >= 6000000000 else 1)"
+ExecStart=/home/ubuntu/rv4/.venv/bin/python -B /home/ubuntu/rv4_7b/rv4_aux.py --raw-dir /srv/rv4prod/raw --raw-namespace second --book-poll-s 0 --binance-trades --pm-backup --staleness-s 30
 Restart=always
 RestartSec=5
 TimeoutStopSec=180
@@ -24,7 +26,7 @@ CapabilityBoundingSet=
 PrivateTmp=yes
 ProtectProc=invisible
 TemporaryFileSystem=/home:ro
-BindReadOnlyPaths=/home/ubuntu/rv4 /home/ubuntu/rv4_7
+BindReadOnlyPaths=/home/ubuntu/rv4 /home/ubuntu/rv4_7b
 ProtectSystem=strict
 ReadWritePaths=/srv/rv4prod
 MemoryMax=200M

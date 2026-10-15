@@ -20,6 +20,8 @@
 # last RETAIN_MIN minutes stay on the box.  Failure/recovery markers, retained spools, open .part files, session
 # manifests, registry and ledger are never touched.  DRYRUN=1 logs what would be deleted, deletes nothing.
 # Serialized with flock; nothing is staged on the local disk except the few small state snapshots.
+# Rev 7 stage 2 (QMS #120): the aux Polymarket backup stream (pmb_* chunks and their pmb_*.ref.* reference pairs) is
+# neither uploaded nor deleted by this script; it stays on the box until stage 3 (reviewed separately) handles it.
 set -u -o pipefail
 LOG=/home/ubuntu/.config/gdrive/sync_rv4raw.log
 LOCK=/home/ubuntu/.config/gdrive/sync_rv4raw.lock
@@ -47,7 +49,7 @@ fail() { echo "  FAILED: $*"; echo "[$(date -u +'%F %T UTC')] rv4raw sync ABORTE
   echo "  --- namespace $NS"
   # finalised chunk files older than 2 minutes, relative to the namespace directory
   (cd "$SRC/$NS" && find . -mindepth 2 -maxdepth 2 -path './session_*/*' -type f \
-     \( -name '*.jsonl.gz' -o -name '*.manifest.json' \) ! -name '*.tmp' -mmin +2 -printf '%P\n' | sort) \
+     \( -name '*.jsonl.gz' -o -name '*.manifest.json' \) ! -name '*.tmp' ! -name 'pmb_*' -mmin +2 -printf '%P\n' | sort) \
      > "$T/files.txt" || fail "listing the finalised chunks"
   n=$(wc -l < "$T/files.txt")
   echo "  finalised files on the box: $n"
@@ -103,7 +105,7 @@ import glob, json, os, sys, time
 root, retain_s = sys.argv[1], int(sys.argv[2]) * 60
 for man in sorted(glob.glob(os.path.join(root, "session_*", "*.manifest.json"))):
     name = os.path.basename(man)
-    if name == "session_manifest.json" or ".failed." in name or ".recovered." in name:
+    if name == "session_manifest.json" or ".failed." in name or ".recovered." in name or name.startswith("pmb_"):
         continue
     stem = man[:-len(".manifest.json")]
     gz = stem + ".jsonl.gz"
