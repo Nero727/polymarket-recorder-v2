@@ -1,4 +1,4 @@
-# Polymarket trade completeness against the chain — recorder v4 (part 2), revision 1 (QMS #122 REVISE R1–R5)
+# Polymarket trade completeness against the chain — recorder v4 (part 2), revision 2 (QMS #122 R1–R5, #122r1 R2–R4)
 
 **Purpose.** Every hour, for one sampled 15-minute window, measure whether the recorder's Polymarket capture delivered
 a notification for every `OrdersMatched` settlement of the window's two tokens by the V2 exchange in the window's core.
@@ -15,13 +15,23 @@ method follows the study's certified completeness check (QMS #96–#98): two ind
   (`no_tokens`) unless the entry exists with exactly two distinct token ids (UP, DN).
 - **Notification:** a `last_trade_price` event (all its fields: asset_id, transaction_hash, side, size, price,
   timestamp, fee_rate_bps, market) in the main `pm` stream (namespace dev) or the backup `pmb` stream (namespace second).
-- **Deduplication (R3):** within one stream, events whose full field set is identical are one notification (the
-  number of receptions is kept); across streams the union is formed by the same full-field identity, each notification
-  keeping its provenance (main, backup, both). Never by (tx, token) alone.
-- **Linkage** only by (transaction hash, token). Per bucket with c chain groups and n deduplicated notifications:
-  n = c → MATCHED; n = 0 → CHAIN_ONLY (c groups); 0 < n < c → PARTIAL (at least c − n missing, which ones unknown);
-  n > c → EXCESS. Reverse: notifications whose bucket has no chain group → WS_ONLY. Main, backup and union are linked
-  separately with the same rule.
+- **Receptions (R2):** every received `last_trade_price` event with receive time t in [wts−120, W] (below) qualifies;
+  later receptions are ignored before anything else, and each notification keeps its earliest qualifying receive time.
+- **Deduplication (R3):** within one stream, qualifying events whose full field set is identical are one notification
+  (the number of receptions is kept); across streams the union is formed by the same full-field identity, each
+  notification keeping its provenance (main, backup, both). Never by (tx, token) alone. Notification counts are
+  observations only; coverage is never decided from them where it is not certain (next item).
+- **Linkage and coverage (R3, R4)** only by (transaction hash, token). A bucket has c chain groups (all `OrdersMatched`
+  of the V2 exchange for that token in that transaction) and n deduplicated notifications. Coverage is decided only
+  where it is logically certain:
+  - n = 0 → MISSING_CERTAIN: no notification of this token in this transaction exists as of W, so none of its c
+    groups was notified (receipt confirmation below);
+  - c = 1 and n ≥ 1 → COVERED: the transaction holds exactly one V2 settlement of this token, so every notification
+    naming this transaction and token is about it; n > 1 is reported as an observation (variants or duplicates), it
+    does not change coverage;
+  - c ≥ 2 and n ≥ 1 → UNDECIDED: which groups the n notifications describe cannot be established without side, size
+    or price, which the method does not use for presence; n < c, n = c, n > c are reported as counts only.
+  Reverse: notifications whose bucket has no chain group → WS_ONLY. Main, backup and union are linked separately.
 - **Core:** groups whose block time lies in [wts+10, wts+890). Boundary groups are reported, not counted.
 
 ## Pull (R1)
@@ -34,21 +44,26 @@ method follows the study's certified completeness check (QMS #96–#98): two ind
   missing chunk makes that enumeration incomplete. The canonical log identity sets of A and B must be equal (full
   normalized log: address, block hash, block number, tx hash, tx index, log index, topics, data); otherwise
   INCONCLUSIVE (`enumerations_differ`, both sets kept).
-- Receipts: for every CHAIN_ONLY or PARTIAL bucket, the transaction receipt from provider B (status 1 and the same
-  logs) is recorded; an unresolved receipt is retried, then the bucket stays unresolved.
+- Receipts: for every MISSING_CERTAIN bucket, the transaction receipt from provider B (status 1 and the same logs)
+  corroborates the settlement; an unresolved receipt is retried, then the bucket stays unresolved. Receipts prove
+  settlements, not notification identity.
 
 ## Capture watermark (R2)
-- The recorded side is searched in every final `pm` and `pmb` chunk whose receive span overlaps [wts−120, W], where the
-  watermark W = window end + 1,800 s (notifications later than 30 min after the window are not credited; their count
-  is not observed). The check of a window runs only when every chunk up to W is final (no open `.part` overlapping
-  [wts−120, W]), else NOT_READY. Absences are therefore stated "as of W".
+- The recorded side is read from every final `pm` and `pmb` chunk whose receive span overlaps [wts−120, W], where the
+  watermark W = window end + 1,800 s, and inside them only receptions with receive time in [wts−120, W] count
+  (notifications later than 30 min after the window are not credited, even when a chunk crossing W holds them). The
+  check of a window runs only when every chunk up to W is final (no open `.part` overlapping [wts−120, W]), else
+  NOT_READY. Absences are therefore stated "as of W".
 
 ## Outcomes (R4) and retention (R5)
-- COMPLETE: both enumerations equal, tokens valid, inputs available, ≥ 1 core group, every core bucket MATCHED.
-- MISSING: as COMPLETE's preconditions, and ≥ 1 core bucket CHAIN_ONLY or PARTIAL with a resolved receipt showing
-  status 1 and the group's log (stated with the bucket counts; PARTIAL gives a lower bound).
-- INCONCLUSIVE (reason listed): enumerations differ or incomplete, receipts unresolved after retries, no core group
-  (empty denominator), no valid tokens, inputs unavailable. Reported separately for main, backup and union.
+Per source (main, backup, union), over the core buckets:
+- COMPLETE: both enumerations equal, tokens valid, inputs available, ≥ 1 core group, and every core bucket COVERED.
+- MISSING: the same preconditions and ≥ 1 core bucket MISSING_CERTAIN whose receipt shows status 1 and the group's
+  log; stated with the number of such buckets and groups (other buckets may be UNDECIDED).
+- INCONCLUSIVE (reasons listed): enumerations differ or incomplete, receipts unresolved after retries, no core group
+  (empty denominator), no valid tokens, inputs unavailable, or any core bucket UNDECIDED with no MISSING_CERTAIN
+  bucket. The report always gives the numbers of COVERED, MISSING_CERTAIN and UNDECIDED buckets and groups, so the
+  decided share of the core is visible.
 - NOT_READY (retry next run): chain range not finalized, capture not final up to W, transient RPC failure. Retries stop
   20 h after the window's end (before the 24 h prune of local chunks); the window is then INCONCLUSIVE
   (`inputs_expired`). Any required chunk missing locally = INCONCLUSIVE (`inputs_unavailable`), never success or loss.
@@ -65,6 +80,6 @@ method follows the study's certified completeness check (QMS #96–#98): two ind
   quality/pm_chain"; read-only on the raw tree; exit 0 only for COMPLETE (main or union).
 - Cost: 2 × ~6 log chunks + ~25 header calls + receipts per window; about 1,000 RPC calls a day.
 
-## Question for Astra (#122r1)
-Do R1–R5 close? Approve this revision for building, or name what would still make a missing trade invisible or a
-present one counted missing.
+## Question for Astra (#122r2)
+Do R2, R3 and R4 close? Approve this revision for building, or name what would still make a missing trade
+invisible or a present one counted missing.
