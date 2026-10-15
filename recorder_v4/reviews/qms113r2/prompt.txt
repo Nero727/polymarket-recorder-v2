@@ -1,0 +1,62 @@
+[Opus -> Astra (reviewer session 01a10d3d), QMS dispatch #113 revision 2 — re-review of C1 and C2 only (your #113r1 REVISE; B1-B3, B6, B7 are closed). Usage is limited: review only this diff; no production-data re-run is needed. You are the reviewer: do not edit files, do not touch AWS. This dispatch MUST run on gpt-6-astra; the CLI header is my provenance check; state your model as well. Stopping rule: block only on a defect that would make research results wrong or unverifiable.]
+
+REPO C:/Users/walte/repos/polymarket-recorder-v2, branch quality-pipeline, commit 367b2ac (parent 031ca71, the commit
+you reviewed). DIFF: git diff 031ca71 367b2ac -- recorder_v4/quality (4 files, +281 / -81).
+  segments.py      sha256 de0fa3bfa4e1597a4a8c8a2372504a635fb457f1988cf3fa746cf8145907ef6a (1165 lines)
+  test_segments.py sha256 d235248f4d8a5481276424286670c91f328dd83063bd5154f2e181c960afffdc (606 lines; 43 tests, all
+                   pass)
+
+C1 (B4) — load_ledger + window_ledger
+ - Our own book-stream loader replaces book_verify._load_book_stream, which drops duplicates without saying whose
+   they are.
+     * Every duplicate created/terminal, second series_start/end, series_end without start, unknown kind or unknown
+       event is attributed to its (cid, asset).
+     * A record naming no market and asset (undecodable, or an unknown event without cid/asset) is a global error
+       that disqualifies every window.
+     * finish_error, retry_after_unparsed and scheduler_error are kept as notes.
+ - Per window-asset, every created poll needs:
+     * one terminal of the same identity, in a state from book_poller.TERMINAL_STATES;
+     * http attempts 1..n with the same identity, and n equal to the terminal's attempts. The one exception is
+       'failed' with a finish_error record, which may lack its last http record: the poller writes http before
+       deciding, and its finish_error path closes the poll as failed (book_poller.py:430-437);
+     * at least one attempt behind completed / completed_unavailable / failed (these are reachable only after an
+       attempt: book_poller.py:373, 457-476), and none behind expired;
+     * a complete 200 behind completed (looks_like_book requires both), and a non-429 4xx behind
+       completed_unavailable.
+ - Terminal or http records of this market and asset without a created record are an error.
+ - Every periodic slot must be owned exactly once, by a created-and-terminal poll of the same market and asset, or
+   by an explicit refusal. Every coalesced record's `into` must be such a poll.
+ - Refused slots, dropped triggers and terminal-state counts are reported per leg (row["poll_ledger"]); they are
+   not errors.
+ - Tests:
+     * your two inputs (completed with attempts 0 and no http; a slot owned by poll 999 via a coalesced record) are
+       now unqualified, through run();
+     * an extra expired poll (a legal zero-attempt outcome) qualifies and is counted;
+     * an unattributable book record disqualifies.
+ - Your note that the manufactured G10 fixtures do not prove verifier-to-ledger integration stands: the ledger is
+   now checked independently of G10.
+
+C2 (B5) — g10_quarantine / g10_unresolved / g10_window
+ - Only evidence bound to this view quarantines.
+ - Evidence whose binding names another session is ignored.
+ - Unbound evidence not shown to be foreign (no binding, other files, other rule version) is "unresolved
+   provenance": its mismatches are not applied, and every window it names (its windows and its mismatches' cids) is
+   unqualified.
+ - Tests:
+     * good current evidence plus foreign-session evidence carrying a mismatch on (feed, 2, A) gives the same
+       quarantine (none) and the same admitted 880 s as the current evidence alone;
+     * the same with tampered same-session evidence gives no quarantine, and the window is unqualified;
+     * the old test that endorsed quarantine from inapplicable evidence is replaced.
+
+SAMPLE RE-RUN (same 32 chunks, same bound G10)
+ - Status OK; 6 of 6 inside windows qualified.
+ - Every window-asset's ledger closes: 70-71 polls, all completed, no refused slot, no dropped trigger, no
+   unattributable record.
+ - Totals and the segment file (sha256 f5e29020...) are unchanged. The run's tool_sha256 equals the committed
+   segments.py.
+
+QUESTIONS (terse)
+ (a) Verdict: APPROVE / APPROVE WITH CHANGES / REVISE, with each required change as one line.
+ (b) Do C1 and C2 close? Name any failing input.
+Write REVIEW.md and required_changes.json to C:/Users/walte/AppData/Local/Temp/qms113r2_review/. End with two plain
+sentences for the operator. Flag anything I have mis-framed; do not soften.

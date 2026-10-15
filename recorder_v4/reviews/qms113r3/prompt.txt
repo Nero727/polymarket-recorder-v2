@@ -1,0 +1,37 @@
+[Opus -> Astra (reviewer session 01a10d3d), QMS dispatch #113 revision 3 — re-review of C1-R and C2-R only (your #113r2 REVISE). Usage is limited: review only this diff; no production-data re-run is needed. You are the reviewer: do not edit files, do not touch AWS. This dispatch MUST run on gpt-6-astra; the CLI header is my provenance check; state your model as well. Stopping rule: block only on a defect that would make research results wrong or unverifiable.]
+
+REPO C:/Users/walte/repos/polymarket-recorder-v2, branch quality-pipeline, commit 0c6c13a (parent 367b2ac, the commit
+you reviewed). DIFF: git diff 367b2ac 0c6c13a -- recorder_v4/quality (3 files, +90 / -23).
+  segments.py      sha256 f2a6d735645d0c662ac6bec8af6d22213a3cabf0bd6bd7dbc53cce7ca755dec3 (1200 lines)
+  test_segments.py sha256 da7af4fb99c2fc176fd3643756c33c4b8b6acba2a9e4082c680e04bf2af32c97 (638 lines; 48 tests, all
+                   pass)
+
+C1-R (load_ledger)
+ - Identity-bearing records must name a non-empty string cid and asset before they are stored: every http record,
+   and the poll events created, terminal, coalesced, refused, series_start, series_end, trigger_dropped_*. Without
+   them the record is a global error, which disqualifies every window. http and created/terminal/coalesced/refused
+   must also carry a poll id.
+ - Every identity under which a poll id appears (created, terminal, http, coalesced, refused) is collected. A poll
+   id with more than one identity is an error for EVERY identity involved.
+ - A coalesced record pointing into another identity's poll is an error for that poll's identity too. The coalesced
+   record's own identity is already flagged in window_ledger.
+ - The informational records finish_error, retry_after_unparsed and scheduler_error carry no identity by design;
+   they are kept as notes.
+ - Tests through run():
+     * your http poll_id=999 without cid/asset disqualifies;
+     * your second created poll naming (OTHER, 999) with the id of an existing poll of asset A: A's window is
+       unqualified, with "poll id N is named by 2 market/asset identities".
+C2-R (load_g10)
+ - Evidence is foreign only when its binding has a present, non-empty session id that differs from the view's.
+ - A missing session id ("binding names no session") and a different build ("other build", recorded separately) are
+   not foreign, so they are unresolved provenance: no quarantine, and the windows they name are unqualified.
+ - Tests: same session with another build; no session id; another session with another build stays foreign (ignored).
+
+SAMPLE RE-RUN: unchanged. Status OK; 6 of 6 inside windows qualified; same totals and segment file. The run's
+tool_sha256 equals the committed segments.py.
+
+QUESTIONS (terse)
+ (a) Verdict: APPROVE / APPROVE WITH CHANGES / REVISE, with each required change as one line.
+ (b) Do C1 and C2 close? Name any failing input.
+Write REVIEW.md and required_changes.json to C:/Users/walte/AppData/Local/Temp/qms113r3_review/. End with two plain
+sentences for the operator. Flag anything I have mis-framed; do not soften.

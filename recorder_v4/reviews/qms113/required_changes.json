@@ -1,0 +1,82 @@
+{
+  "qms": "113",
+  "model": "gpt-6-astra",
+  "verdict": "REVISE",
+  "reviewed_commit": "6a109c9be771b1545db1c2de674be23acde9c93e",
+  "scope": "Three requested files and prior R1-R3 requirements; four small helper probes, no data replay/suite/AWS/repository edit.",
+  "pins": {
+    "segments.py": "7fd869326c3838f7fb50096aeb7f2d2f6010cc1097f5603023ba582361439889",
+    "test_segments.py": "8b3888316ad9739425988cf6312c3ae29ab0a3bfe6da63243f113c111b7e0a51"
+  },
+  "required_changes": [
+    {
+      "id": "B1",
+      "target": "segments.py:507-555",
+      "requirement": "Keep two expected leg slots and nominal exposure for missing markets/identities; classify unknown, reject duplicate/conflicting registry mappings and invalid asset pairs.",
+      "acceptance": "96 missing BTC m15 windows retain 192 leg-windows and 172800 nominal/unknown seconds."
+    },
+    {
+      "id": "B2",
+      "target": "segments.py:319-341",
+      "requirement": "Use recorded loss onset or conservative onset bounds for exposure, independently of the PM envelope that detects it; retain both provenances.",
+      "acceptance": "Loss first_t=w+99 detected at w+100 cannot admit [w+99,w+100); untimed gaps carry uncertainty rather than invented times."
+    },
+    {
+      "id": "B3",
+      "target": "segments.py:382-420,440-503",
+      "requirement": "Terminate previous same-feed epoch eligibility at or before the next recorded open; preserve inferred/censored endpoints and fail or explicitly resolve impossible overlap.",
+      "acceptance": "An old epoch without close cannot cover the later epoch invalid interval [w+100,w+200)."
+    },
+    {
+      "id": "B4",
+      "target": "segments.py:98-214,559-575",
+      "requirement": "Bind and validate expected stream/chunk inventory, envelope identities/builds/global ordinal uniqueness, and registration-to-terminal-poll context; missing or unsupported artifacts/context are incomplete/unknown.",
+      "acceptance": "Missing whole stream, orphan chunk, wrong-session envelope, duplicate global ordinal and absent trailing poll context cannot silently produce qualified admission."
+    },
+    {
+      "id": "B5",
+      "target": "segments.py:525-533,572-575",
+      "requirement": "Make replay-only/unqualified distinct from research admission; require appropriately bound G10 evidence with per-window coverage/context qualification.",
+      "acceptance": "Absent/stale/wrong-view G10 is not treated as zero mismatches; valid scoped comparisons survive unrelated boundary incompleteness."
+    },
+    {
+      "id": "B6",
+      "target": "segments.py:424-437,468-497; results note",
+      "requirement": "Validate time mapping, handle discontinuities, report fixed nominal cohort and mapped elapsed duration distinctly; observed offset spread is not an uncertainty bound.",
+      "acceptance": "Clock reversal/step is flagged or conservatively qualified; exact arithmetic closure is not presented as clock accuracy."
+    },
+    {
+      "id": "B7",
+      "target": "segments.py:_check_invariant/run/main",
+      "requirement": "Detected invariant violations, impossible intervals and failed accounting prevent a qualified result and return an explicit failure.",
+      "acceptance": "An injected invariant violation cannot leave the command successful with research-admitted output."
+    }
+  ],
+  "answers": {
+    "b": "Streaming is acceptable; extend small equivalence fixtures to clipped and mixed losses; correct onset accounting independently.",
+    "c": "Keep primitive rebase splits; optional derived stretches retain all boundaries and cannot certify complete intervening order flow.",
+    "d": "Prospective evaluation is allowed; two agreeing endpoints alone do not justify narrowing whole-epoch quarantine.",
+    "e": "Fixtures B1-B7 plus multi-event ties, snapshot inside loss, and transient missing updates with agreeing endpoints."
+  },
+  "exact_text_replacements": [
+    {
+      "file": "recorder_v4/quality/results/segments_sample_20261014_13-15.md",
+      "old": "The wall-to-monotonic offset moved 512 ?s over the view, which is the mapping error bound for window edges.",
+      "new": "The sampled wall-to-monotonic offset spread was 512 ?s; this is not an established error bound for window edges.",
+      "blocking": true
+    },
+    {
+      "file": "recorder_v4/quality/results/segments_sample_20261014_13-15.md",
+      "old": "No invariant violation in 209 checks: open segments always equal the replay's valid books of live epochs.",
+      "new": "No invariant violation was found at the 209 sampled checks.",
+      "blocking": true
+    },
+    {
+      "file": "recorder_v4/quality/results/segments_sample_20261014_13-15.md",
+      "old": "Memory stays flat: chunks\nare streamed.",
+      "new": "Chunk input is streamed; ordinal runs, replay history and segments are retained, so this sample does not establish constant memory use or day-scale peak memory.",
+      "blocking": false
+    }
+  ],
+  "sample_status": "Reported numbers were not re-derived; demonstrated generic failures are not asserted to have occurred in this sample."
+}

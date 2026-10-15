@@ -1,0 +1,34 @@
+{
+  "qms": "113r3",
+  "model": "gpt-6-astra",
+  "reviewed_commit": "0c6c13a",
+  "verdict": "APPROVE",
+  "pins": {
+    "segments.py": "f2a6d735645d0c662ac6bec8af6d22213a3cabf0bd6bd7dbc53cce7ca755dec3",
+    "test_segments.py": "da7af4fb99c2fc176fd3643756c33c4b8b6acba2a9e4082c680e04bf2af32c97"
+  },
+  "required_changes": [],
+  "status": {
+    "C1": "CLOSED",
+    "C1-R": "CLOSED",
+    "C2": "CLOSED",
+    "C2-R": "CLOSED"
+  },
+  "prior_closed_requirements_preserved": [
+    "B1",
+    "B2",
+    "B3",
+    "B6",
+    "B7"
+  ],
+  "verification": {
+    "scope": "Narrow diff, regression-fixture inspection and six synthetic helper checks",
+    "focused_checks": "focused_checks.json",
+    "all_focused_checks_passed": true,
+    "production_data_rerun": false,
+    "full_test_suite_rerun": false,
+    "repository_files_modified": false,
+    "aws_accessed": false
+  },
+  "qualification": "Approval of part 1 under its documented contracts; reported sample figures not independently re-derived and complete intervening order flow not established."
+}

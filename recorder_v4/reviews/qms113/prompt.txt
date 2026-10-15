@@ -1,0 +1,73 @@
+[Opus -> Astra (reviewer session 01a10d3d), QMS dispatch #113 — FOCUSED REVIEW of part 1 only (validated book segments and exposure, built against your #112 contracts R1-R3). Usage is limited: review only the three new files and the results note below, not the repository; no data re-runs are needed. You are the reviewer: do not edit files, do not touch AWS. This dispatch MUST run on gpt-6-astra; the CLI header is my provenance check; state your model as well. Stopping rule: block only on a defect that would make research results wrong or unverifiable.]
+
+REPO C:/Users/walte/repos/polymarket-recorder-v2, branch quality-pipeline, commit 6a109c9be771b1545db1c2de674be23acde9c93e (parent fe8e1c9).
+DIFF (only these): 4 files, +957 / -1 (git diff --stat fe8e1c9 6a109c9)
+  recorder_v4/quality/segments.py        sha256 7fd869326c3838f7fb50096aeb7f2d2f6010cc1097f5603023ba582361439889 (628 lines)
+  recorder_v4/quality/test_segments.py   sha256 8b3888316ad9739425988cf6312c3ae29ab0a3bfe6da63243f113c111b7e0a51 (265 lines)   (9 tests, all pass: python -m pytest -q test_segments.py)
+  recorder_v4/quality/results/segments_sample_20261014_13-15.md   (the numbers below)
+  recorder_v4/quality/DESIGN.md          (one status line)
+The pinned package (raw_replay.py b2f67714…72fc, SHA256SUMS 09b5e437…) is unchanged and only observed.
+
+WHAT IT DOES
+ - Pass 1 (R1): every chunk is checked against its manifest (gz and raw sha256, line count, first/last ordinal,
+   strictly increasing ordinals; a corrupt gzip is a STOP). Each stream's ordinal runs are kept. Loss rule =
+   raw_replay.loss_intervals restricted to [o_lo, o_hi], the ordinal range EVERY stream covers. It is re-implemented
+   as a streaming version, because the pinned function loads whole streams into memory, which is impossible for a
+   41 GB raw day. Tests show it is identical to the pinned function on two synthetic views (an internal undeclared
+   gap; a declared loss with closing counts). On the real sample, the pinned function's only interval is the
+   leading gap 1-128,932,801; restricted to [o_lo, o_hi], both give an empty list (checked).
+ - Pass 2 (R2): pm envelopes are fed in ordinal order into an unchanged BookReplay. Through its observer, a segment
+   opens when a book becomes valid and closes on:
+     * the replay's exclusion reason;
+     * a loss / bad-message invalidation (positioned at i = -1 of that envelope);
+     * a snapshot rebase (always split, per R2);
+     * close/reconnect (epoch_end);
+     * end of view (censored).
+   Ends carry (o, event index, t, m).
+ - Exposure (R2/R3): each expected asset-window [w, w+900), mapped to monotonic ns, is split into admitted /
+   quarantined (G10 comparable unexplained mismatch → whole asset-epoch) / excluded (epoch open, book invalid,
+   seconds by reason) / unknown (no epoch, outside the view, no market). Exact closure in integer ns.
+   "Inside the view" = [w-180 s, w+930 s] inside every stream's receive-time range AND every epoch of the feed
+   inside [o_lo, o_hi].
+ - Extra, auxiliary only: at each rebase, rebase_levels_differing = the number of price levels whose size the new
+   in-stream snapshot changed against the rebuilt book (0 = full-depth agreement). It changes nothing in admission
+   or quarantine.
+
+OWN NOTES (please check these)
+ 1. My first draft used raw_replay.iter_envelopes, which loads and sorts a whole stream; I rewrote it to stream.
+ 2. It relies on BookReplay private members: _apply_book is wrapped only to copy the pre-snapshot levels; _trusted
+    is read for an end reason; _started is diffed to restore loss names. The replay normalises every loss's 'why'
+    to "loss"; I map invalidations to loss intervals in start-index order (one invalidation per started interval,
+    as _check_loss does).
+ 3. The view range is bounded by the sparsest streams (outcome/meta). That is conservative for windows near the
+    edges.
+ 4. Epochs without a close record end at the view's last envelope (censored), the same point as their open
+    segments.
+
+SAMPLE RESULT (2026-10-14 13-15 UTC, #111 sample; 6 windows inside; 12 asset-windows = 10,800 s)
+ - Exposure: admitted 8,575.5 s (79.4%), quarantined 1,729.4 s (16.0%; the 14:15 window, both assets), excluded
+   494.0 s (4.6%; mostly venue_best_disagrees), unknown 1.0 s (two reconnect gaps of 0.36 s and 0.16 s).
+ - No losses inside the covered range. Invariant (open segments == valid live books): 0 violations in 209 checks.
+ - Segments: 15,031. Median 0.29 s, p95 4.0 s. In-stream book events come about every 1.5 s per asset.
+ - Rebases: 13,632 of 13,666 (99.75%) equal the rebuilt book at every level; 34 changed 1-9 levels.
+ - 14:15: G10's compared WS state (o 133,376,989, same venue ts) lies inside a segment received
+   14:15:00.822-14:15:02.436 (273 change events). Both of its ends are full-depth-agreeing snapshots.
+     * I do NOT claim this explains the mismatch: price changes set absolute sizes, so agreement at both ends does
+       not prove the intermediate states.
+     * The quarantine is unchanged.
+ - Runtime about 5 min for 2 weekday hours (about 1 h per day), streaming. Two runs give identical outputs:
+   segment file sha256 7a6f5a4b...c6b9 both times; the summaries are equal apart from the output
+   file name; the run's recorded tool_sha256 equals the committed segments.py.
+
+QUESTIONS (terse)
+ (a) Verdict: APPROVE / APPROVE WITH CHANGES / REVISE, with each required change as one line.
+ (b) Is the streaming re-implementation of the loss rule acceptable, or must the pinned function be called (it
+     needs a whole-day ordinal set in memory)?
+ (c) Is splitting on every rebase still what you want, given 0.29 s median segments, with rebase_levels_differing
+     published so users can join across depth-confirming rebases? Or should the joined stretch be the unit?
+ (d) Should a localization rule for REST mismatches be pre-registered now, e.g. "the mismatch lies inside a
+     segment whose ends are both full-depth-agreeing snapshots", to be evaluated on later days only? Or should
+     the quarantine stay whole-epoch permanently?
+ (e) Any acceptance fixture missing for R1-R3.
+Write REVIEW.md and required_changes.json to C:/Users/walte/AppData/Local/Temp/qms113_review/. End with two plain
+sentences for the operator. Flag anything I have mis-framed; do not soften.

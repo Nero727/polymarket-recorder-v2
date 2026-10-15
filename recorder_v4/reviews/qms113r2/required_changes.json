@@ -1,0 +1,50 @@
+{
+  "qms": "113r2",
+  "model": "gpt-6-astra",
+  "reviewed_commit": "367b2ac",
+  "verdict": "REVISE",
+  "scope": "C1/C2 diff and immediate context only; synthetic helper checks, no production replay, suite rerun, repository edit or AWS.",
+  "pins": {
+    "segments.py": "de0fa3bfa4e1597a4a8c8a2372504a635fb457f1988cf3fa746cf8145907ef6a",
+    "test_segments.py": "d235248f4d8a5481276424286670c91f328dd83063bd5154f2e181c960afffdc"
+  },
+  "required_changes": [
+    {
+      "id": "C1-R",
+      "closes": "C1",
+      "target": "segments.py:669-691 and corresponding tests",
+      "blocking": true,
+      "requirement": "Validate identity on known identity-bearing records; unresolved attribution is a global error, and a conflicting duplicate poll ID invalidates all implicated identities rather than only the incoming identity.",
+      "failing_inputs": [
+        {
+          "input": "HTTP poll_id=999 with no cid/asset appended to a valid ledger",
+          "observed": "No global/scoped errors; original window ledger returns no problem."
+        },
+        {
+          "input": "Second created poll_id=1 with another cid/asset",
+          "observed": "Only the incoming identity receives an error; original owner still qualifies at the ledger check."
+        }
+      ],
+      "acceptance": "Add both cases through run(); malformed orphan cannot disappear, and both original and conflicting owners are unqualified. Preserve explicitly legal global informational records and existing legal terminal/refusal/drop outcomes."
+    },
+    {
+      "id": "C2-R",
+      "closes": "C2",
+      "target": "segments.py:847-848,880-882 and corresponding tests",
+      "blocking": true,
+      "requirement": "Classify foreign evidence using a present valid session ID alone; classify a missing session ID or same-session build mismatch as unresolved provenance, not foreign.",
+      "failing_input": "Good current evidence plus same-session evidence with a different build",
+      "observed": "Rejected as other session, omitted from unresolved provenance, and g10_window returns no problem.",
+      "acceptance": "Same-session/different-build and missing-session-ID evidence disqualify named windows without quarantining; genuinely foreign evidence remains irrelevant."
+    }
+  ],
+  "closed_requirements_preserved": [
+    "B1",
+    "B2",
+    "B3",
+    "B6",
+    "B7"
+  ],
+  "evidence": "focused_checks.json",
+  "sample_limit": "No assertion that the demonstrated malformed inputs occurred in the production sample; reported sample totals not re-derived."
+}

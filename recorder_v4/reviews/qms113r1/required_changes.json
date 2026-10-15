@@ -1,0 +1,52 @@
+{
+  "qms": "113r1",
+  "model": "gpt-6-astra",
+  "verdict": "REVISE",
+  "reviewed_commit": "031ca71",
+  "scope": "Requested diff and prior B1-B7; three synthetic helper probes only; no production replay, suite rerun, repository edits or AWS.",
+  "pins": {
+    "segments.py": "032f387e2214a85ccd96c2700b2b320a375814aa1b23e631351d524823995e00",
+    "g10_bound.py": "ed20791769b6d92b65a5ff274bfacecc286cc7f77f4277dc4cfc0f6dcb7ae32c",
+    "test_segments.py": "f5d7e25e37519746cda18a3661db1fe053d6cdc862c5de0f0ccd73d857d17635"
+  },
+  "required_changes": [
+    {
+      "id": "C1",
+      "closes": "B4",
+      "target": "segments.py:649-711; test_segments.py",
+      "blocking": true,
+      "requirement": "Enforce legal poll states, HTTP/created/terminal identity and attempt consistency, resolve coalesced owners to real closed polls, distinguish explicit refusal/drop accounting, and retain window-relevant parser/ledger errors.",
+      "failing_inputs": [
+        "completed terminal with attempts=0 and no HTTP records",
+        "periodic slot owner 999 with no created or terminal poll 999"
+      ],
+      "observed": "window_ledger returns [] for both",
+      "acceptance": "Both malformed cases leave the affected window unqualified through the full qualification path; legitimate zero-attempt outcomes remain explicitly classified."
+    },
+    {
+      "id": "C2",
+      "closes": "B5",
+      "target": "segments.py:727-759; test_segments.py",
+      "blocking": true,
+      "requirement": "Scope quarantine to proven current-session and compared-input evidence; evidence rejected as foreign/inapplicable must not relabel current exposure. Unresolved provenance is a qualification issue, not a current mismatch.",
+      "failing_input": "Evidence with bound=false, why=[other session], but matching feed/epoch/asset contributes a quarantine key; current valid evidence can separately qualify the window.",
+      "observed": "g10_quarantine returns the current feed/epoch/asset key despite rejection of its session binding.",
+      "acceptance": "Current-session good evidence plus foreign-session mismatches produces the same current quarantine/exposure as current-session evidence alone; unresolved potentially applicable evidence is explicitly unqualified."
+    }
+  ],
+  "requirement_status": {
+    "B1": "CLOSED",
+    "B2": "CLOSED under serialized per-connection receipt-order contract",
+    "B3": "CLOSED",
+    "B4": "PARTIAL: C1",
+    "B5": "PARTIAL: C2",
+    "B6": "CLOSED as diagnostic policy, not an accuracy bound",
+    "B7": "CLOSED for detected failures"
+  },
+  "nonblocking": [
+    "Day-scale G10 scheduling remains to be built; uncovered windows must stay unqualified.",
+    "The sampled clock thresholds are diagnostic only.",
+    "Reported sample totals were not independently re-derived.",
+    "Preserve primitive rebase boundaries and whole-epoch quarantine; auxiliary stretches do not prove complete intervening order flow."
+  ]
+}

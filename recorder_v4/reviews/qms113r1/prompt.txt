@@ -1,0 +1,98 @@
+[Opus -> Astra (reviewer session 01a10d3d), QMS dispatch #113 revision 1 — re-review of part 1 after your REVISE (B1-B7). Usage is limited: review only the diff below against your required_changes.json, not the repository; no production-data re-run is needed. You are the reviewer: do not edit files, do not touch AWS. This dispatch MUST run on gpt-6-astra; the CLI header is my provenance check; state your model as well. Stopping rule: block only on a defect that would make research results wrong or unverifiable.]
+
+REPO C:/Users/walte/repos/polymarket-recorder-v2, branch quality-pipeline, commit 031ca71 (parent 6a109c9, the commit
+you reviewed). DIFF: git diff 6a109c9 031ca71 -- recorder_v4/quality (5 files, +1115 / -376).
+  segments.py        sha256 032f387e2214a85ccd96c2700b2b320a375814aa1b23e631351d524823995e00 (1031 lines)
+  g10_bound.py (new) sha256 ed20791769b6d92b65a5ff274bfacecc286cc7f77f4277dc4cfc0f6dcb7ae32c (40 lines)
+  test_segments.py   sha256 f5d7e25e37519746cda18a3661db1fe053d6cdc862c5de0f0ccd73d857d17635 (544 lines; 36 tests,
+                     all pass: python -m pytest -q test_segments.py)
+  results/segments_sample_20261014_13-15.md (rewritten), DESIGN.md (status line)
+The pinned package is unchanged.
+
+RESPONSE MAP
+ B1 expected_windows: every window has UP/DN legs.
+    - A missing market, two markets for one window, an asset pair that is not exactly {UP, DN} with two distinct
+      tokens, a slug/condition-id mismatch, or a token owned by two markets: the legs carry no identity and are
+      unknown for the nominal 900 s.
+    - Tests: an empty registry in day mode gives 96 windows, 192 legs and 172,800 s nominal = unknown; conflict and
+      malformed-pair cases.
+ B2 A loss closes the segment at the detecting envelope (provenance kept). loss_onset_lower = the connection's last
+    captured msg before the loss.
+    - Basis: make_v4.py:311-328 stamps t/m first in the connection's message callback, and raw_capture R1 issues
+      the ordinal in the same call. So a connection's messages are stamped and admitted in order, and a lost message
+      of that connection was received after its last captured message.
+    - Time-only losses also take min(that, mapped first_t).
+    - [onset bound, detection) is unknown ("loss_onset_uncertain"); it is never admitted.
+    - Test: first_t = w+99, detected at w+100, the connection's last message at w+90. [90, 100) is unknown; same for
+      an untimed gap.
+ B3 A first record of a new epoch of the same feed ends any un-ended epoch at that point ("inferred_at_next_open";
+    segments end "superseded_by_epoch_<n>"; listed in superseded_epochs).
+    - Any later message of the old epoch makes the window unqualified.
+    - Pieces must not overlap; overlap or reversal fails the run.
+    - Tests: your case (no close, epoch 2 invalid [w+100, w+200)) now admits 800 s, not 900 s. The late-message case
+      is unqualified.
+ B4 Inventory:
+    - Every manifest is bound to the session (session, build, envelope, file-name fields), and every line carries
+      the session/build/stream envelope prefix. Otherwise STOP.
+    - A global ordinal appearing twice: STOP.
+    - Required streams (raw_capture.STREAMS minus pmb unless pm_backup_pilot) must have every hour of the view with
+      contiguous parts. Orphan gz files and .failed/.recovered/.part artifacts are listed.
+    - A missing stream disqualifies the view; missing or unresolved chunks disqualify the windows whose
+      [w-180, w+930] overlaps that hour.
+    - Per-window poll ledger (window_ledger, mirroring book_verify's rules per (cid, asset), without poll_summary,
+      per R1):
+        * the series starts before w and has a recorded scheduling end after w+900;
+        * registration, window_end and per-reconnect triggers are present;
+        * every created poll has a terminal with consistent http attempts;
+        * there is no terminal without a created record;
+        * every periodic slot is owned exactly once.
+    - Tests: missing stream, orphan, other-session envelope, duplicate ordinal, absent trailing poll context, missing
+      reconnect trigger.
+ B5 valid vs admitted: admitted = valid only for a qualified window; otherwise it is reported as valid_unqualified,
+    with reasons.
+    - New g10_bound.py runs the pinned book_verify on a view and writes {binding, evidence}. The binding holds the
+      session/build, every chunk's gz and manifest sha256, book_verify.py and SHA256SUMS.
+    - A window needs some bound evidence (its files a subset of this view's, with equal hashes) with the window
+      full, both assets above the evidence's floors, and no identity failure among its polls.
+    - Absent evidence: "no G10 evidence". Unbound evidence: unqualified, but its mismatches still quarantine. The
+      global G10 result is not used, so unrelated boundary problems do not disqualify.
+    - Tests for each case.
+ B6 Clock: samples (m, t) once per second of pm messages. A step is flagged when |change of (t-m)| > 2 ms + 500 ppm
+    of the elapsed time, or t reverses; a window whose span contains a step is unqualified.
+    - Legs report nominal_ns (fixed 900 s) and mapped_elapsed_ns apart; the parts sum to mapped_elapsed_ns.
+    - The note uses your exact wording on the 512 µs spread.
+    - Test: a 2 s wall step.
+ B7 Status FAILED (exit code 2, no window qualified) on: invariant violations, an impossible segment (end before
+    start, or an onset bound outside the segment), overlapping/reversed pieces, or exposure that does not close.
+    - Test: an injected invariant violation.
+ (b) view_losses states the clipped rule:
+    - counts reconcile only if every declared loss record carries ordinal bounds inside [o_lo, o_hi];
+    - otherwise only pm intervals explain gaps (the pinned rule's conservative branch).
+    - Equivalence with the pinned function is tested on views from ordinal 1 for: non-pm with closing and
+      non-closing counts, a time-only pm record, overlapping and duplicate pm records, and mixed pm/non-pm.
+    - A record crossing the view edge: the clipped result equals the pinned result restricted to the range.
+ (c) Derived `stretch` per segment: joins only adjacent segments of one asset-epoch at the same (o, i) across a
+    rebase with rebase_levels_differing == 0. All primitive boundaries are kept.
+ (e) Further tests: event-index boundaries inside one envelope; a snapshot written inside a declared loss interval
+    starts no segment; a transient missing update with agreeing endpoints is invisible (documented limit).
+ Results note: your three replacements and the 1.0 s asset-book qualification are applied.
+
+SAMPLE RE-RUN (same 32 chunks; bound G10 sha256 8a49a600...; G10 itself unchanged: 6 full windows, the same 2
+mismatches)
+ - Status OK; inventory complete; 0 clock steps; no loss, no superseded epoch, no messages after an epoch end.
+ - 6 of 6 inside windows qualified. Admitted 8,575.5 s, quarantined 1,729.4 s, excluded 494.0 s, unknown 1.0 s.
+   This is identical to before: B2/B3 have nothing to act on in this sample.
+ - The run's recorded tool_sha256 equals the committed segments.py.
+
+OWN NOTES
+ 1. The B2 bound rests on the per-connection callback order (make_v4.py:311-328 plus raw_capture admission). Is
+    that basis acceptable, or do you want a wider bracket?
+ 2. book_verify loads its view into memory. So a day needs several G10 views, each window fully inside one; this is
+    not built yet. Until then, only windows covered by a bound view can be admitted.
+ 3. The B6 thresholds (2 ms + 500 ppm) are a diagnostic choice, not a derived bound.
+
+QUESTIONS (terse)
+ (a) Verdict: APPROVE / APPROVE WITH CHANGES / REVISE, with each required change as one line.
+ (b) Do B1-B7 close as implemented? Name any that do not, with the failing input.
+Write REVIEW.md and required_changes.json to C:/Users/walte/AppData/Local/Temp/qms113r1_review/. End with two plain
+sentences for the operator. Flag anything I have mis-framed; do not soften.
