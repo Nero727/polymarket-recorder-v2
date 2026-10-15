@@ -20,8 +20,10 @@
 # last RETAIN_MIN minutes stay on the box.  Failure/recovery markers, retained spools, open .part files, session
 # manifests, registry and ledger are never touched.  DRYRUN=1 logs what would be deleted, deletes nothing.
 # Serialized with flock; nothing is staged on the local disk except the few small state snapshots.
-# Rev 7 stage 2 (QMS #120): the aux Polymarket backup stream (pmb_* chunks and their pmb_*.ref.* reference pairs) is
-# neither uploaded nor deleted by this script; it stays on the box until stage 3 (reviewed separately) handles it.
+# Rev 7 stage 2/3 (QMS #120, #124): full backup chunks (pmb_*.jsonl.gz) are never uploaded and never pruned here;
+# in namespace "second" the list of pmb_stage3.py uploads is added: every source manifest (pmb_*.manifest.json), every
+# complete reference pair (pmb_*.ref.gz + pmb_*.ref.manifest.json), and, as the fallback, a full chunk still without a
+# complete pair 36 h after its end.  Deletion of backup files is done only by pmb_stage3.sh (02:15, this lock).
 set -u -o pipefail
 LOG=/home/ubuntu/.config/gdrive/sync_rv4raw.log
 LOCK=/home/ubuntu/.config/gdrive/sync_rv4raw.lock
@@ -51,6 +53,12 @@ fail() { echo "  FAILED: $*"; echo "[$(date -u +'%F %T UTC')] rv4raw sync ABORTE
   (cd "$SRC/$NS" && find . -mindepth 2 -maxdepth 2 -path './session_*/*' -type f \
      \( -name '*.jsonl.gz' -o -name '*.manifest.json' \) ! -name '*.tmp' ! -name 'pmb_*' -mmin +2 -printf '%P\n' | sort) \
      > "$T/files.txt" || fail "listing the finalised chunks"
+  if [ "$NS" = second ]; then                         # rev 7 stage 3: the backup's reference files (QMS #124)
+    python3 -I /usr/local/lib/rv4prod/pmb_stage3.py uploads "$SRC/$NS" > "$T/pmb_uploads.txt" \
+      || fail "listing the backup reference files (nothing uploaded or deleted)"
+    cat "$T/pmb_uploads.txt" >> "$T/files.txt" && sort -u -o "$T/files.txt" "$T/files.txt" || fail "upload list"
+    echo "  backup reference files listed: $(wc -l < "$T/pmb_uploads.txt")"
+  fi
   n=$(wc -l < "$T/files.txt")
   echo "  finalised files on the box: $n"
   if [ "$n" -gt 0 ]; then
