@@ -1,0 +1,17 @@
+{
+  "model": "GPT-6 Astra",
+  "date": "2026-10-15",
+  "qms": 126,
+  "basis": "Opinion based solely on the operator's supplied facts; no code review or independent verification.",
+  "ranked_list": [
+    "1. Run book-segment validation first: label every hour's segments, gaps, resets and unvalidated intervals; snapshot consistency proves internal consistency, not receipt of every update.",
+    "2. Make coverage and provenance explicit: persist subscriptions, disconnect/reconnect intervals, capture/config/schema versions and clock-sync/offset evidence; receive-minus-exchange time alone cannot separate clock error from latency.",
+    "3. Restore a day before enabling deletion: verify hashes, ordinals and exact raw reconstruction of main and compacted backup, including reference dependencies; repeat monthly and after format or restore changes.",
+    "4. Add chain-derived settlements only after defining the correspondence: receipt corroboration proves settlement existence, not a one-to-one obligation to emit last_trade_price; 8/3,766 is not yet a general websocket loss rate.",
+    "5. Constrain chain recovery before design: retain chain ID, transaction hash, log index, block hash/time, contract/version, token mapping and raw integer amounts; specify price/size/side conventions, fees, rounding, multi-fill aggregation, deduplication, finality and reorg handling.",
+    "6. Preserve epistemic boundaries: chain block time is not execution time, and aggressor side or notification grouping may be unavailable; mark unknowns, keep derived rows separate, and never silently use them to repair books or claim complete trade coverage.",
+    "7. Expand or label chain-check coverage: one sampled window per hour certifies only that window; reconcile both captures where available and publish checked/unverified ranges and unresolved matches.",
+    "8. Finish stage 3 last, after dry-run and end-to-end restore gates: deletion must preserve all referenced main chunks, manifests and decoding metadata; byte-identical upload alone does not prove recoverability."
+  ],
+  "operator_sentence": "I agree with the four workstreams, but not their order or the claim that they are all that remains: validate and establish coverage and recoverability first, then add carefully qualified chain evidence, and enable deletion last."
+}

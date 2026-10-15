@@ -1,0 +1,35 @@
+You are Astra, the certifying reviewer (model gpt-6-astra) for a Polymarket market-data recorder ("recorder v4") on an
+AWS t3.small. QMS #126: your OPINION, not a code review. The operator asks: what is still needed for a scientifically
+accurate recorder, and do you agree with my list? Fresh, low-usage session. State your model. No files need reading
+(you may read C:/Users/walte/repos/polymarket-recorder-v2/recorder_v4/production/DESIGN_PM_CHAIN.md and
+DESIGN_PMB_STAGE3.md if useful). No tests, no web lookups, no edits. Answer in at most 25 lines.
+
+State today (2026-10-15):
+- Main recorder (since 2026-10-10): Polymarket market websocket per BTC 15-min market (books, price changes, trades),
+  Binance spot + trades, Coinbase, a reference price feed, market metadata and outcomes; every message raw with receive
+  time, monotonic time and the exchange's timestamps; hourly gzip chunks with manifests (sha256) and ordinals; nightly
+  upload to Drive, md5-verified, local copies deleted only when Drive holds them identically.
+- Second process (stage 1a, 2): its own Binance trade capture and an independent Polymarket backup connection. Hourly
+  Binance check against Binance's own trade ids: both copies complete (first full hour 170,670 trades, 0 missing).
+  Backup compacted losslessly by reference to main (~10.5 % of size, rebuild verified per chunk); stage 3 (upload the
+  compacted backup, delete full chunks after Drive verification) installed with deletion disabled until its gates pass.
+- Hourly timing evidence (receive vs exchange time per feed).
+- Hourly chain check (one sampled window per hour, two RPC providers): certain misses only. First result (4 windows of
+  16:00 UTC): 8 of 3,766 core OrdersMatched settlements had no last_trade_price notification in main (0.21 %), all
+  receipt-corroborated; the backup's comparison starts with later hours.
+- Approved but not running: part 1, book-segment validation (each stored hour of books replays consistently with the
+  snapshots; G10 bounds).
+
+My list of what remains for accuracy:
+ 1. Recover the certainly missing trades from the chain (price, size, side, time from OrdersMatched) into a separate,
+    clearly labelled dataset next to the recorded trades.
+ 2. Run the book-segment validation routinely (on the box, low priority) so every stored hour carries a validation
+    label.
+ 3. Restore test: download a day from Drive and confirm it replays exactly (once, then monthly).
+ 4. (Operational) finish stage 3: tonight's dry run, one chunk end to end, then enable deletion.
+Not counted: timing sections B/C (analysis layers) and fill simulation.
+
+Questions: (a) Do you agree that these are what remains, and in this order? (b) Anything essential I am missing for a
+scientifically accurate record (not unsolvable public-data limits)? (c) For item 1, any constraint you would set before
+I design it? Give a ranked list with one line each, then one plain sentence for the operator. Flag anything I have
+mis-framed; do not soften. Write your answer also to C:/Users/walte/AppData/Local/Temp/qms126_review/opinion.json.
