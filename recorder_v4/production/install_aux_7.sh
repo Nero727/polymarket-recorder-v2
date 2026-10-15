@@ -133,7 +133,12 @@ ok = out["sources_match"] and all(out["sources_match"].values()) and out["aux_so
 sys.exit(0 if ok else 1)
 PY
 # --- hourly continuity (cron, ubuntu); never twice
-change crontab; (crontab -l | grep -vxF "$CRON"; echo "$CRON") | crontab - || die "cron"
+change crontab                                  # the new table is built from the verified backup, never a live read
+(grep -vxF "$CRON" $L/crontab.before; [ $? -le 1 ] || exit 1; echo "$CRON") > $L/crontab.new || die "cron candidate"
+cmp -s <(grep -vxF "$CRON" $L/crontab.before) <(grep -vxF "$CRON" $L/crontab.new) \
+  && [ "$(grep -cxF "$CRON" $L/crontab.new)" = 1 ] || die "cron candidate does not keep every existing line"
+crontab $L/crontab.new || die "cron install"
+crontab -l | cmp -s - $L/crontab.new || die "installed crontab differs from the candidate"
 [ "$(systemctl show $U -p InvocationID --value)" = "$main_inv" ] || die "the main recorder's invocation changed (INCIDENT)"
 date -u +%FT%TZ > $L/done
 echo "aux running: session $(basename $sess); main recorder untouched; records in $L"

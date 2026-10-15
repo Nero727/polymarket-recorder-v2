@@ -51,7 +51,11 @@ esac
 EOF
   cat > $SB/bin/crontab <<'EOF'
 #!/bin/bash
-if [ "$1" = -l ]; then [ -z "${CRONTAB_L_FAIL:-}" ] || exit 1; cat "$SB/crontab"
+if [ "$1" = -l ]; then
+  n=$(( $(cat "$SB/crontab_l_count" 2>/dev/null || echo 0) + 1 )); echo $n > "$SB/crontab_l_count"
+  [ -z "${CRONTAB_L_FAIL:-}" ] || exit 1
+  [ -z "${CRONTAB_L_FAIL_FROM:-}" ] || [ $n -lt $CRONTAB_L_FAIL_FROM ] || exit 1
+  cat "$SB/crontab"
 elif [ "$1" = - ]; then cat > "$SB/crontab.new" && mv "$SB/crontab.new" "$SB/crontab"
 else cp "$1" "$SB/crontab"; fi
 EOF
@@ -106,6 +110,16 @@ check "exit 1" '[ "$rc" = 1 ]'
 check "watchdog and sync restored" '[ "$(cat $SB/usr/rv4prod_watch.py)" = "OLD WATCH" ] && [ "$(cat $SB/home/.config/gdrive/sync_rv4raw.sh)" = "OLD SYNC" ]'
 check "aux disabled and unit moved" 'grep -q "disable --now" $SB/systemctl.log && [ ! -e $SB/etc/recorder_v4_aux.service ]'
 check "crontab unchanged" '[ "$(cat $SB/crontab)" = "7 * * * * timing" ]'
+check "restored.ok" '[ -e $(L)/restored.ok ]'
+rm -rf $SB
+
+echo "F: every crontab read after the backup fails -> existing cron lines are never lost"
+setup
+rc=$(CRONTAB_L_FAIL_FROM=3 inst)
+check "exit 1" '[ "$rc" = 1 ]'
+check "the candidate kept the existing line" 'grep -qx "7 \* \* \* \* timing" $(L)/crontab.new'
+check "crontab restored to the original" '[ "$(cat $SB/crontab)" = "7 * * * * timing" ]'
+check "everything else undone" '[ "$(cat $SB/usr/rv4prod_watch.py)" = "OLD WATCH" ] && [ ! -e $SB/etc/recorder_v4_aux.service ]'
 check "restored.ok" '[ -e $(L)/restored.ok ]'
 rm -rf $SB
 
