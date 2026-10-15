@@ -360,3 +360,16 @@ def test_the_prune_needs_a_supervised_result_of_this_run(tmp_path):
     p.write_text(json.dumps({"result": "pass", "invocation": "x", "supervised_at": NOW + 3600}))   # in the future
     s, rows = do_prune(tmp_path, root, sec, dev, p)
     assert s["deleted"] == 0 and src.exists()
+
+
+def test_a_non_string_why_and_a_failing_reset_still_publish(tmp_path, monkeypatch):
+    script = lambda s, res, inv: (f"import json; open({res!r}, 'w').write(json.dumps({{'invocation': {inv!r}, "
+                                  f"'result': 'pass', 'why': {{'odd': 1}}}}))")
+    monkeypatch.setattr(S.shutil, "rmtree", lambda p, onerror=None: onerror(None, str(p), (OSError, OSError("busy"), None)))
+
+    def bad_reset(unit):
+        raise RuntimeError("systemctl gone")
+    r, path = S.supervise_rebuild(str(tmp_path / "res"), "s", "d", "drive:x", launcher=fake_launcher(script),
+                                  free=lambda p: 20 * 10 ** 9, **{**SUP, "reset": bad_reset})
+    assert path.exists() and r["result"] == "aborted" and any("reset error" in e for e in r["errors"])
+    assert isinstance(r["why"], str) and "odd" in r["why"]
