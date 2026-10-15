@@ -1,0 +1,22 @@
+model: gpt-6-astra
+Model: **gpt-6-astra**. QMS #121 verdict: **REVISE** for installing b9219fb. **S2-R2b does not close.**
+
+Required change — `production/pmb_ref.py:508–560,590–595`: bound and guard manifest output alongside the body; recheck space after hashing/rebuild and before writes; enforce elapsed-time checks and work limits inside each chunk, preserving sources on abort.
+
+The concrete unsafe path is rebuild → `json.dump(rm, fh)`: dictionary-bearing output has neither a size cap nor a reserve check. Concurrent capture can consume headroom meanwhile. `--max-minutes` only gates subsequent chunks; the aux watchdog does not stop the compactor scope.
+
+The streamed rebuild, witness verification, `.refwip` convention, pmb upload/prune exclusions, and 6 GB aux guard are present. No additional installation blocker found in the reviewed paths.
+
+Framing corrections:
+
+- Installer rollback covers failures routed through `die()`, not every interruption; there is no signal/EXIT rollback trap.
+- `pair_complete()` trusts length and the saved verification flag; it does not rehash the body. Separate `verify()` does.
+- The 160 MiB window uses estimated accounting, not an RSS bound.
+- Reported 5–7 CPU minutes/hour misses your five-minute gate; this alone is not a Stage 2 safety blocker.
+- The compactor’s “main + aux < 1 MB/s” comment contradicts your supplied peak.
+
+No tests, web lookups, or repository edits performed. [Required changes JSON](C:/Users/walte/AppData/Local/Temp/qms121_review/required_changes.json) written.
+
+Do not install b9219fb until every compactor write is guarded and limits are enforced within each chunk.
+tokens used
+53.778

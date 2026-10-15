@@ -1,0 +1,27 @@
+﻿{
+    "qms":  "121r1",
+    "model":  "gpt-6-astra",
+    "verdict":  "REVISE",
+    "scope":  "Only git diff b9219fb 402bae0 -- recorder_v4 (four files), with enclosing code read for context; Stage 2 installation only.",
+    "s2_r2b":  "NOT CLOSED",
+    "required_changes":  [
+                             {
+                                 "id":  "S2-R2b",
+                                 "file":  "recorder_v4/production/pmb_ref.py",
+                                 "path":  "encode(): witness traversal -\u003e out_fh.write(out) -\u003e on_progress(n); compact_one(): progress()",
+                                 "finding":  "CHECK_S is evaluated only when progress is reached, after gzip output has already been written. Initial witness loading and the inner witness traversal have no guard. A delayed iteration can resume and write using a stale free-space admission; the claimed \u003c=5 s interval and therefore the 20 MB concurrent-growth bound are not established.",
+                                 "change":  "Invoke the disk/deadline guard immediately before each encoded batch write, including the final write, and add cooperative deadline/progress checks within witness traversal. Retain the post-write size check and final publication guard. Describe any elapsed-time limit as cooperative rather than a hard five-second bound.",
+                                 "blocking_reason":  "The production writer can resume writing after concurrent capture has consumed its reserved headroom, before detecting the depleted reserve."
+                             }
+                         ],
+    "observations":  [
+                         "Manifest admission, the 4 MiB pre-write manifest cap, final publication guard, and retained sources address the earlier unbounded manifest output finding.",
+                         "rebuild(): sid == 0 increments n and continues before tick(); RAW records therefore bypass the claimed every-2000-line guard. Move the tick to a common path. This read-only omission is not independently a Stage 2 data-safety blocker.",
+                         "Manifest serialization and file hashing are not interrupted by the deadline; the guard after serialization prevents subsequent publication when overdue. The manifest byte cap bounds disk output, not serialization memory or time.",
+                         "The 6.5 GB versus 6 GB thresholds do not establish that the compactor always stops first; check scheduling and unguarded intervals matter.",
+                         "pair_complete() now checks the body SHA256. Signal and EXIT traps improve rollback, but the comment every way out is too broad: SIGKILL and host failure cannot be trapped.",
+                         "The CPU gate remains open for the dry run and is not independently a Stage 2 blocker."
+                     ],
+    "limitations":  "No tests or web lookups performed. Reported test counts, peak rates, and pilot results are user-supplied and not independently verified. Repository files were not edited; only this requested artifact was written.",
+    "operator":  "Do not install 402bae0 until the compactor checks its disk and time guard before each encoded batch write."
+}

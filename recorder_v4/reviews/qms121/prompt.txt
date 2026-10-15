@@ -1,0 +1,37 @@
+You are Astra, the certifying reviewer (model gpt-6-astra) for a Polymarket market-data recorder ("recorder v4") on
+an AWS t3.small. QMS #121: CODE review of rev 7 STAGE 2, built against your #120 design approval (APPROVE WITH CHANGES,
+required change S2-R2b; C:/Users/walte/AppData/Local/Temp/qms120_review/required_changes.json). Fresh, low-usage
+session. State your model.
+
+Review ONLY: C:/Users/walte/repos/polymarket-recorder-v2, git diff 0489c7f b9219fb -- recorder_v4 (branch
+recorder-v4-rev7; 13 files). Focus: production/pmb_ref.py (the compactor), package/rv4_aux.py (BackupOnlyManager),
+production/install_pmb_2.sh, production/pmb_ref_hourly.sh, the pmb exclusion in production/sync_rv4raw.sh, the 6 GB
+aux guard in production/rv4prod_watch.py, production/recorder_v4_aux.service. Do not run tests (I ran them: 121
+package, 9 compactor, 12 continuity, 4 watchdog; installer harness 23 checks) and do no web lookups. Do not edit.
+Answer in at most 25 lines.
+
+Facts and choices to check:
+- S2-R2b: admission 8 GB; per chunk free >= 6 GB + source gz + 500 MB; while writing, the body size (<= source gz) and
+  free space (>= 6.5 GB) are checked every 4 MB of output or 50,000 lines and the chunk aborts, removing only its own
+  .refwip; the rebuild is streamed (sha256 and line count only, nothing written); rebuild window capped at 160 MB.
+- Real data, run on the box over the Phase A pilot session (pm and pmb side by side; via a symlink directory, nothing
+  written to the pilot): 4 chunks, 709,732 lines, compacted to 11.4 % of the source gz, every rebuild identical and
+  confirmed by the separate `verify` path; peak RSS 68 MB; about 40-55 s CPU per 270k-line chunk (noisy, shared box),
+  so roughly 5-7 min CPU per hour of data against my own dry-run gate of 5 min: measured on live data in the dry run,
+  optimised before stage 3 if above. Peak main pm rate measured today: 1.8 MB/s raw, 24 MB per 30 s.
+- Deviations from the design text: the compactor runs as the capture user (the raw tree is its: dirs 755
+  rv4capture); temporary files end in .refwip because the raw sink's startup recovery globs session_*/*.tmp and
+  *.jsonl.part in every session; payload literals are stored and referenced as their exact JSON string literals and
+  lines are rebuilt by joining exact JSON pieces (key literals, dictionary literals, int text, float repr, payload
+  literal) -- any slicing error can only make the rebuild fail (fail closed).
+- Witness readiness: a chunk is deferred while any main pm .part (not .recovered.) began before its span end + 40 s;
+  witnesses (all sessions of namespace dev) must verify against their manifests (bytes, sha256); md5 recorded for
+  stage 3. Main pm chunks stay local >= 24 h (sync prune RETAIN_MIN 1440), the hourly run handles each chunk within
+  about 1-2 h.
+- The aux restart in install_pmb_2.sh pauses aux's Binance copy and starts the backup; main is not touched. On any
+  failure after the unit swap, the stage 1 unit is put back and aux restarted on it.
+
+Verdict (APPROVE / APPROVE WITH CHANGES / REVISE) for installing stage 2 on the box. Block only on data loss/corruption
+or an unsafe production path; one line per required change naming the file and the concrete path. Say whether S2-R2b
+closes. Write required_changes.json to C:/Users/walte/AppData/Local/Temp/qms121_review/. End with one plain sentence
+for the operator. Flag anything I have mis-framed; do not soften.

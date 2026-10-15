@@ -1,0 +1,27 @@
+﻿{
+  "qms": "121r2",
+  "model": "gpt-6-astra",
+  "verdict": "APPROVE WITH CHANGES",
+  "scope": "git diff 402bae0 4b79231 -- recorder_v4; three changed files, with pmb_ref.py at 4b79231 read for enclosing context; Stage 2 installation only",
+  "s2_r2b": "CLOSED",
+  "blocking_changes": [],
+  "required_changes": [
+    {
+      "id": "121r2-DOC",
+      "blocking": false,
+      "file": "recorder_v4/production/pmb_ref.py",
+      "finding": "The docstring still overstates the cooperative bounds. Witness tick counters are per input file, not aggregate across heapq.merge; source and witness counters are independent. A batch crosses the 1 MiB threshold after appending a whole record, so 1 MiB is not a maximum. Hashing, serialization and window eviction are not covered by a universal 2000-lines-of-work bound. GzipFile closes and flushes on exception unwinding even if an encoding or closing guard raises; the closing guard governs successful completion, not all compressor flushes.",
+      "change": "Describe per-file witness cadence and independent source/body cadence, the byte threshold plus one-record overshoot, uninstrumented operations, and exceptional gzip finalization. Do not claim every physical write or all work is strictly bounded by these counters.",
+      "rationale": "These qualifications do not reopen the prior unguarded encoded-batch path: every explicit encoded batch write now has an immediately preceding guard, including the final batch; rejected checks prevent that batch from entering the compressor. Exceptional finalization drains compressor state from previously admitted input. No data-loss, corruption, or independently unsafe production path was established by these qualifications in this scoped review."
+    }
+  ],
+  "observations": [
+    "Witness traversal invokes the production guard in encode and rebuild, including non-message lines; RAW rebuild records now share the periodic tick path.",
+    "Post-write body-size checks, final size validation, rebuild verification, publication guard, and retained sources remain in place. Body size is a post-write rejection condition, not a strict instantaneous disk-output cap.",
+    "The three new tests cover the stated successful-path examples by inspection; the write-event test asserts a check since the preceding write, not immediate adjacency, and the witness test covers one file of message lines.",
+    "The installer comment correctly excludes SIGKILL and host failure from trap coverage.",
+    "500 MB / 4 MB per second is approximately 125 seconds; the measured rate and subsecond work claim are user-supplied, not verified performance guarantees."
+  ],
+  "limitations": "No tests or web lookups performed. Reported 16 compactor tests, 26 harness checks and pilot identity were not independently verified. No repository edits; only this requested review artifact was written. Approval is limited to Stage 2 installation and does not close the separate CPU dry-run gate.",
+  "operator": "You may install Stage 2 at 4b79231 and retain the separate CPU dry-run gate."
+}

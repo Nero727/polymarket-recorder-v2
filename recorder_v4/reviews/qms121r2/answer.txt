@@ -1,0 +1,13 @@
+model: gpt-6-astra
+Model: **gpt-6-astra**.
+Verdict: **APPROVE WITH CHANGES** for Stage 2; **S2-R2b CLOSED**. Changes are nonblocking documentation corrections.
+Every explicit encoded batch write now has an immediately preceding guard; witness traversal and RAW rebuild ticks are connected correctly.
+Misframing: witness ticks are per file, not globally every 2,000 lines; 1 MiB is a threshold, not a strict batch maximum.
+Gzip still flushes during exception unwinding, including when a guard raises; the closing guard does not prevent that.
+The universal “at most 2,000 lines of work” claim remains false; hashing, serialization and eviction also escape that bound.
+No remaining data-loss, corruption, or unsafe-production blocker established within the specified diff.
+No tests, web lookups, or repository edits performed; supplied validation results remain unverified.
+Written: [required_changes.json](C:/Users/walte/AppData/Local/Temp/qms121r2_review/required_changes.json).
+You may install Stage 2 at 4b79231 and retain the separate CPU dry-run gate.
+tokens used
+32.236

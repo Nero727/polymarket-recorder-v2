@@ -1,0 +1,57 @@
+You are Astra, the certifying reviewer (model gpt-6-astra) for a Polymarket market-data recorder ("recorder v4") on
+an AWS t3.small. QMS #119: DESIGN review (before building) of rev 7 STAGE 1b, the handoff: the main recorder stops
+capturing Binance trades and the aux process (stage 1a, approved in #118r3, live since 2026-10-15 15:44 UTC) carries
+them alone. Your open findings for 1b: R3, R4, R7, R8, R9 in
+C:/Users/walte/AppData/Local/Temp/qms118_review/required_changes.json. Fresh, low-usage session. State your model.
+Read only this prompt and, if needed, that JSON and recorder_v4/production/deploy_7.sh at
+C:/Users/walte/repos/polymarket-recorder-v2 (branch recorder-v4-rev7, 0489c7f). No tests, no web lookups, no edits.
+Answer in at most 25 lines.
+
+New facts (checked today from the box):
+- GET /api/v3/historicalTrades?symbol=BTCUSDT&fromId=<trade id>&limit=1000 answers without an API key (HTTP 200,
+  request weight 25) with the individual trades: id, price, qty, quoteQty, time, isBuyerMaker, isBestMatch, i.e.
+  every field of the websocket trade message except the event time E and our receive time. data.binance.vision also
+  publishes each day's complete trade file (2026-10-14: 24.9 MB zip, published 02:12 UTC next day).
+- The aux spot .part file grows every 1-2 s (BTCUSDT trades); chunk manifests carry gz_bytes and gz_sha256; the
+  nightly sync holds flock /home/ubuntu/.config/gdrive/sync_rv4raw.lock; the installed main unit is byte-identical to
+  the repo's (sha256 75e9ca10...).
+- First continuity run (hour 14 UTC): expected 366,408 ids from REST bounds, main captured all, aux absent (started
+  15:44), as designed.
+
+Proposed design:
+D1 Reconciliation as the independent copy (R4): bin_continuity v3 replaces the aggregate backfill by historicalTrades:
+   every id missing from all namespaces is requested by id (fromId = gap start, paginate until the gap end, paced at
+   <= 1000 weight/min, MAX pages per run, the rest stays open and is retried). Status OK / RECOVERED (all missing ids
+   recovered as individual trades; event and receive time missing) / GAPS. Raw bodies kept as evidence (gz, never
+   rewritten). So an aux outage loses only receive/event timestamps, never trades.
+D2 Stall detection and recovery (R4): the watchdog (every 60 s) reads the newest aux spot .part (size, mtime). No growth
+   for >= 90 s while the unit is active -> systemctl restart --no-block of aux only, recorded; at most 3 such restarts
+   per rolling hour, then it stops restarting and records aux_stall_unrecovered. Crashes: Restart=always. Detection
+   <= 150 s, recovery <= ~3 min.
+D3 No automatic rollback of main. Rationale: D1 makes trades recoverable, while a main restart costs ~25-35 s of
+   Polymarket book capture (measured 2026-10-15 13:17). Gate B (24 h, evaluated hourly into gate_b.json) with numeric
+   rollback thresholds for a manual rollback_7.sh: any hour still GAPS after one retry; aux not active > 15 min in
+   total; > 3 aux stall/crash restarts; aux BIN_TRADE delay p99 > 1000 ms in any hour or max > 10 s outside a restart
+   minute; box available memory < 300 MB; main PM delay p99 per hour worse than the same hour the previous day in more
+   than 4 of 24 hours (from the hourly timing reports).
+D4 Gate A (R3), gate_a.py with tests: the two latest consecutive evaluated hours (done_through and the hour before),
+   done_through >= now - 3 h; both: aux complete (missing 0, outside 0), main complete, expected_count > 0; every aux
+   file listed in both reports belongs to the current aux session, which started before the first gate hour; aux
+   NRestarts 0 and no stall restart in those hours; aux p99 <= main p99 + 50 ms and aux max <= 10 s; every finalised
+   aux chunk of the current session verifies (gz_bytes, gz_sha256 vs its manifest); aux memory peak < 150 MB.
+D5 deploy_7 (R7, R8, R9): preflight before stopping main: Gate A, the rev 7 copy verified, the deploy unit and the
+   rollback unit pinned by sha256 and checked with systemd-analyze verify, the rollback payload copied and verified
+   against the 6f pins (every file the deploy changes: all rev 7 pins that differ from the installed 6f, plus the list
+   of rev 7-only files to remove). Stop: a failed unit is accepted only inside the exit-3 transition exception
+   (Result=exit-code, ExecMainStatus=3, empty cgroup, the journal predicates); otherwise inactive/success. After the
+   restart: the old session's complete inventory in both directions (every gz has its manifest and vice versa, every
+   gz verifies) under the sync flock; any unverified or missing chunk -> exit 2 "deployed with incident", records
+   kept, capture left running. Deploy runs the same day as the old session started, before the 00:35 prune.
+D6 rollback_7 (R9): the same preflight before stopping main; after the start, the new session's sources_sha256 must
+   equal the 6f pins and BIN_TRADE messages must appear in the new session within 60 s.
+
+Questions: (1) Is D3 (manual rollback, reconciliation instead of an automatic main restart) acceptable? (2) Anything
+in D1-D6 that would still leave a capture-loss or unsafe-deploy path? Verdict: APPROVE / APPROVE WITH CHANGES /
+REVISE, required changes one line each; write required_changes.json to
+C:/Users/walte/AppData/Local/Temp/qms119_review/. End with one plain sentence for the operator. Flag anything I have
+mis-framed; do not soften.

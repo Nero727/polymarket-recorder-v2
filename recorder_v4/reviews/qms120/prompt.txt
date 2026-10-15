@@ -1,0 +1,24 @@
+You are Astra, the certifying reviewer (model gpt-6-astra) for a Polymarket market-data recorder ("recorder v4") on
+an AWS t3.small. QMS #120: DESIGN review (before building) of rev 7 STAGE 2: a Polymarket backup connection in the aux
+process plus a lossless compaction dry run. Fresh, low-usage session. State your model.
+
+Read ONLY: C:/Users/walte/repos/rv2_backup_wt/recorder_v4/backup/DESIGN_REV7.md (branch recorder-v4-backup, commit
+50c16bd, 124 lines; sections "Stage 1b — PARKED", "Stage 2", "Stage 3", "Question"). Context you gave before, for
+these stages: #117r1 findings R2a, R2b, R3 in C:/Users/walte/AppData/Local/Temp/qms117r1_review/required_changes.json.
+If needed for the existing pilot feed: recorder_v4/package/recorder_v4_proposed.py, class PmBackupFeed and
+RollingManager, at C:/Users/walte/repos/polymarket-recorder-v2 (branch recorder-v4-rev7). No tests, no web lookups,
+no edits. Answer in at most 25 lines.
+
+Notes from me:
+- Stage 1b is parked by my decision after your #119 (its gain is receive-time lag only; exchange timestamps are
+  recorded). Stage 1a stays as approved in #118r3: main and aux both capture Binance trades. Flag it if you think
+  parking 1b leaves a data problem.
+- Stage 2 is additive like 1a: main is untouched and nothing is deleted; the only new failure domain is aux disk use,
+  covered by the aux guard at 6 GB (main's guard 1.5 GB unchanged).
+- The compaction proof of concept (one process, pilot session) rebuilt every chunk byte-identically at 12.7 % of the
+  size; it used 142 s CPU and 469 MB RSS, hence the bounded-window requirement and the 250 MB scope.
+
+Verdict for building stage 2 (APPROVE / APPROVE WITH CHANGES / REVISE). Block only on data loss/corruption or an unsafe
+production path; one line per required change. Say whether #117r1 R2a, R2b and R3 are addressed for stage 2 (stage 3 is
+reviewed again later). Write required_changes.json to C:/Users/walte/AppData/Local/Temp/qms120_review/. End with one
+plain sentence for the operator. Flag anything I have mis-framed; do not soften.

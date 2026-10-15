@@ -1,0 +1,19 @@
+model: gpt-6-astra
+Model: **gpt-6-astra**. Verdict: **REVISE**.
+
+D3 is acceptable in principle: avoiding an automatic main restart for an aux failure protects Polymarket capture. Approval requires bounded reconciliation and actionable operator response. D1 is recoverability dependent on upstream services, not an independent captured copy; “never trades” is unsupported.
+
+Required changes:
+- **119-R1 — D1:** Define numeric backlog/age limits, persistent unresolved boundaries, exact-ID validation, and archive fallback/escalation; distinguish recovered trades and missing timestamps from original capture.
+- **119-R2 — D2:** Detect missing files and stalled trade IDs/timestamps across rotations; bound restart completion, verify resumed trades, count crash restarts, and alert on exhaustion. Three-minute recovery is not established.
+- **119-R3 — D3:** Define retry/report and operator response deadlines with delivered alerts; fail on stale/missing evidence, define exclusions/baselines, and continue monitoring after Gate B.
+- **119-R4 — D4:** Bind evidence to the verified live aux build/invocation; require independently bounded full hours and original captured completeness; reject missing metrics/future hours and recheck aux freshness immediately before stopping main.
+- **119-R5 — D5:** Verify against an authoritative expected chunk inventory: enumerating existing pairs misses deletion of both files. Establish retention before enumeration and through verification, or prove missing pairs remotely.
+- **119-R6 — D6:** Use rollback-specific preflight: Gate A cannot be required after main trades are disabled. Support unhealthy aux and partially installed rev 7; require the complete expected runtime source set.
+- **119-R7 — D5/D6:** Specify bounded recovery/escalation for every failure after stopping main; serialize deployment/rollback, bind exit-3 evidence to the stopped invocation with `ExecMainCode=exited`, and verify fresh Polymarket capture after startup.
+
+Saved [required_changes.json](C:/Users/walte/AppData/Local/Temp/qms119_review/required_changes.json). Static design review only; no tests, web lookups, or source edits.
+
+Keep main Binance trade capture enabled until these design gaps are resolved and the implementation is reviewed.
+tokens used
+13.457

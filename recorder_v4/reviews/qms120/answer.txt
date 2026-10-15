@@ -1,0 +1,22 @@
+model: gpt-6-astra
+Model: **gpt-6-astra**. Verdict: **APPROVE WITH CHANGES** for building Stage 2.
+
+Required change — **R2b:** Enforce disk/work limits during each chunk, covering temporary output, rebuild scratch, concurrent writers and abort latency; abort before capture reserves are consumed. Stream rebuild verification or budget expanded bytes explicitly: `2 × source gz` is not a demonstrated bound.
+
+#117r1 assessment:
+
+- **R2a: addressed for Stage 2.** Explicit degraded capture policy, retained sources, capacity estimate and time-limited operator decision.
+- **R2b: not fully addressed.** Admission checks and resource scopes do not bound runtime disk growth.
+- **R3: addressed for Stage 2.** Hash semantics, committed-pair definition and verified rebuild are specified; Stage 3 requires separate review.
+
+Parking 1b introduces no new capture-loss path. However, exchange timestamps do not prove completeness or eliminate backlog/drop risk; “receive-time lag only” is too absolute.
+
+“Only new failure domain is aux disk use” is incorrect: capture and compaction also share CPU, memory and I/O with main. Validate main health under combined load before production acceptance.
+
+Stage 2 retains full sources, so compaction **increases** local disk use; the 1.5-day estimate is nominal capacity.
+
+Wrote [required_changes.json](C:/Users/walte/AppData/Local/Temp/qms120_review/required_changes.json). Read only the two specified documents; no tests, web lookups or source edits; commit provenance was not independently verified.
+
+Build Stage 2 with runtime disk bounds, keep main capture enabled, and leave deletion disabled.
+tokens used
+21.394

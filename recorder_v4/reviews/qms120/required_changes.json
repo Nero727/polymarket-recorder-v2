@@ -1,0 +1,27 @@
+{
+  "qms": "120",
+  "model": "gpt-6-astra",
+  "verdict": "APPROVE WITH CHANGES",
+  "scope": "Stage 2 design approval for building with the required change; not production certification or Stage 3 approval.",
+  "requested_commit": "50c16bd",
+  "required_changes": [
+    {
+      "id": "S2-R2b",
+      "path": "Stage 2.3 admission and per-chunk disk checks",
+      "change": "Bound all compactor disk growth, including temporary output and rebuild scratch, and enforce free-space and work limits during each chunk; reserve headroom for concurrent writers and detection/abort latency, aborting and removing only uncommitted scratch before capture reserves are consumed. Stream rebuild hashing/counting or explicitly budget its expanded bytes; 2 times source gzip size is not a demonstrated bound."
+    }
+  ],
+  "prior_findings": {
+    "R2a": "Addressed for Stage 2: explicit degraded backup-stop policy, retention without age eviction, approximate capacity, minute-level usage reporting and a time-limited operator decision. Reassess outage escalation and recovery for Stage 3.",
+    "R2b": "Not fully addressed: resource scope and flock help, but admission/per-chunk free-space checks do not enforce runtime disk bounds or reserve space across concurrent writers.",
+    "R3": "Addressed for Stage 2: explicit body and source hash semantics, manifest commit marker, rebuild verification and no source pruning. Stage 3 upload/deletion recovery and remote dependency verification remain separately gated."
+  },
+  "framing": [
+    "Parking Stage 1b introduces no new capture-loss path because main retains Binance capture. Exchange timestamps do not prove delivery completeness or eliminate backlog/drop risk; calling the benefit receive-time lag only is too absolute.",
+    "Additive capture and compaction share CPU, memory, I/O and disk with main; disk is not their only failure domain. Validate main health under combined load before production acceptance; CPUQuota and MemoryMax do not by themselves establish isolation.",
+    "Stage 2 retains full pmb pairs, so compaction adds disk use rather than reducing it. The approximately 1.5-day estimate is nominal, not guaranteed outage capacity.",
+    "Witness pruning or unavailability may prevent a dry-run rebuild and must fail closed; retaining the source makes this non-destructive in Stage 2. Stage 3 must establish durable witness availability before any source deletion."
+  ],
+  "limitations": "Read only DESIGN_REV7.md and the specified QMS 117r1 findings. No pilot code, tests, web lookups or source edits. Branch/commit provenance was supplied by the user, not independently verified. Only this requested review artifact was written.",
+  "operator": "Build Stage 2 with runtime disk bounds, keep main capture enabled, and leave deletion disabled."
+}

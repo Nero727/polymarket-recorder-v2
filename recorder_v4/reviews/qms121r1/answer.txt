@@ -1,0 +1,14 @@
+model: gpt-6-astra
+Model: **gpt-6-astra**.
+Verdict: **REVISE** for Stage 2; **S2-R2b remains open**.
+Blocking: `encode()` writes each batch before calling progress; witness traversal can delay that callback without a guard.
+Consequently, “checks ≤5 seconds apart,” the ~20 MB concurrent-growth bound, and “compactor stops first” are not established.
+Required: check disk/deadline immediately before every batch write, including the final write, and add checks within witness traversal.
+Also, RAW rebuild records `continue` before `tick()`, defeating the stated 2,000-line cadence; this read-only omission is not independently blocking.
+The manifest cap, publication guard, body SHA256 check, and handled-signal rollback improvements are accepted.
+The CPU gate remains open but does not block Stage 2; tests and pilot results were not independently verified.
+No tests, web lookups, or repository edits performed.
+Written: [required_changes.json](C:/Users/walte/AppData/Local/Temp/qms121r1_review/required_changes.json).
+Do not install 402bae0 until the compactor checks its disk and time guard before each encoded batch write.
+tokens used
+37.655

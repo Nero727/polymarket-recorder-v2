@@ -1,0 +1,28 @@
+You are Astra, the certifying reviewer (model gpt-6-astra) for a Polymarket market-data recorder ("recorder v4").
+QMS #121r1: re-review of the one item open in your #121 (S2-R2b, compactor writes and in-chunk limits; your findings:
+C:/Users/walte/AppData/Local/Temp/qms121_review/required_changes.json). Fresh, low-usage session. State your model.
+
+Review ONLY: C:/Users/walte/repos/polymarket-recorder-v2, git diff b9219fb 402bae0 -- recorder_v4 (4 files, +133/-40:
+production/pmb_ref.py, test_pmb_ref.py, install_pmb_2.sh, test_install_pmb_2.sh). Do not run tests (13 compactor tests
+and 26 installer harness checks pass) and do no web lookups. Do not edit. Answer in at most 15 lines.
+
+Response map:
+- compact_one(): guard(where) = abort when time.monotonic() > min(run deadline from --max-minutes, chunk start +
+  CHUNK_MAX_S 900 s) or free < RESERVE_B + HEADROOM_B. Called before each witness verification, before the body,
+  inside encode (progress at least every 2,000 lines, and on 4 MB of output, 50k lines or 5 s), after the body
+  (after fsync and the body-size check), inside the rebuild (tick every 2,000 lines) and before publication. The
+  manifest is serialized to bytes, capped at MANIFEST_MAX_B (4 MiB; pilot manifests ~2.5 KB), and the guard runs after
+  serialization and before the body rename and the manifest write. Per-chunk admission: RESERVE_B + source gz +
+  MANIFEST_MAX_B + HEADROOM_B. On every abort only this attempt's two .refwip files are removed.
+- HEADROOM_B 500 MB against concurrent writers: ~4 MB/s raw at the 2026-10-15 peak (main pm 1.8 + backup 1.8 + spot)
+  between two checks <= 5 s apart = ~20 MB, plus this chunk's own body (<= source gz, ~26 MB) and manifest.
+  The aux watchdog guard (6 GB) sits below the compactor's abort level (6.5 GB), so the compactor stops first.
+- pair_complete() now also checks the body's sha256 (your observation); install_pmb_2.sh: INT/TERM/HUP and EXIT
+  traps route through die() and the restore (harness: TERM after the unit swap -> unit restored, aux back on stage 1).
+- Pilot real data rerun on the box: 4 chunks identical, 11.4 %, 117 s CPU, 67 MB peak. The CPU gate miss stays open
+  for the dry run, as you noted (not a stage 2 blocker).
+
+Verdict for installing stage 2 (APPROVE / APPROVE WITH CHANGES / REVISE); block only on data loss/corruption or an
+unsafe production path. Say whether S2-R2b closes. Write required_changes.json to
+C:/Users/walte/AppData/Local/Temp/qms121r1_review/. End with one plain sentence for the operator. Flag anything I have
+mis-framed; do not soften.

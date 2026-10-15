@@ -1,0 +1,28 @@
+{
+  "qms": "121",
+  "model": "gpt-6-astra",
+  "verdict": "REVISE",
+  "scope": "Code review only: git diff 0489c7f b9219fb -- recorder_v4 (13 files), recorder-v4-rev7. Installation of Stage 2; no Stage 3 approval.",
+  "s2_r2b": "NOT CLOSED",
+  "required_changes": [
+    {
+      "id": "S2-R2b",
+      "file": "recorder_v4/production/pmb_ref.py",
+      "path": "compact_one(): admission at line 508 -> source/witness hashing -> encode/progress (528-539) -> rebuild/hash (542-545) -> unguarded dictionary manifest write (555-560); compact() deadline only between chunks (590-595).",
+      "finding": "The compressed-body cap does not bound total reference output: the dictionary-bearing JSON manifest has no byte cap or free-space checks. No unconditional disk check occurs after source/witness verification, at the final short encode batch, or after rebuild before manifest publication. A concurrent writer can consume headroom during these phases and the compactor still writes. max_minutes does not limit an in-flight chunk. The aux watchdog stops the capture unit, not this separate scope.",
+      "change": "Budget and cap manifest bytes as well as body bytes; enforce reserve checks before writing and during bounded manifest serialization, including unconditional final checks and checks after read-only phases. Apply an elapsed-time/work limit inside each chunk and a timed progress check alongside byte/line thresholds, accounting for concurrent capture at the supplied peak rate. On abort remove only this attempt's uncommitted scratch and retain all sources.",
+      "blocking_reason": "Unbounded and unguarded compactor output remains on the production capture filesystem; S2-R2b explicitly required all disk growth and in-chunk work to be bounded."
+    }
+  ],
+  "observations": [
+    "8 GB admission, 6 GB + source gzip + 500 MB per-chunk admission, compressed-body checks, streamed rebuild hashing/counting, witness manifest checks, and pmb upload/prune exclusion are present.",
+    "No additional blocking finding in the reviewed BackupOnlyManager, aux service, 6 GB aux guard, or handled installer rollback paths.",
+    "The installer rolls back failures routed through die(); it has no signal/EXIT rollback trap, so 'any failure after unit swap' is too broad.",
+    "pair_complete() checks body length and the saved verified flag, not the body SHA256; verify() does check SHA256. A same-size damaged body can therefore be skipped by a subsequent compact run. Nonblocking for Stage 2 because source pairs are retained.",
+    "The 160 MiB rebuild window is estimated using len(payload literal)+120, not a strict RSS ceiling; the launcher separately sets MemoryMax=250M.",
+    "The supplied 5-7 CPU min/hour exceeds the stated 5-minute gate. Treat this as a missed gate, not a pass; it is not independently a Stage 2 data-safety blocker.",
+    "HEADROOM_B's comment claims main+aux <1 MB/s, inconsistent with the supplied 1.8 MB/s main PM peak alone."
+  ],
+  "limitations": "No tests or web lookups performed. Pilot metrics and test results are user-supplied, not independently verified. Repository files were not edited; only this requested review artifact was written.",
+  "operator": "Do not install b9219fb until the compactor guards cover every write and enforce limits within each chunk."
+}

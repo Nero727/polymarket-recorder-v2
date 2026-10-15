@@ -1,0 +1,61 @@
+﻿{
+  "qms": "119",
+  "model": "gpt-6-astra",
+  "verdict": "REVISE",
+  "scope": "Design review of proposed rev 7 stage 1b D1-D6; only supplied prompt, QMS 118 required_changes.json and permitted deploy_7.sh read. No tests, web lookups or source edits.",
+  "manual_rollback": "Acceptable in principle for aux failures, conditional on actionable monitoring, bounded reconciliation and operator response. Not approval of the current design.",
+  "required_changes": [
+    {
+      "id": "119-R1",
+      "prior": [
+        "118-R4"
+      ],
+      "change": "D1: Replace the unconditional 'never trades' claim with conditional recoverability; define numeric reconciliation backlog/age limits, durable unresolved ranges and boundary coverage, validated exact-ID recovery, and an archive fallback or escalation when REST cannot close gaps; keep recovered timestamps/provenance distinct from captured data."
+    },
+    {
+      "id": "119-R2",
+      "prior": [
+        "118-R4"
+      ],
+      "change": "D2: Detect absence of the current-session spot file and lack of advancing trade IDs/timestamps across rotation, not just newest-file growth; bound stop/start and verify fresh trades after restart, count automatic crash restarts as well as watchdog restarts, and alert when recovery fails or the restart budget is exhausted; the proposed three-minute recovery bound is not established."
+    },
+    {
+      "id": "119-R3",
+      "prior": [
+        "118-R4"
+      ],
+      "change": "D3: Specify numeric retry/report deadlines and operator acknowledgement/action deadlines with delivered alerts; stale/missing/error reports and unavailable latency baselines must fail the gate, define delay exclusions and downtime accounting, and retain monitoring/reconciliation after the 24-hour gate."
+    },
+    {
+      "id": "119-R4",
+      "prior": [
+        "118-R3"
+      ],
+      "change": "D4: Bind reports and the live process to the verified aux build and invocation; require full independent hour bounds and original captured completeness, not recovery-filled completeness; reject future/incomplete hours and missing metrics, and recheck live aux freshness/invocation immediately before stopping main."
+    },
+    {
+      "id": "119-R5",
+      "prior": [
+        "118-R8"
+      ],
+      "change": "D5: Anchor verification to an authoritative old-session chunk inventory so deletion of both gzip and manifest cannot pass; establish retention before enumeration and hold the pruning lock through verification, or require remote evidence for every missing expected pair; a same-day schedule alone is insufficient."
+    },
+    {
+      "id": "119-R6",
+      "prior": [
+        "118-R9"
+      ],
+      "change": "D6: Define a rollback-specific preflight that verifies the complete 6f restoration payload and unit without requiring Gate A, healthy aux, or a currently verified rev 7 installation; rollback must work after aux failure and partial deployment, and runtime verification must require the complete expected source set."
+    },
+    {
+      "id": "119-R7",
+      "prior": [
+        "118-R7",
+        "118-R9"
+      ],
+      "change": "D5/D6: Define bounded recovery/escalation for every failure after main is stopped, including partial install, reload and start failure; serialize deploy/rollback, preserve a verified restoration path, bind exit-3 evidence to the stopped invocation and ExecMainCode=exited, and verify fresh Polymarket capture after start rather than only ActiveState/runtime metadata."
+    }
+  ],
+  "assessment": "D5 addresses the stated failed-state ordering and pre-stop payload validation in principle. R3/R4/R7/R8/R9 remain open pending these design changes and implementation review. The inspected deploy script remains inert.",
+  "operator": "Keep main Binance trade capture enabled until these design gaps are resolved and the implementation is reviewed."
+}
