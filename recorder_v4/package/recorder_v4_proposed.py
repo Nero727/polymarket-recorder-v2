@@ -70,6 +70,8 @@ import book_poller  # noqa: E402  (v4 revision 6 REST /book verifier)
 V4_SOURCES = ("recorder_v4_proposed.py", "raw_capture.py", "ref_meta_outcome.py", "book_poller.py")
 PM_HEALTHY_S = 30.0                                                 # revision 6 (R4) reconnect policy
 PM_BACKOFF_S = (0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 30.0)
+STOP_FEED_S = 10.0          # rev 7: a raw-only feed may take this long to stop (BIN_TRADE took > 2 s on 2026-10-15)
+STOP_BUDGET_S = 90.0        # rev 7: every stop step and the producer check together (unit TimeoutStopSec = 180)
 
 
 def _build_id() -> str:
@@ -1805,6 +1807,10 @@ class Recorder:
         stopped: dict = {k: False for k in stop_errors}
         errors: dict = dict(stop_errors)
         alive: list = []
+        budget_end = time.monotonic() + STOP_BUDGET_S                     # rev 7: one budget below TimeoutStopSec
+
+        def remaining(cap: float) -> float:
+            return max(0.5, min(cap, budget_end - time.monotonic()))
 
         def step(name: str, fn: Callable[[], Any]) -> None:
             try:
@@ -1815,8 +1821,8 @@ class Recorder:
                 errors[name] = type(e).__name__ + ": " + str(e)[:200]
         try:
             for f in [self.trades, self.ref] + list(self.mgr.backups.values()):
-                if f is not None:
-                    step("stop " + f.name, f.stop)
+                if f is not None:                                         # rev 7: up to STOP_FEED_S per feed
+                    step("stop " + f.name, lambda f=f: f.stop(timeout=remaining(STOP_FEED_S)))
             step("meta", self.meta.stop)
             step("ledger", self.ledger.stop)
             if self.poller is not None:                                   # v4 rev6: closed REST poll ledger
@@ -1829,7 +1835,7 @@ class Recorder:
                 for f in producers:
                     for th in (f._thread, getattr(f, "_hb_thread", None)):
                         if th is not None and th.is_alive():
-                            th.join(timeout=10.0)
+                            th.join(timeout=remaining(10.0))          # rev 7: within the shutdown budget
                 alive.extend(sorted({n for f in producers for n in f.alive_threads()}))
                 return not alive
             step("producers", verify_producers)

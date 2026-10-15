@@ -841,6 +841,29 @@ def test_shutdown_verifies_every_producer_thread(tmp_path):
     assert stop and stop[0]["alive"] == ["PM:stuck"] and stop[0]["stopped"]["producers"] is False
 
 
+def test_a_feed_slower_than_two_seconds_to_stop_keeps_the_session_clean(tmp_path):   # rev 7 (2026-10-15 incident)
+    args = V4.build_argparser().parse_args(["--out-dir", str(tmp_path / "legacy"), "--raw-dir", str(tmp_path / "raw"),
+                                            "--duration-s", "0.3"])
+    rec = V4.Recorder(args)
+    seen = []
+    real_stop = V4.WsFeed.stop
+
+    def slow_stop(self, timeout=2.0):
+        if self.name == "BIN_TRADE":
+            seen.append(timeout)
+            time.sleep(2.5)                                           # longer than the old 2 s limit
+            return timeout >= 2.5
+        return real_stop(self, timeout)
+
+    with patch.object(V4.WsFeed, "start", return_value=True), \
+            patch.object(V4.RollingManager, "tick", return_value=None), \
+            patch.object(V4, "_ntp_status", return_value={}), patch.object(V4.WsFeed, "stop", slow_stop):
+        code = rec.run()
+    smf = json.loads((rec.raw.dir / "session_manifest.json").read_text())
+    assert seen and seen[0] == V4.STOP_FEED_S and code == 0 and smf["clean"] is True
+    assert V4.STOP_FEED_S <= V4.STOP_BUDGET_S < 180
+
+
 # =========================================================================== R2: restart binding
 CHILD = r'''
 import os, sys, time

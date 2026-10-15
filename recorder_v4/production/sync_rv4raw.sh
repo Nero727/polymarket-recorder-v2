@@ -25,7 +25,7 @@ LOG=/home/ubuntu/.config/gdrive/sync_rv4raw.log
 LOCK=/home/ubuntu/.config/gdrive/sync_rv4raw.lock
 SRC=/srv/rv4prod/raw
 DEST="drive:Recorder v4 raw"
-NS=dev
+NAMESPACES=${NAMESPACES:-"dev second"}        # rev 7: the main recorder (dev) and the second process
 LEGACY=/var/lib/polybot_recorder/raw_v4
 LEGACY_DEST="drive:Task 7 GM Data"
 RETAIN_MIN=${RETAIN_MIN:-1440}                       # keep the last 24 h on the box
@@ -37,7 +37,14 @@ fail() { echo "  FAILED: $*"; echo "[$(date -u +'%F %T UTC')] rv4raw sync ABORTE
   flock -n 9 || { echo "  another run is still active; skipped"; echo "[$(date -u +'%F %T UTC')] rv4raw sync SKIPPED"; exit 0; }
   T=$(mktemp -d) || fail "mktemp"
   trap 'rm -rf "$T"' EXIT
-  [ -d "$SRC/$NS" ] || fail "no readable $SRC/$NS"
+  rclone md5sum "$LEGACY_DEST" > "$T/remote_legacy.md5" || fail "listing Drive md5 of the legacy folder (nothing deleted)"
+  del=0; delb=0; kept=0
+  for NS in $NAMESPACES; do
+  if [ ! -d "$SRC/$NS" ]; then
+    [ "$NS" = dev ] && fail "no readable $SRC/$NS"
+    echo "  namespace $NS: not present yet; skipped"; continue
+  fi
+  echo "  --- namespace $NS"
   # finalised chunk files older than 2 minutes, relative to the namespace directory
   (cd "$SRC/$NS" && find . -mindepth 2 -maxdepth 2 -path './session_*/*' -type f \
      \( -name '*.jsonl.gz' -o -name '*.manifest.json' \) ! -name '*.tmp' -mmin +2 -printf '%P\n' | sort) \
@@ -56,7 +63,7 @@ fail() { echo "  FAILED: $*"; echo "[$(date -u +'%F %T UTC')] rv4raw sync ABORTE
   fi
   # dated snapshots of the mutable state (atomically replaced by the recorder, so a copy is a consistent version)
   day=$(date -u +%Y%m%d)
-  mkdir "$T/state" || fail "state directory"
+  rm -rf "$T/state"; mkdir "$T/state" || fail "state directory"
   # QMS #110: every copy that should exist must succeed (fail closed), and the uploaded snapshot is verified
   for f in market_registry.json outcome_ledger.json; do
     if [ -e "$SRC/$NS/$f" ]; then cp "$SRC/$NS/$f" "$T/state/$f" || fail "copying $f"; fi
@@ -78,8 +85,6 @@ fail() { echo "  FAILED: $*"; echo "[$(date -u +'%F %T UTC')] rv4raw sync ABORTE
   # file exists.  Failure/recovery markers (*.failed.manifest.json, *.recovered.*), retained spools and anything a
   # retained spool depends on are never pruned (raw_capture's recovery skips a spool only while its marker exists).
   rclone md5sum "$DEST/$NS" > "$T/remote_raw.md5" || fail "listing Drive md5 (nothing deleted)"
-  rclone md5sum "$LEGACY_DEST" > "$T/remote_legacy.md5" || fail "listing Drive md5 of the legacy folder (nothing deleted)"
-  del=0; delb=0; kept=0
   on_drive() {   # on_drive LOCALFILE NAME_ON_DRIVE MD5_LIST: 0 when Drive holds the identical bytes
     local r l
     r=$(awk -v n="$2" '{h=$1; sub(/^[0-9a-f]+  /, ""); if ($0 == n) {print h; exit}}' "$3")
@@ -122,6 +127,7 @@ PY
       echo "  KEEP (pair not identical on Drive): $grel"; kept=$((kept+1))
     fi
   done < "$T/pairs.tsv"
+  done                                                # rev 7: end of the per-namespace loop
   for f in "$LEGACY"/recorder_*_*.jsonl.gz; do
     [ -f "$f" ] || continue
     [ -e "${f%.gz}" ] && continue                      # the recorder is still compressing that day file

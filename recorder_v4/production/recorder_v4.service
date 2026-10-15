@@ -1,5 +1,5 @@
 [Unit]
-Description=recorder_v4 (rev6e) - raw Polymarket m15 BTC market channel, spot, reference and outcomes; legacy log for existing tools
+Description=recorder_v4 (rev 7) - raw Polymarket m15 BTC market channel, spot, reference and outcomes; legacy log for existing tools (Binance trades: recorder_v4_aux)
 After=network-online.target
 Wants=network-online.target
 
@@ -14,7 +14,7 @@ WorkingDirectory=/home/ubuntu/rv4
 # (exit 1 = condition failed: no failure, no restart loop). Any error in the check also exits 1 (fail closed). The
 # runtime emergency stop at 1.5 GB is rv4prod-watch's disk guard.
 ExecCondition=/usr/bin/python3 -I -c "import shutil, sys; sys.exit(0 if shutil.disk_usage('/').free >= 2500000000 else 1)"
-ExecStart=/home/ubuntu/rv4/.venv/bin/python -B /home/ubuntu/rv4/recorder_v4_proposed.py --out-dir /var/lib/polybot_recorder/raw_v4 --raw-dir /srv/rv4prod/raw --raw-namespace dev --pm-throttle-ms 100 --spot-throttle-ms 50 --depth-n 999 --book-keepalive-s 1 --staleness-s 30 --gzip-rotate
+ExecStart=/home/ubuntu/rv4/.venv/bin/python -B /home/ubuntu/rv4/recorder_v4_proposed.py --out-dir /var/lib/polybot_recorder/raw_v4 --raw-dir /srv/rv4prod/raw --raw-namespace dev --pm-throttle-ms 100 --spot-throttle-ms 50 --depth-n 999 --book-keepalive-s 1 --staleness-s 30 --gzip-rotate --no-binance-trades
 Restart=always
 RestartSec=5
 TimeoutStopSec=180

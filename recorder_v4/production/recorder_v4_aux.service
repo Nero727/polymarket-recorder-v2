@@ -1,0 +1,34 @@
+[Unit]
+Description=recorder_v4 aux (rev 7 stage 1) - second capture process: Binance trades into raw namespace "second"
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rv4capture
+Group=rv4capture
+# No EnvironmentFile: the aux process holds no credentials (it runs no PolyBolt reference feed).
+Environment=PYTHONDONTWRITEBYTECODE=1
+WorkingDirectory=/home/ubuntu/rv4_7
+# QMS #117r1 S1-R2: every start needs >= 4 GB free (the main recorder needs 2.5 GB), and rv4prod-watch stops this unit
+# at runtime below 4 GB, so the aux process always gives way before the main recorder's reserve is touched.
+ExecCondition=/usr/bin/python3 -I -c "import shutil, sys; sys.exit(0 if shutil.disk_usage('/').free >= 4000000000 else 1)"
+ExecStart=/home/ubuntu/rv4/.venv/bin/python -B /home/ubuntu/rv4_7/rv4_aux.py --raw-dir /srv/rv4prod/raw --raw-namespace second --book-poll-s 0 --binance-trades
+Restart=always
+RestartSec=5
+TimeoutStopSec=180
+Nice=5
+UMask=0022
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectProc=invisible
+TemporaryFileSystem=/home:ro
+BindReadOnlyPaths=/home/ubuntu/rv4 /home/ubuntu/rv4_7
+ProtectSystem=strict
+ReadWritePaths=/srv/rv4prod
+MemoryMax=200M
+MemorySwapMax=0
+
+[Install]
+WantedBy=multi-user.target
