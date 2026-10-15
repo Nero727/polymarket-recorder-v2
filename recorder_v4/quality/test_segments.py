@@ -184,13 +184,17 @@ def main_view() -> View:
 
 
 def g10_doc(sd: Path, full=True, frac=1.0, mismatches=(), per_poll=None, tamper=False, result=True,
-            session=None) -> dict:
+            session=None, build=None, no_session=False) -> dict:
     sm = json.loads((sd / "session_manifest.json").read_text())
     b = sg.g10_binding(sd, sm, PKG)
     if tamper:
         b["files"][0]["gz_sha256"] = "0" * 64
     if session is not None:
         b["session"] = session
+    if build is not None:
+        b["build"] = build
+    if no_session:
+        b.pop("session")
     ev = {"result": result, "floors": {"identity_valid": 0.95, "comparable_primary": 0.9},
           "windows": {CID: {"full": full, "assets": {a: {"slots": 60, "valid_fraction": frac,
                                                          "comparable_fraction": frac} for a in (A, B)}}},
@@ -406,11 +410,27 @@ def test_a_legal_zero_attempt_outcome_is_counted_not_an_error(tmp_path):
     assert window(res)["poll_ledger"]["UP"]["terminal_states"] == {"completed": 5, "expired": 1}   # +reg, 2 slots, rc, end
 
 
-def test_an_unattributable_book_record_disqualifies_every_window(tmp_path):
+@pytest.mark.parametrize("kind, rec", [
+    ("poll", {"event": "mystery"}),
+    ("http", {"poll_id": 999, "attempt": 1, "status": 200, "complete": True}),      # a known kind without identity
+])
+def test_an_unattributable_book_record_disqualifies_every_window(tmp_path, kind, rec):
     v = main_content(begin())
-    v.book(W + 500, "poll", {"event": "mystery"})
+    v.book(W + 500, kind, rec)
     res = run(tmp_path, finish(v, reconnects=[(FEED, 2)]))
     assert any("cannot be attributed" in r for r in window(res)["unqualified_reasons"])
+
+
+def test_a_poll_id_named_by_two_identities_implicates_both(tmp_path):
+    v = finish(main_content(begin()), reconnects=[(FEED, 2)])
+    first = next(x for x in v.envs if x["st"] == "book" and '"event": "created"' in x["p"] and f'"asset": "{A}"' in x["p"])
+    pid = json.loads(first["p"])["poll_id"]
+    v.book(W + 500, "poll", {"event": "created", "poll_id": pid, "cid": "OTHER", "asset": "999",
+                             "reason": "registration", "slot": None, "due_m": mono(W + 500)})
+    res = run(tmp_path, v)
+    reasons = window(res)["unqualified_reasons"]
+    assert any(f"poll id {pid} is named by 2" in r and f"..{A[-6:]}" in r for r in reasons), reasons
+    assert leg(res, A)["admitted_ns"] == 0
 
 
 def test_a_missing_reconnect_trigger_disqualifies_the_window(tmp_path):
@@ -441,6 +461,18 @@ def test_evidence_of_unresolved_provenance_disqualifies_without_quarantining(tmp
     assert res["quarantine"] == [] and leg(res, A)["quarantined_ns"] == 0
     assert any("unresolved provenance" in r for r in window(res)["unqualified_reasons"])
     assert leg(res, A)["admitted_ns"] == 0 and leg(res, A)["valid_unqualified_ns"] == 880 * NS
+
+
+@pytest.mark.parametrize("kw", [dict(build="y"), dict(no_session=True)])
+def test_same_session_other_build_or_no_session_is_unresolved_not_foreign(tmp_path, kw):
+    res = run(tmp_path, main_view(), extra_g10=[dict(**kw, **MISMATCH)])
+    assert res["quarantine"] == [] and leg(res, A)["quarantined_ns"] == 0
+    assert any("unresolved provenance" in r for r in window(res)["unqualified_reasons"])
+
+
+def test_another_session_with_another_build_is_still_foreign(tmp_path):
+    res = run(tmp_path, main_view(), extra_g10=[dict(session="OTHER", build="y", **MISMATCH)])
+    assert res["quarantine"] == [] and window(res)["qualified"]
 
 
 def test_only_unbound_evidence_is_not_qualification(tmp_path):

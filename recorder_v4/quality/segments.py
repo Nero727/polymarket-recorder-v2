@@ -649,15 +649,24 @@ def expected_windows(registry: dict, rng: dict, day: Optional[int] = None) -> li
 
 # ---------------------------------------------------------------- per-window poll ledger closure (R1, B4, C1)
 ATTEMPTED_STATES = ("completed", "completed_unavailable", "failed")   # reached only after a recorded attempt
-INFO_EVENTS = ("retry_after_unparsed", "scheduler_error")
+INFO_EVENTS = ("retry_after_unparsed", "scheduler_error")      # informational; finish_error is kept separately
+IDENTITY_EVENTS = ("created", "terminal", "coalesced", "refused", "series_start", "series_end",
+                   "trigger_dropped_shutdown", "trigger_dropped_unregistered")
+POLL_ID_EVENTS = ("created", "terminal", "coalesced", "refused")
 
 
 def load_ledger(book_envs: list[dict], terminal_states: tuple) -> dict:
-    """The book stream as a poll ledger with every error attributed to its (cid, asset); an error that names no
-    market and asset is a global error (it disqualifies every window)."""
+    """The book stream as a poll ledger with every error attributed to its (cid, asset) (C1).
+      - An identity-bearing record (http, or a poll event in IDENTITY_EVENTS) must name its market and asset;
+        otherwise it is a global error, never silently dropped.  So is an unknown record without them.
+      - A poll id named under more than one (cid, asset) by its created / terminal / http / coalesced / refused
+        records is an error for EVERY identity involved, as is a coalesced record pointing into another identity's
+        poll; a duplicate record of one identity is an error for it.
+    A global error disqualifies every window."""
     L = {"series": {}, "created": {}, "terminal": {}, "http": defaultdict(list), "coalesced": [], "refused": [],
          "dropped": [], "finish_error": set(), "errors": defaultdict(list), "global_errors": [], "notes": Counter(),
          "terminal_states": terminal_states}
+    pid_keys: dict = defaultdict(set)
     for e in book_envs:
         try:
             p = json.loads(e["p"]) if e["pt"] == "json" else None
@@ -666,19 +675,35 @@ def load_ledger(book_envs: list[dict], terminal_states: tuple) -> dict:
         if not isinstance(p, dict):
             L["global_errors"].append(f"undecodable book record at ordinal {e['o']}")
             continue
-        key, pid, ev = (p.get("cid"), p.get("asset")), p.get("poll_id"), p.get("event")
-        attributable = key[0] is not None and key[1] is not None
+        key, pid, ev, kind = (p.get("cid"), p.get("asset")), p.get("poll_id"), p.get("event"), e["k"]
+        valid_key = all(isinstance(x, str) and x for x in key)
 
         def err(text: str) -> None:
-            (L["errors"][key].append(text) if attributable
+            (L["errors"][key].append(text) if valid_key
              else L["global_errors"].append(f"{text} (ordinal {e['o']})"))
 
-        if e["k"] == "http":
-            L["http"][pid].append({**p, "_t": e["t"]})
-        elif e["k"] == "poll_summary":
+        if kind == "poll_summary":
             continue
-        elif e["k"] != "poll":
-            err(f"unknown book record kind {e['k']}")
+        if kind == "poll" and ev == "finish_error":
+            L["finish_error"].add(pid)
+            L["notes"][ev] += 1
+            continue
+        if kind == "poll" and ev in INFO_EVENTS:
+            L["notes"][ev] += 1
+            continue
+        if kind == "http" or (kind == "poll" and ev in IDENTITY_EVENTS):
+            if not valid_key:
+                L["global_errors"].append(f"{kind}/{ev} record without its market and asset (ordinal {e['o']})")
+                continue
+            if kind == "http" or ev in POLL_ID_EVENTS:
+                if pid is None:
+                    err(f"{kind}/{ev} record without a poll id")
+                    continue
+                pid_keys[pid].add(key)
+        if kind == "http":
+            L["http"][pid].append({**p, "_t": e["t"]})
+        elif kind != "poll":
+            err(f"unknown book record kind {kind}")
         elif ev == "created":
             if pid in L["created"]:
                 err(f"poll {pid} created twice")
@@ -708,13 +733,17 @@ def load_ledger(book_envs: list[dict], terminal_states: tuple) -> dict:
                 s["end_t"], s["end_m"] = e["t"], p.get("end_m")
         elif ev in ("trigger_dropped_shutdown", "trigger_dropped_unregistered"):
             L["dropped"].append(p)
-        elif ev == "finish_error":
-            L["finish_error"].add(pid)
-            L["notes"][ev] += 1
-        elif ev in INFO_EVENTS:
-            L["notes"][ev] += 1
         else:
             err(f"unknown poll event {ev}")
+    for pid, keys in pid_keys.items():               # one poll id, several identities: every one is implicated
+        if len(keys) > 1:
+            for k in keys:
+                L["errors"][k].append(f"poll id {pid} is named by {len(keys)} market/asset identities")
+    for c in L["coalesced"]:
+        t = L["created"].get(c.get("into"))
+        if t is not None and (t.get("cid"), t.get("asset")) != (c.get("cid"), c.get("asset")):
+            L["errors"][(t.get("cid"), t.get("asset"))].append(
+                f"coalesced poll {c.get('poll_id')} of another identity points into poll {c.get('into')}")
     L["by_key"] = defaultdict(list)
     for pid, p in L["created"].items():
         L["by_key"][(p.get("cid"), p.get("asset"))].append(pid)
@@ -844,8 +873,13 @@ def load_g10(paths: list[str], scan: dict, sm: dict, package: Path) -> list[dict
         if not isinstance(b, dict) or not isinstance(ev, dict):
             why.append("no binding block")
         else:
-            if (b.get("session"), b.get("build")) != (sm.get("raw_session"), sm.get("build")):
-                why.append("other session")
+            bs = b.get("session")
+            if not isinstance(bs, str) or not bs:
+                why.append("binding names no session")          # unresolved, not foreign
+            elif bs != sm.get("raw_session"):
+                why.append("other session")                     # the only proof of foreign evidence (C2)
+            if b.get("build") != sm.get("build"):
+                why.append("other build")
             if b.get("book_verify_sha256") != sha(package / "book_verify.py") \
                     or b.get("sha256sums") != sha(package / "SHA256SUMS"):
                 why.append("other rule version")
@@ -875,7 +909,8 @@ def g10_quarantine(g10: list[dict]) -> set:
 
 def g10_unresolved(g10: list[dict]) -> dict:
     """cid -> paths of evidence whose provenance is unresolved: not bound to this view and not shown to belong to
-    another session.  Its mismatches are not applied; the windows it names are unqualified (C2)."""
+    another session by a present session id that differs (a missing session id or the same session with another
+    build, files or rules stays unresolved).  Its mismatches are not applied; the windows it names are unqualified."""
     out = defaultdict(list)
     for g in g10:
         if g["bound"] or "other session" in g["why"]:
