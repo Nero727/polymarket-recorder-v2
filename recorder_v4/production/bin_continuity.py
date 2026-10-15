@@ -18,10 +18,11 @@ aggregates; the original messages of those ids are lost), GAPS (ids remain unacc
 and retried on every later run until covered, with the retry evidence in its own file).  An hour is evaluated only
 when its chunks and the neighbouring chunks are final (no .part) and both REST bounds were read; otherwise the run
 stops there and retries next time, in order.  Every REST response (URL, request time, HTTP status, body, sha256) is
-kept in OUT_DIR/rest_<H>.jsonl.gz (rest_retry_<stamp>.jsonl.gz for retries); reports are written once per hour.
+kept in OUT_DIR/rest_<H>_<attempt>.jsonl.gz (rest_retry_<attempt>.jsonl.gz for retries).  Reports and evidence are
+published once (temporary file, fsync, hard link) and never rewritten; state.json is replaced atomically.
 
 Usage:  python3 bin_continuity.py RAW_ROOT OUT_DIR --until YYYYMMDDHH [--symbol BTCUSDT]
-        processes every hour after the last one done (state.json; at most MAX_HOURS per run) up to --until.
+        processes every hour from the cursor (state.json "next"; at most MAX_HOURS per run) up to --until.
 Exit 0 = every processed hour OK and nothing open; 2 = AGG_ONLY, GAPS, open ranges or an hour not yet evaluable;
 1 = error.
 """
@@ -213,14 +214,39 @@ def backfill(ranges: list, start_ms: int, symbol: str, get: Callable, sink: list
              "start_ms": start_ms, "pages_in_group": pages} for (a, b), c in zip(ranges, cov)]
 
 
+def durable_write(path: Path, data: bytes, overwrite: bool) -> None:
+    """Temporary file, fsync, then rename over the target (overwrite, for state.json) or hard-link to it (never
+    overwrite: FileExistsError when the target exists, for every report and evidence file)."""
+    tmp = path.with_name(f"{path.name}.tmp{os.getpid()}")
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    try:
+        if overwrite:
+            os.replace(tmp, path)
+        else:
+            os.link(tmp, path)
+    finally:
+        if tmp.exists():
+            tmp.unlink()
+    try:                                                              # the directory entry too (Linux)
+        fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
 def write_gz(path: Path, rows: list) -> dict:
-    with gzip.open(path, "wt", encoding="utf-8") as fh:
-        for r in rows:
-            fh.write(json.dumps(r, separators=(",", ":")) + "\n")
-    return {"name": path.name, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+    data = gzip.compress("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode("utf-8"))
+    durable_write(path, data, overwrite=False)
+    return {"name": path.name, "sha256": hashlib.sha256(data).hexdigest()}
 
 
-def evaluate_hour(root: Path, out: Path, hour: str, symbol: str, get: Callable, pause_s: float) -> dict:
+def evaluate_hour(root: Path, out: Path, hour: str, symbol: str, get: Callable, pause_s: float, stamp: str) -> dict:
     """The report of one hour, or {"status": "NOT_READY", "why": ...} (nothing written)."""
     sink: list = []
     files, parts = {}, []
@@ -264,19 +290,28 @@ def evaluate_hour(root: Path, out: Path, hour: str, symbol: str, get: Callable, 
     res["backfill_note"] = ("REST aggregates prove the ids existed and give aggregated price/quantity/time; they are "
                             "not the original trade messages")
     res["status"] = "OK" if not gaps else ("AGG_ONLY" if all(x["complete"] for x in res["backfill"]) else "GAPS")
-    res["rest_file"] = write_gz(out / f"rest_{hour}.jsonl.gz", sink)
+    res["rest_file"] = write_gz(out / f"rest_{hour}_{stamp}.jsonl.gz", sink)     # one file per attempt
     return res
 
 
 def catch_up(root: str, out_dir: str, until: str, symbol: str = "BTCUSDT", get: Callable = http_get,
              pause_s: float = 0.2) -> dict:
+    """state.json: next (the next hour to evaluate; set once, kept through NOT_READY), done_through, open (unresolved
+    ranges), last_attempt; replaced atomically after every step.  Reports and evidence are published once and never
+    rewritten: an hour whose report exists (published before an interruption) is recovered from that report."""
     root_p, out = Path(root), Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     state_p = out / "state.json"
     state = json.loads(state_p.read_text()) if state_p.exists() else {}
-    stamp = time.strftime("%Y%m%d%H%M%S", time.gmtime())
+
+    def save() -> None:
+        durable_write(state_p, json.dumps(state, indent=1).encode("utf-8"), overwrite=True)
+    stamp = time.strftime("%Y%m%d%H%M%S", time.gmtime()) + f"_{os.getpid()}"
+    if "next" not in state:                                           # the cursor is fixed before any evaluation
+        state["next"] = hour_add(state["done_through"], 1) if state.get("done_through") else until
+        save()
     summary = {"until": until, "processed": [], "retried": [], "not_ready": None}
-    opened = state.get("open", [])
+    opened = state.setdefault("open", [])
     if opened:                                                        # retry earlier gaps first, own evidence file
         sink: list = []
         still = []
@@ -287,28 +322,33 @@ def catch_up(root: str, out_dir: str, until: str, symbol: str = "BTCUSDT", get: 
                 still.append(o)
         rec = {"tool": "bin_continuity.py", "retry_at": stamp, "results": summary["retried"],
                "rest_file": write_gz(out / f"rest_retry_{stamp}.jsonl.gz", sink)}
-        (out / f"retry_{stamp}.json").write_text(json.dumps(rec, indent=1))
+        durable_write(out / f"retry_{stamp}.json", json.dumps(rec, indent=1).encode("utf-8"), overwrite=False)
         state["open"] = opened = still
-    hour = hour_add(state["done_through"], 1) if state.get("done_through") else until
-    n = 0
+        save()
+    hour, n = state["next"], 0
     while hour <= until and n < MAX_HOURS:
-        res = evaluate_hour(root_p, out, hour, symbol, get, pause_s)
-        if res["status"] == "NOT_READY":
-            summary["not_ready"] = {"hour": hour, "why": res["why"]}
-            state["last_attempt"] = {"at": stamp, "hour": hour, "why": res["why"]}
-            break
+        rp = out / f"continuity_{hour}.json"
+        recovered = rp.exists()
+        if recovered:                                                 # published before an interruption
+            res = json.loads(rp.read_text())
+        else:
+            res = evaluate_hour(root_p, out, hour, symbol, get, pause_s, stamp)
+            if res["status"] == "NOT_READY":
+                summary["not_ready"] = {"hour": hour, "why": res["why"]}
+                state["last_attempt"] = {"at": stamp, "hour": hour, "why": res["why"]}
+                break
+            res["open_ranges_after"] = len(opened) + sum(1 for x in res["backfill"] if not x["complete"])
+            durable_write(rp, json.dumps(res, indent=1).encode("utf-8"), overwrite=False)
         for x in res["backfill"]:
-            if not x["complete"]:
-                opened.append({"hour": hour, "range": x["range"], "start_ms": x["start_ms"]})
-        res["open_ranges_after"] = len(opened)
-        (out / f"continuity_{hour}.json").write_text(json.dumps(res, indent=1))
-        summary["processed"].append({"hour": hour, "status": res["status"],
+            o = {"hour": hour, "range": x["range"], "start_ms": x["start_ms"]}
+            if not x["complete"] and o not in opened:
+                opened.append(o)
+        summary["processed"].append({"hour": hour, "status": res["status"], "recovered": recovered,
                                      **{ns: res["namespaces"][ns]["missing_ids"] for ns in NAMESPACES}})
-        state["done_through"], state["open"] = hour, opened
-        state_p.write_text(json.dumps(state, indent=1))
+        state["done_through"], state["next"], state["open"] = hour, hour_add(hour, 1), opened
+        save()
         hour, n = hour_add(hour, 1), n + 1
-    state["open"] = opened
-    state_p.write_text(json.dumps(state, indent=1))
+    save()
     summary["open_ranges"] = len(opened)
     summary["ok"] = (not opened and summary["not_ready"] is None
                      and all(p["status"] == "OK" for p in summary["processed"]))

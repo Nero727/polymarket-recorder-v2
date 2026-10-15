@@ -7,9 +7,10 @@
 #  - sync_rv4raw.sh rev 7 (uploads and prunes namespaces dev and second);
 #  - bin_continuity.py and continuity_hourly.sh with an hourly cron line (:09).
 # Order: every check that needs no change runs first (pins, unit syntax, Python syntax, disk).  The package copy is
-# built in $A.new and moved to $A only when complete.  Every replaced file is kept in $L first; if a later step fails,
-# the replaced files are put back, the aux unit is stopped and disabled, and $L/restored.ok is written: a retry then
-# moves that $L aside (to $L.failed_<time>; nothing is deleted) and starts again.  Any other leftover = STOP.
+# built in $A.new and moved to $A only when complete.  Each production change is backed up and recorded first (see
+# change()); if a later step fails, exactly the recorded changes are undone (the aux unit is disabled, files this run
+# added are moved into $L) and $L/restored.ok is written: a retry then moves that $L aside (to $L.failed_<time>;
+# nothing is deleted) and starts again.  Any other leftover = STOP.
 # The workstation first copies recorder_v4/package (18 files plus SHA256SUMS) and the rev 7 production files into
 # /home/ubuntu/rv4_7_incoming/{package,production}.  Run as: ssh PolyBot 'bash -s' < install_aux_7.sh
 set -u -o pipefail
@@ -25,24 +26,52 @@ if [ -e $L ]; then
   mv $L $L.failed_$ts || { echo "STOP: cannot move the failed run's records aside" >&2; exit 1; }
 fi
 mkdir -p -m 700 $L || exit 1
-restore() {                                     # put back what this run replaced (records stay in $L)
-  local ok=1
-  if [ "$stage" = prod ] || [ "$stage" = start ]; then
-    if systemctl cat $AUX >/dev/null 2>&1; then
+# Each production change is: back the target up (copied to a temporary name, compared byte for byte with the
+# target, then renamed to <name>.before; or <name>.absent when there was no target), append the name to $L/mutated,
+# then change the target.  restore() undoes only the names in $L/mutated, newest first, and only from a valid backup.
+target() {
+  case $1 in watch) echo $W;; sync) echo $G;; bincont) echo $Q/bin_continuity.py;;
+    conthourly) echo $Q/continuity_hourly.sh;; unit) echo /etc/systemd/system/$AUX;; esac
+}
+backup() {                                      # $1 = name
+  if [ $1 = crontab ]; then
+    crontab -l > $L/crontab.tmp && crontab -l | cmp -s - $L/crontab.tmp && mv $L/crontab.tmp $L/crontab.before
+    return
+  fi
+  local t; t=$(target $1)
+  if sudo test -e $t; then
+    sudo cp -p $t $L/$1.tmp && sudo cmp -s $t $L/$1.tmp && sudo mv $L/$1.tmp $L/$1.before
+  else
+    touch $L/$1.absent
+  fi
+}
+change() {                                      # $1 = name: back up, record, then the caller changes the target
+  backup $1 || die "backup of $1"
+  echo $1 >> $L/mutated || die "record of $1"
+}
+restore() {                                     # put back what this run changed (records stay in $L)
+  local ok=1 n t
+  if [ -e $L/mutated ]; then
+    if grep -qx unit $L/mutated && systemctl cat $AUX > /dev/null 2>&1; then
       sudo systemctl disable --now $AUX >> $L/restore.txt 2>&1 || ok=0
-      sudo mv /etc/systemd/system/$AUX $L/$AUX.removed && sudo systemctl daemon-reload || ok=0
     fi
-    [ ! -e $L/rv4prod_watch.py.before ] || sudo install -m 644 -o root -g root $L/rv4prod_watch.py.before $W || ok=0
-    [ ! -e $L/sync_rv4raw.sh.before ] || { install -m "$(stat -c %a $L/sync_rv4raw.sh.before)" \
-      $L/sync_rv4raw.sh.before $G.new && mv $G.new $G; } || ok=0
-    [ ! -e $L/crontab.before ] || crontab $L/crontab.before || ok=0
+    for n in $(tac $L/mutated); do
+      if [ $n = crontab ]; then
+        [ -e $L/crontab.before ] && crontab $L/crontab.before || ok=0
+        continue
+      fi
+      t=$(target $n)
+      if [ -e $L/$n.before ]; then sudo cp -p $L/$n.before $t.restore && sudo mv -f $t.restore $t || ok=0
+      elif [ -e $L/$n.absent ]; then ! sudo test -e $t || sudo mv $t $L/$n.added_by_run || ok=0
+      else ok=0; fi
+    done
+    if grep -qx unit $L/mutated; then sudo systemctl daemon-reload || ok=0; fi
   fi
   [ $ok = 1 ] && date -u +%FT%TZ > $L/restored.ok
 }
 die() {
   echo "STOP ($stage): $*" >&2; echo "$stage: $*" >> $L/stopped.txt
-  if [ "$stage" = checks ]; then date -u +%FT%TZ > $L/restored.ok                     # nothing was changed
-  else restore || true; fi
+  restore || true
   [ -e $L/restored.ok ] && echo "restored; a rerun may follow" >&2 || echo "RESTORE INCOMPLETE: see $L" >&2
   exit 1
 }
@@ -73,16 +102,14 @@ else
     && [ "$(wc -l < $A.new/SHA256SUMS)" = "18" ] || die "rv4_7 pins (copy left in $A.new)"
   mv $A.new $A || die "rv4_7 rename"
 fi
-# --- production files (keeping the replaced ones)
+# --- production files (each backed up and recorded before it is changed)
 stage=prod
-sudo cp -p $W $L/rv4prod_watch.py.before && cp -p $G $L/sync_rv4raw.sh.before && crontab -l > $L/crontab.before \
-  || die "backups"
-sudo install -m 644 -o root -g root $I/production/rv4prod_watch.py $W || die "watchdog"
-install -m "$(stat -c %a $G)" $I/production/sync_rv4raw.sh $G.new && mv $G.new $G || die "sync script"
-install -m 644 $I/production/bin_continuity.py $Q/bin_continuity.py && install -m 755 $I/production/continuity_hourly.sh \
-  $Q/continuity_hourly.sh || die "continuity tools"
-sudo install -m 644 -o root -g root $I/production/$AUX /etc/systemd/system/$AUX && sudo systemctl daemon-reload \
-  || die "aux unit"
+change watch; sudo install -m 644 -o root -g root $I/production/rv4prod_watch.py $W || die "watchdog"
+change sync; install -m "$(stat -c %a $G)" $I/production/sync_rv4raw.sh $G.new && mv $G.new $G || die "sync script"
+change bincont; install -m 644 $I/production/bin_continuity.py $Q/bin_continuity.py || die "bin_continuity"
+change conthourly; install -m 755 $I/production/continuity_hourly.sh $Q/continuity_hourly.sh || die "continuity_hourly"
+change unit; sudo install -m 644 -o root -g root $I/production/$AUX /etc/systemd/system/$AUX \
+  && sudo systemctl daemon-reload || die "aux unit"
 # --- start aux
 stage=start
 sudo systemctl enable --now $AUX || die "aux start"
@@ -106,7 +133,7 @@ ok = out["sources_match"] and all(out["sources_match"].values()) and out["aux_so
 sys.exit(0 if ok else 1)
 PY
 # --- hourly continuity (cron, ubuntu); never twice
-(crontab -l | grep -vxF "$CRON"; echo "$CRON") | crontab - || die "cron"
+change crontab; (crontab -l | grep -vxF "$CRON"; echo "$CRON") | crontab - || die "cron"
 [ "$(systemctl show $U -p InvocationID --value)" = "$main_inv" ] || die "the main recorder's invocation changed (INCIDENT)"
 date -u +%FT%TZ > $L/done
 echo "aux running: session $(basename $sess); main recorder untouched; records in $L"

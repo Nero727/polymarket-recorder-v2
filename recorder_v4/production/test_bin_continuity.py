@@ -168,3 +168,42 @@ def test_duplicates_are_counted(tmp_path):
     s, out = run(tmp_path)
     sec = report(out)["namespaces"]["second"]
     assert sec["duplicates"] == 1 and sec["messages"] == 361 and sec["complete"]
+
+
+def test_an_initial_not_ready_hour_keeps_the_cursor(tmp_path):
+    for ns in ("second", "dev"):
+        capture(tmp_path / "raw", ns, IDS)
+    part = tmp_path / "raw" / "second" / "session_S" / f"spot_S_{bc.hour_add(HOUR, 1)}_000.jsonl.part"
+    write(tmp_path / "raw", "second", bc.hour_add(HOUR, 1), 0, [], part=True)
+    s, out = run(tmp_path)                                             # no state: the cursor starts at --until
+    assert s["not_ready"]["hour"] == HOUR and json.loads((out / "state.json").read_text())["next"] == HOUR
+    part.unlink()                                                     # the chunk was finalised meanwhile
+    s, out = run(tmp_path, until=bc.hour_add(HOUR, 1))
+    assert [p["hour"] for p in s["processed"]] == [HOUR, bc.hour_add(HOUR, 1)] and s["ok"]
+
+
+def test_an_hour_published_before_an_interruption_is_recovered_not_rewritten(tmp_path):
+    for ns in ("second", "dev"):
+        capture(tmp_path / "raw", ns, [i for i in IDS if not 1100 <= i <= 1104])
+    s, out = run(tmp_path, venue=Venue(fail_pages=True))
+    published = (out / f"continuity_{HOUR}.json").read_bytes()
+    (out / "state.json").write_text(json.dumps({"next": HOUR, "open": []}))   # interrupted before the checkpoint
+    s, _ = run(tmp_path, venue=Venue(fail_pages=True))
+    st = json.loads((out / "state.json").read_text())
+    assert s["processed"] == [{"hour": HOUR, "status": "GAPS", "recovered": True, "second": 5, "dev": 5}]
+    assert (out / f"continuity_{HOUR}.json").read_bytes() == published
+    assert st["next"] == bc.hour_add(HOUR, 1) and [o["range"] for o in st["open"]] == [[1100, 1104]]
+
+
+def test_evidence_is_never_overwritten(tmp_path):
+    p = tmp_path / "x.json"
+    bc.durable_write(p, b"first", overwrite=False)
+    try:
+        bc.durable_write(p, b"second", overwrite=False)
+        raise AssertionError("overwrote")
+    except FileExistsError:
+        pass
+    assert p.read_bytes() == b"first" and [f.name for f in tmp_path.iterdir()] == ["x.json"]
+    bc.durable_write(tmp_path / "state.json", b"a", overwrite=True)
+    bc.durable_write(tmp_path / "state.json", b"b", overwrite=True)
+    assert (tmp_path / "state.json").read_bytes() == b"b"
