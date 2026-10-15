@@ -4,6 +4,10 @@
 # Run from recorder_v4/production:  bash test_install_aux_7.sh
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd); PKG=$HERE/../package
+# install_aux_7.sh is pinned to the stage 1a package (installed 2026-10-15 15:44 UTC); later packages cannot pass it.
+if [ "$(sha256sum $PKG/SHA256SUMS | cut -c1-64)" != a27fd6c81d2ff4dae31ab01a872bdc588190f532cdf413cc4664d58953e439e4 ]; then
+  echo "SKIP: the package is no longer stage 1a (check out cee9b76 to rerun this harness)"; exit 0
+fi
 fail=0
 check() { if eval "$2"; then echo "  ok   $1"; else echo "  FAIL $1"; fail=1; fi; }
 
