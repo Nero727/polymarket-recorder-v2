@@ -5,7 +5,7 @@ The restore test never infers completeness from the files that survive. Two anch
 local chunks before any local deletion and stored on Drive:
 - **Closed session:** the recorder's final `session_manifest.json` (state snapshot on Drive) gives `final_sink_status`:
   per-stream line counts (`accounting.<stream>.out`, all `closes`), the total ordinals issued (`ordinal`) and
-  `chunks_finalised`. Example, session 1791733632_b24e1484 (dev, 2026-10-12 23:00 to 2026-10-15 13:17): book 159,683,
+  `chunks_finalised`. Example, session 1791733632_b24e1484 (dev, 2026-10-11 15:47 to 2026-10-15 13:17 UTC): book 159,683,
   ctrl 11,841, meta 20,247, outcome 3,120, pm 131,005,037, ref 665,398, spot 56,096,723 = 187,962,049 = `ordinal`.
   A closed-session restore passes only if exactly `chunks_finalised` chunks are restored, every stream's restored line
   count equals its `out`, and every ordinal of the session occurs exactly once (a bitmap over the ordinal range; a
@@ -63,3 +63,33 @@ pause at the aux disk guard: future backup coverage is lost, records already per
 
 ## Question for Astra (#127r1)
 Do R1–R6 close? Approve this revision for building?
+
+## 5. Implementation notes (built for code review; where the build interprets or departs from sections 1-4)
+- **Scratch budget 400 MB, not 1 GB.** Chunks are at most ~28 MB and a reference pair's witnesses ~80 MB (three, measured
+  on the box); free space is ~11 GB against the aux guard's 6 GB.  Admission at RESERVE_B + HEADROOM_B + 400 MB = 6.9 GB,
+  kill below 6.5 GB, so a restore never takes the box below the aux guard.  Deadline TOTAL_MAX_S = 5 h.
+- **Boundaries.** A closed session that began before the first seal (b24e1484) has no previous seal and does not start
+  at ordinal 1: its day start is labelled `closed_session_anchor`, and a day pass with such a label counts only together
+  with that session's closed-session restore (the result lists them in `closed_session_dependencies`).  An open session
+  without the next day's seal is aborted before any chunk download (its end boundary needs that seal); so the 2026-10-15
+  day restore runs after the 2026-10-17 00:35 sync.  A lost tail ordinal of a day cannot be seen inside that day; the
+  next seal's adjacency catches it.
+- **Seal statuses** complete / incomplete / `empty` (a namespace with no session in the day; the day restore accepts it).
+  The sync seals every unsealed past day (catch-up, at most 7) before its local cleanup; if sealing or the seal upload
+  fails, that namespace's cleanup is skipped for the run.
+- **Scope of the day check.** Unsealed chunks of the day are looked for in the sealed sessions' Drive directories; a
+  session absent from the seal altogether is not discovered by the restore (the seal reads every local session
+  directory).
+- **Anchor of b24e1484.** Its manifest says `clean: false` because the Binance-trade producer did not stop within its
+  timeout (`"stop BIN_TRADE": false` in the stop log); the sink itself closed with every stream's accounting closing,
+  written = received, and no record rejected after close.  The final sink status is used as the anchor; the result
+  records `clean` and the cleanup errors.
+- **Per-line read.** Session, stream and ordinal are read from the envelope prefix (the first `,"s":"` and `,"o":` are the
+  envelope's: JSON strings escape `"`), cross-checked by a full JSON parse of each chunk's first line and every
+  100,000th; integrity of every byte comes from raw_sha256.
+- **Supervisor and canary.** `pmb_stage3.supervise` is the former `supervise_rebuild` with the worker, names and limits
+  as parameters (stage 3 behaviour unchanged).  `pmb_stage3.py prune --canary <session dir>/<pmb gz> --delete` deletes
+  that one chunk by the reference-pair rule (1)-(4) without the enable flag, touches nothing else, and exits 1 unless
+  exactly that chunk was (or in a dry run would be) deleted; the re-check is `restore_test.sh chunk:<ns>/<dir>/<gz>`.
+- **Coverage labels** (`pm_chain_coverage.py`) are written once per day by the hourly chain job, only when none of the
+  day's sampled windows is pending; unchecked windows are labelled not sampled, before the check started, or no result.

@@ -1,0 +1,98 @@
+"""pm_chain_coverage.py -- the chain check's coverage labels for one UTC day (DESIGN_RESTORE.md revision 1, section 3;
+QMS #127r1).
+
+Reads only the chain check's own outputs (pm_chain_<wts>.json and state.json in its output directory) and writes
+pm_chain_coverage_<YYYYMMDD>.json there, once (temporary file, fsync, hard link), and only when none of the day's
+sampled windows is still pending: every 15-minute window of the day, checked or not; per checked window its outcome per
+source (main, backup, union), core groups, certain misses and undecided buckets; per unchecked window its reason
+(not sampled, before the chain check started, or no result).  Totals per source count the windows by outcome and sum
+core groups and certain misses over the decided windows (MISSING or NO_CERTAIN_MISS) only.  Certain-miss counts are
+lower bounds within the checked windows only; no rate is stated for unsampled windows, the day or the market.
+
+Usage: pm_chain_coverage.py OUT_DIR (YYYYMMDD | --yesterday)
+Exit 0 = written or already present; 3 = not final yet (a sampled window is pending); 1 = error.
+"""
+from __future__ import annotations
+
+import calendar
+import json
+import re
+import sys
+import time
+from pathlib import Path
+from typing import Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import pm_chain_check as C  # noqa: E402
+
+SOURCES = ("main", "backup", "union")
+FIELDS = ("outcome", "reasons", "core_groups", "missing_certain_groups", "missing_certain_buckets",
+          "notified_undecided_buckets", "boundary_groups", "ws_only")
+NOTE = ("Certain-miss counts are lower bounds within the checked windows only; no rate is stated for unsampled "
+        "windows, the day or the market.  NO_CERTAIN_MISS is not a completeness certificate (QMS #122r2).")
+
+
+def coverage(out_dir: str, day: str) -> Optional[dict]:
+    """The day's labels, or None while a sampled window of the day is still pending."""
+    out = Path(out_dir)
+    try:
+        state = json.loads((out / "state.json").read_text())
+    except (OSError, ValueError):
+        state = {}
+    pending = {int(w) for w in state.get("pending", {})}
+    results = {}
+    for p in out.glob("pm_chain_*.json"):
+        m = re.fullmatch(r"pm_chain_(\d+)\.json", p.name)
+        if m:
+            results[int(m.group(1))] = p
+    known = sorted(set(results) | pending)
+    d0 = calendar.timegm(time.strptime(day, "%Y%m%d"))
+    wins, totals = [], {s: {"windows": {}, "core_groups_decided": 0, "missing_certain_groups": 0} for s in SOURCES}
+    for k in range(96):
+        wts = d0 + k * C.WINDOW_S
+        sampled = wts in C.windows_of_hour(wts - wts % 3600, False)
+        rec = {"window_ts": wts, "utc": time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(wts)), "sampled": sampled}
+        if wts in results:
+            r = json.loads(results[wts].read_text())
+            rec["checked"] = True
+            rec["sources"] = {s: {f: o.get(f) for f in FIELDS if f in o} for s, o in r.get("outcome", {}).items()}
+            for s, o in rec["sources"].items():
+                t = totals.setdefault(s, {"windows": {}, "core_groups_decided": 0, "missing_certain_groups": 0})
+                t["windows"][o.get("outcome")] = t["windows"].get(o.get("outcome"), 0) + 1
+                if o.get("outcome") in ("MISSING", "NO_CERTAIN_MISS"):
+                    t["core_groups_decided"] += o.get("core_groups") or 0
+                    t["missing_certain_groups"] += o.get("missing_certain_groups") or 0
+        elif wts in pending:
+            return None
+        else:
+            rec["checked"] = False
+            rec["reason"] = ("not sampled (one window per hour)" if not sampled else
+                             "before the chain check started" if not known or wts < known[0] else "no result")
+        wins.append(rec)
+    return {"tool": "pm_chain_coverage.py", "day": day, "made_at": time.time(), "note": NOTE,
+            "windows_checked": sum(w["checked"] for w in wins), "windows": wins, "totals": totals}
+
+
+def write(out_dir: str, day: str) -> str:
+    p = Path(out_dir) / f"pm_chain_coverage_{day}.json"
+    if p.exists():
+        return "exists"
+    res = coverage(out_dir, day)
+    if res is None:
+        return "pending"
+    C.durable_write(p, json.dumps(res, indent=1).encode(), overwrite=False)
+    return "written"
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        print(__doc__)
+        sys.exit(1)
+    d = sys.argv[2] if sys.argv[2] != "--yesterday" else time.strftime("%Y%m%d", time.gmtime(time.time() - 86400))
+    try:
+        st = write(sys.argv[1], d)
+    except Exception as e:  # noqa: BLE001
+        print(f"pm_chain_coverage {d}: ERROR {type(e).__name__}: {e}")
+        sys.exit(1)
+    print(f"pm_chain_coverage {d}: {st}")
+    sys.exit(3 if st == "pending" else 0)

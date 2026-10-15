@@ -249,13 +249,13 @@ def remote_rebuild_worker(scratch: Path, result_path: Path, invocation: str, sec
 RESULTS = ("pass", "failed", "aborted", "no_candidate")
 
 
-def scope_launcher(unit: str, argv: list) -> subprocess.Popen:
-    """The worker in a transient systemd scope: 250 MB, half a core, and RuntimeMaxSec as systemd's own lifetime
-    backstop (it ends the scope even if this supervisor is gone)."""
+def scope_launcher(unit: str, argv: list, script: Optional[str] = None, runtime_s: float = TOTAL_MAX_S) -> subprocess.Popen:
+    """The worker (this file, or `script`) in a transient systemd scope: 250 MB, half a core, and RuntimeMaxSec
+    (runtime_s + 60) as systemd's own lifetime backstop (it ends the scope even if the supervisor is gone)."""
     return subprocess.Popen(["sudo", "-n", "systemd-run", "--quiet", "--scope", "--unit", unit, "-p", "MemoryMax=250M",
-                             "-p", "MemorySwapMax=0", "-p", "CPUQuota=50%", "-p", f"RuntimeMaxSec={int(TOTAL_MAX_S) + 60}",
+                             "-p", "MemorySwapMax=0", "-p", "CPUQuota=50%", "-p", f"RuntimeMaxSec={int(runtime_s) + 60}",
                              "sudo", "-n", "-u", "ubuntu", "nice", "-n", "19", "ionice", "-c3", sys.executable, "-I",
-                             str(Path(__file__).resolve())] + argv)
+                             script or str(Path(__file__).resolve())] + argv)
 
 
 def scope_kill(unit: str, proc: subprocess.Popen) -> bool:
@@ -310,31 +310,44 @@ def supervise_rebuild(out_dir: str, second_md5_file: str, dev_md5_file: str, rem
                       launcher: Callable = scope_launcher, kill: Callable = scope_kill, alive: Callable = scope_alive,
                       reset: Callable = scope_reset, free: Callable[[Path], int] = lambda p: shutil.disk_usage(p).free,
                       poll_s: float = 2.0, total_max_s: float = TOTAL_MAX_S, escalate_s: float = 60.0) -> tuple[dict, Path]:
-    """QMS #125 S3-R1 (#125r1): runs OUTSIDE the capped worker.  Bounds, in layers: rclone's hard --max-transfer
-    cutoffs (the worker's copies together stay within the declared bytes, at most SCRATCH_MAX_B); systemd's
-    RuntimeMaxSec on the worker's scope; and this supervisor, which admits the run with free >= reserve + headroom +
-    SCRATCH_MAX_B and every poll_s checks the disk reserve, the scratch size and its own deadline (polling detects, it
-    is not a quota).  On a breach, on any error of its own, or when the worker ends, it confirms the scope empty (kill,
-    re-kill until escalate_s, see terminate()).  Only a confirmed-empty scope lets it remove the scratch; otherwise
-    the scratch is kept and reported.  The handled paths end in one try/finally that publishes one result for this
-    invocation under a unique name (pass only when the worker's own result for this invocation says pass and nothing
-    else went wrong); if publishing itself fails, the exception propagates and no result path is printed, so the
-    prune stays blocked.  Returns (result, path)."""
+    """The supervised remote rebuild (QMS #125 S3-R1, #125r1): supervise() with the remote-rebuild worker."""
+    def argv(inv: str, scratch: Path, wres: Path) -> list:
+        return ["remote-rebuild-worker", "--scratch", str(scratch), "--result", str(wres), "--invocation", inv,
+                "--drive-md5-second", second_md5_file, "--drive-md5-dev", dev_md5_file, "--remote", remote]
+    return supervise(out_dir, argv, "remote_rebuild", "pmb-rebuild", launcher=launcher, kill=kill, alive=alive,
+                     reset=reset, free=free, poll_s=poll_s, total_max_s=total_max_s, escalate_s=escalate_s)
+
+
+def supervise(out_dir: str, worker_argv: Callable[[str, Path, Path], list], file_prefix: str, unit_prefix: str,
+              launcher: Callable = scope_launcher, kill: Callable = scope_kill, alive: Callable = scope_alive,
+              reset: Callable = scope_reset, free: Callable[[Path], int] = lambda p: shutil.disk_usage(p).free,
+              poll_s: float = 2.0, total_max_s: float = TOTAL_MAX_S, escalate_s: float = 60.0,
+              scratch_max_b: Optional[int] = None, results: tuple = RESULTS) -> tuple[dict, Path]:
+    """QMS #125 S3-R1 (#125r1); also the restore test's supervisor (QMS #127r1 R5).  Runs OUTSIDE the capped worker
+    (worker_argv(invocation, scratch, worker result) gives its arguments).  Bounds, in layers: rclone's hard
+    --max-transfer cutoffs (the worker's copies together stay within its declared bytes, at most scratch_max_b);
+    systemd's RuntimeMaxSec on the worker's scope; and this supervisor, which admits the run with free >= reserve +
+    headroom + scratch_max_b and every poll_s checks the disk reserve, the scratch size and its own deadline (polling
+    detects, it is not a quota).  On a breach, on any error of its own, or when the worker ends, it confirms the scope
+    empty (kill, re-kill until escalate_s, see terminate()).  Only a confirmed-empty scope lets it remove the scratch;
+    otherwise the scratch is kept and reported.  The handled paths end in one try/finally that publishes one result
+    for this invocation under a unique name OUT/<file_prefix>_<invocation>.json (the worker's own result only when it
+    names this invocation, its result is one of `results` and nothing else went wrong); if publishing itself fails,
+    the exception propagates and no result path is printed, so the prune stays blocked.  Returns (result, path)."""
+    scratch_max_b = SCRATCH_MAX_B if scratch_max_b is None else scratch_max_b
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     inv = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + f"_{os.getpid()}_{secrets.token_hex(4)}"
     scratch, wres = out / f".scratch_{inv}", out / f".worker_{inv}.json"
-    final = out / f"remote_rebuild_{inv}.json"
-    unit = f"pmb-rebuild-{inv.replace('_', '-')}"
+    final = out / f"{file_prefix}_{inv}.json"
+    unit = f"{unit_prefix}-{inv.replace('_', '-')}"
     res, errors, proc, empty = None, [], None, True
     try:
-        if free(out) < RESERVE_B + HEADROOM_B + SCRATCH_MAX_B:
+        if free(out) < RESERVE_B + HEADROOM_B + scratch_max_b:
             res = {"result": "aborted", "why": "free space below reserve + headroom + the scratch limit"}
         else:
             scratch.mkdir()
-            proc = launcher(unit, ["remote-rebuild-worker", "--scratch", str(scratch), "--result", str(wres),
-                                   "--invocation", inv, "--drive-md5-second", second_md5_file,
-                                   "--drive-md5-dev", dev_md5_file, "--remote", remote])
+            proc = launcher(unit, worker_argv(inv, scratch, wres))
             empty = False
             deadline = time.monotonic() + total_max_s
             breach = None
@@ -343,8 +356,8 @@ def supervise_rebuild(out_dir: str, second_md5_file: str, dev_md5_file: str, rem
                     breach = "external deadline"
                 elif free(out) < RESERVE_B + HEADROOM_B:
                     breach = "free space below the reserve"
-                elif dir_bytes(scratch) > SCRATCH_MAX_B:
-                    breach = "scratch above SCRATCH_MAX_B"
+                elif dir_bytes(scratch) > scratch_max_b:
+                    breach = "scratch above its limit"
                 else:
                     time.sleep(poll_s)
             if breach:
@@ -354,7 +367,7 @@ def supervise_rebuild(out_dir: str, second_md5_file: str, dev_md5_file: str, rem
                     w = json.loads(wres.read_text())
                 except (OSError, ValueError):
                     w = None
-                ok = isinstance(w, dict) and w.get("invocation") == inv and w.get("result") in RESULTS
+                ok = isinstance(w, dict) and w.get("invocation") == inv and w.get("result") in results
                 res = w if ok else {"result": "aborted", "why": f"worker ended (exit {proc.returncode}) without a "
                                                                   "valid result for this invocation"}
     except BaseException as e:  # noqa: BLE001 - every failure of the supervisor itself ends in a published abort
@@ -441,14 +454,17 @@ class Ledger:
 
 
 def prune(ns_dir: str, second_md5_file: str, dev_md5_file: str, rebuild_result: Optional[str], ledger_path: str,
-          delete: bool = False, now: Optional[float] = None, emit: Callable[[str], None] = print) -> dict:
+          delete: bool = False, now: Optional[float] = None, emit: Callable[[str], None] = print,
+          canary: Optional[str] = None) -> dict:
+    """canary (QMS #127r1 R6 step 3): only the full chunk `<session dir>/<pmb gz>` is considered, only by the reference
+    pair rule (1)-(4), and nothing else (no fallback, no reference-pair cleanup) is touched."""
     now = time.time() if now is None else now
     ns = Path(ns_dir)
     second, dev = read_md5_list(second_md5_file), read_md5_list(dev_md5_file)
     led = Ledger(Path(ledger_path))
     intents = {e["file"] for e in led.entries() if e.get("action") == "intent_delete"}
     summary = {"deleted": 0, "would_delete": 0, "kept": 0, "fallback_deleted": 0, "refs_deleted": 0,
-               "dry_run": not delete}
+               "dry_run": not delete, **({"canary": canary, "canary_found": False} if canary else {})}
     lr = current_rebuild(rebuild_result, now)                   # THIS run's supervised result only (QMS #125)
     rebuild_ok = (bool(lr) and lr.get("result") == "pass"
                   and now - float(lr.get("supervised_at", 0)) <= REBUILD_CURRENT_S)
@@ -476,6 +492,10 @@ def prune(ns_dir: str, second_md5_file: str, dev_md5_file: str, rebuild_result: 
                 continue
             stem = n[:-len(".manifest.json")]
             gz = stem + ".jsonl.gz"
+            if canary is not None and f"{sd.name}/{gz}" != canary:
+                continue
+            if canary is not None:
+                summary["canary_found"] = True
             try:
                 m = json.load(open(sd / n))
             except (OSError, ValueError):
@@ -507,7 +527,7 @@ def prune(ns_dir: str, second_md5_file: str, dev_md5_file: str, rebuild_result: 
                     emit(json.dumps({"keep": f"{sd.name}/{gz}", "drive_refs": c2, "drive_witnesses": c3,
                                      "remote_rebuild_ok": rebuild_ok}))
                     summary["kept"] += 1
-            elif age >= RETAIN_S + FALLBACK_AFTER_S and on_drive(sd, gz) and on_drive(sd, n):
+            elif canary is None and age >= RETAIN_S + FALLBACK_AFTER_S and on_drive(sd, gz) and on_drive(sd, n):
                 if remove(sd, gz, "fallback: the full chunk is on Drive", {"gz_sha256": m.get("gz_sha256")}):
                     remove(sd, n, "fallback: its manifest is on Drive", {})
                     summary["fallback_deleted"] += 1
@@ -515,6 +535,8 @@ def prune(ns_dir: str, second_md5_file: str, dev_md5_file: str, rebuild_result: 
                     summary["would_delete"] += 1
             else:
                 summary["kept"] += 1
+        if canary is not None:
+            continue
         names = set(os.listdir(sd))
         for n in sorted(names):                                # local reference pairs whose source is gone
             if not n.endswith(".ref.manifest.json"):
@@ -547,6 +569,7 @@ if __name__ == "__main__":
     ap.add_argument("--ledger")
     ap.add_argument("--delete", action="store_true")
     ap.add_argument("--enable-flag")
+    ap.add_argument("--canary", help="<session dir>/<pmb gz>: delete only this full chunk (by hand; no enable flag)")
     a = ap.parse_args()
     if a.cmd == "uploads":
         print("\n".join(uploads(a.ns_dir)))
@@ -560,9 +583,10 @@ if __name__ == "__main__":
         print(json.dumps({k: r.get(k) for k in ("invocation", "result", "pair", "why")}))
         print(path)                                           # last line: this run's result file
         sys.exit(0 if r["result"] in ("pass", "no_candidate") else 2)
-    if a.delete and not (a.enable_flag and Path(a.enable_flag).exists()):
-        print(json.dumps({"error": "--delete requires an existing --enable-flag file"}))
+    if a.delete and not a.canary and not (a.enable_flag and Path(a.enable_flag).exists()):
+        print(json.dumps({"error": "--delete requires an existing --enable-flag file (or --canary)"}))
         sys.exit(1)
-    s = prune(a.ns_dir, a.drive_md5_second, a.drive_md5_dev, a.rebuild_result, a.ledger, delete=a.delete)
+    s = prune(a.ns_dir, a.drive_md5_second, a.drive_md5_dev, a.rebuild_result, a.ledger, delete=a.delete,
+              canary=a.canary)
     print(json.dumps(s))
-    sys.exit(0)
+    sys.exit(1 if a.canary and not (s["canary_found"] and s["deleted"] + s["would_delete"] == 1) else 0)

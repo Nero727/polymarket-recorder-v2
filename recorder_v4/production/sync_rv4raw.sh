@@ -33,6 +33,7 @@ NAMESPACES=${NAMESPACES:-"dev second"}        # rev 7: the main recorder (dev) a
 LEGACY=/var/lib/polybot_recorder/raw_v4
 LEGACY_DEST="drive:Task 7 GM Data"
 RETAIN_MIN=${RETAIN_MIN:-1440}                       # keep the last 24 h on the box
+SEALS=/home/ubuntu/rv4_quality/seal                  # day seals, <namespace>/<YYYYMMDD>.json (QMS #127r1)
 DRYRUN=${DRYRUN:-0}
 fail() { echo "  FAILED: $*"; echo "[$(date -u +'%F %T UTC')] rv4raw sync ABORTED"; exit 1; }
 {
@@ -89,6 +90,18 @@ fail() { echo "  FAILED: $*"; echo "[$(date -u +'%F %T UTC')] rv4raw sync ABORTE
   rclone copy "$T/state" "$DEST/$NS/state/$day" --stats-one-line || fail "state snapshot upload exit $?"
   rclone check "$T/state" "$DEST/$NS/state/$day" --one-way > /dev/null 2>&1 || fail "state snapshot md5 check"
   echo "  state snapshots: $(ls "$T/state" | wc -l) file(s) -> $NS/state/$day (md5 verified)"
+  # --- day seals (DESIGN_RESTORE.md section 1; QMS #127r1): every unsealed past UTC day, from the local chunks, BEFORE
+  # the local cleanup below; uploaded with --immutable (a seal on Drive is never replaced) and md5-verified.  If sealing
+  # or its upload fails, this namespace's cleanup is skipped this run, so no chunk is deleted before its day is sealed;
+  # the next run catches up.  An incomplete seal is uploaded like any other; nothing relies on it.
+  if python3 -I /usr/local/lib/rv4prod/rv4_seal.py "$SRC" "$NS" "$SEALS" --catch-up > "$T/seal.out" 2>&1 \
+     && rclone copy "$SEALS/$NS" "$DEST/$NS/seal" --immutable -q \
+     && rclone check "$SEALS/$NS" "$DEST/$NS/seal" --one-way > /dev/null 2>&1; then
+    echo "  seals: $(cut -c1-300 "$T/seal.out" | tr '\n' ' ')"
+  else
+    echo "  SEAL FAILED, local cleanup of $NS skipped this run: $(cut -c1-300 "$T/seal.out" | tr '\n' ' ')"
+    kept=$((kept+1)); continue
+  fi
   # --- local cleanup: delete only what Drive holds byte-identically (md5), keep the last RETAIN_MIN minutes.
   # QMS #110: only ORDINARY finished chunk pairs are pruned -- X.jsonl.gz together with X.manifest.json, where the
   # manifest says status=complete and part_kept=false, its gz is X.jsonl.gz, and no X.jsonl.part and no X.recovered.*

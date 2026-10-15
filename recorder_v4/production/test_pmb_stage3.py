@@ -102,6 +102,24 @@ def test_a_verified_chunk_is_deleted_with_the_ledger_intent_written_first(tmp_pa
     assert s["refs_deleted"] == 1 and not ref.exists()
 
 
+def test_the_canary_deletes_only_the_named_chunk_and_touches_nothing_else(tmp_path):
+    root, src, drive, sec, dev = world(tmp_path)
+    rel = f"{src.parent.name}/{src.name}"
+    out = []
+    s = S.prune(str(root / "second"), str(sec), str(dev), str(rebuild_result(tmp_path)), str(tmp_path / "ledger.jsonl"),
+                delete=True, now=NOW, emit=out.append, canary=rel.replace("_001.", "_002."))
+    assert s["canary_found"] is False and s["deleted"] == 0 and src.exists()        # another name: nothing
+    import os
+    for p in src.parent.glob("*.ref.*"):
+        os.utime(p, (NOW - 25 * 3600, NOW - 25 * 3600))              # a normal prune would also remove the pair now
+    s = S.prune(str(root / "second"), str(sec), str(dev), str(rebuild_result(tmp_path)), str(tmp_path / "ledger.jsonl"),
+                delete=True, now=NOW, emit=out.append, canary=rel)
+    assert s["canary_found"] is True and s["deleted"] == 1 and not src.exists()
+    led = [json.loads(x)["action"] for x in (tmp_path / "ledger.jsonl").read_text().splitlines()]
+    assert led == ["intent_delete", "deleted", "intent_delete", "deleted"]
+    assert src.with_name(src.name.replace(".jsonl.gz", ".ref.gz")).exists()          # no reference-pair cleanup
+
+
 def test_dry_run_deletes_nothing(tmp_path):
     root, src, drive, sec, dev = world(tmp_path)
     s, rows = do_prune(tmp_path, root, sec, dev, rebuild_result(tmp_path), delete=False)

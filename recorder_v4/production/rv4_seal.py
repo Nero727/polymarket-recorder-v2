@@ -18,9 +18,14 @@ an incomplete seal:
     manifest instead (the restore test checks its whole accounting, per stream, against it);
   - end: when a closed session's last chunk is in the day, last equals its final `ordinal`; otherwise the day's last
     ordinal is checked by the next seal's adjacency (a lost tail ordinal is invisible inside its own day).
-Output: SEAL_DIR/<namespace>/<day>.json written once (temporary file, fsync, hard link); exit 0 when complete.
+Output: SEAL_DIR/<namespace>/<day>.json written once (temporary file, fsync, hard link); status complete, incomplete
+(with reasons) or empty (no session has a chunk in the day).
 
-Usage: rv4_seal.py RAW_ROOT NAMESPACE YYYYMMDD SEAL_DIR
+Usage: rv4_seal.py RAW_ROOT NAMESPACE SEAL_DIR (--day YYYYMMDD | --catch-up)
+  --catch-up (the nightly sync, before its local cleanup): every UTC day after the newest existing seal through
+  yesterday, oldest first (each day's adjacency reads the previous seal), at most CATCH_UP_DAYS; yesterday only when no
+  seal exists yet.  Exit 0 when every one of those days has its seal file afterwards (complete, incomplete or empty),
+  1 otherwise.
 """
 from __future__ import annotations
 
@@ -30,9 +35,10 @@ import os
 import re
 import sys
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+CATCH_UP_DAYS = 7
 CHUNK_RE = re.compile(r"^(?P<stream>[a-z]+)_(?P<session>.+)_(?P<hour>\d{10})_(?P<part>\d{3})\.(?P<kind>jsonl\.gz|manifest\.json|jsonl\.part)$")
 
 
@@ -130,8 +136,8 @@ def seal(raw: str, ns: str, day: str, seal_dir: str) -> dict:
     res = {"tool": "rv4_seal.py", "tool_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
            "namespace": ns, "day": day, "sealed_at": time.time(), "previous_seal": prev_day if prev else None,
            "sessions": sessions,
-           "status": "complete" if sessions and all(s["status"] == "complete" for s in sessions.values())
-           else "incomplete"}
+           "status": "empty" if not sessions else
+           "complete" if all(s["status"] == "complete" for s in sessions.values()) else "incomplete"}
     p = out / f"{day}.json"
     if p.exists():
         return {**res, "status": "exists", "path": str(p)}
@@ -144,8 +150,35 @@ def seal(raw: str, ns: str, day: str, seal_dir: str) -> dict:
     return {**res, "path": str(p)}
 
 
+def catch_up_days(seal_ns_dir: Path, now: float) -> list:
+    yesterday = datetime.fromtimestamp(now, timezone.utc).date() - timedelta(days=1)
+    names = os.listdir(seal_ns_dir) if seal_ns_dir.is_dir() else []
+    have = sorted(n[:-5] for n in names if re.fullmatch(r"\d{8}\.json", n))
+    start = datetime.strptime(have[-1], "%Y%m%d").date() + timedelta(days=1) if have else yesterday
+    start = max(start, yesterday - timedelta(days=CATCH_UP_DAYS - 1))
+    return [(start + timedelta(days=i)).strftime("%Y%m%d") for i in range((yesterday - start).days + 1)]
+
+
 if __name__ == "__main__":
-    r = seal(*sys.argv[1:5])
-    print(json.dumps({"status": r["status"], "path": r.get("path"),
-                      "sessions": {k: (v["status"], v.get("reasons", [])[:3]) for k, v in r["sessions"].items()}}))
-    sys.exit(0 if r["status"] in ("complete", "exists") else 2)
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("raw")
+    ap.add_argument("ns")
+    ap.add_argument("seal_dir")
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--day")
+    g.add_argument("--catch-up", action="store_true")
+    a = ap.parse_args()
+    days = [a.day] if a.day else catch_up_days(Path(a.seal_dir) / a.ns, time.time())
+    ok = True
+    for d in days:
+        try:
+            r = seal(a.raw, a.ns, d, a.seal_dir)
+        except Exception as e:  # noqa: BLE001 - reported; the sync skips its cleanup
+            print(json.dumps({"day": d, "error": f"{type(e).__name__}: {str(e)[:300]}"}))
+            ok = False
+            continue
+        print(json.dumps({"day": d, "status": r["status"], "path": r.get("path"),
+                          "sessions": {k: (v["status"], v.get("reasons", [])[:3]) for k, v in r["sessions"].items()}}))
+        ok = ok and Path(r["path"]).is_file()
+    sys.exit(0 if ok else 1)

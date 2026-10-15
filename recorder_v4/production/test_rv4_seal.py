@@ -99,6 +99,19 @@ def test_missing_lines_parts_gz_and_open_chunks_are_incomplete(tmp_path):
     assert any("open chunk" in x for x in R.seal(str(root), "dev", "20261015", str(root / "seal"))["sessions"]["S1"]["reasons"])
 
 
+def test_catch_up_seals_every_unsealed_day_through_yesterday_and_empty_days(tmp_path):
+    import calendar
+    now = calendar.timegm((2026, 10, 18, 0, 40, 0))
+    assert R.catch_up_days(tmp_path / "none", now) == ["20261017"]                  # no seal yet: yesterday only
+    (tmp_path / "s" / "dev").mkdir(parents=True)
+    (tmp_path / "s" / "dev" / "20261015.json").write_text("{}")
+    assert R.catch_up_days(tmp_path / "s" / "dev", now) == ["20261016", "20261017"]
+    (tmp_path / "s" / "dev" / "20261015.json").rename(tmp_path / "s" / "dev" / "20261001.json")
+    assert len(R.catch_up_days(tmp_path / "s" / "dev", now)) == R.CATCH_UP_DAYS
+    (tmp_path / "raw" / "second").mkdir(parents=True)
+    assert R.seal(str(tmp_path / "raw"), "second", "20261015", str(tmp_path / "seal"))["status"] == "empty"
+
+
 def test_a_closed_session_is_anchored_by_its_final_manifest(tmp_path):
     rows, last = interleaved("20261015", [12, 13], start=501)            # began on an earlier day
     session(tmp_path, "dev", "OLD", rows, final=last)
