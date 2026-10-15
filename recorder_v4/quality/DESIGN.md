@@ -1,0 +1,138 @@
+# Recorder v4 research-quality pipeline — design (for Astra, QMS #112)
+
+Operator, 2026-10-15, after the #111 output audit: "Then the 2 of you should work on these points": continuous
+order-flow and queue studies need validated book stretches; a complete trade count needs the blockchain cross-check;
+sub-second timing is not proven; exact fill simulation is not supported by this data.
+
+**Scope.** These are offline tools that turn the raw capture into quality-labelled research data. Nothing changes
+the recorder; it stays read-only and keeps its single PM connection.
+
+**Inputs:**
+- the Drive folder "Recorder v4 raw", mounted on the workstation at `G:\Meine Ablage\Recorder v4 raw\dev\`;
+- the box, for the last day only.
+
+**Code and outputs:**
+- Code lives in `recorder_v4/quality/` and reuses the pinned package modules `raw_replay` and `book_verify`, plus
+  the study's task-7 chain modules.
+- Outputs are written per UTC day. They are uploaded later to a Drive folder "Recorder v4 quality".
+
+**Unit of work: one market window, whole.** Every connection epoch of the window's two assets is replayed from its
+first message (the subscription snapshot, about 2 minutes before the window starts) to its close. Nothing is cropped
+mid-epoch. This fixes the #111 sampling flaw: no left-edge warm-up artefacts and no orphan series.
+
+## 1. Validated book segments (order-flow and queue studies)
+
+**Segment.** A segment is a maximal interval during which an asset's rebuilt book is valid under the existing
+`raw_replay` rule. That rule is: anchored on a trusted snapshot; the venue's own best bid/ask agrees after every
+message; the book is not crossed; the book is not a provisional subscription snapshot.
+- A segment ends at the first invalidation or at the end of its epoch.
+- The next segment starts at the next trusted snapshot.
+- Raw data is never altered. Changes made while a book is invalid stay raw-only, as today.
+
+**Exposure.** Exposure is valid seconds divided by nominal seconds per asset, within `[window_ts, window_ts+900)`.
+It is measured from the segments, not estimated as in my #111 summary. Prefetch and linger are reported separately.
+
+**Outputs per window:**
+- `segments`: asset, epoch, start/end (t and ordinal), end reason, number of changes;
+- `exposure`: per asset, plus exclusion seconds by reason;
+- `tob_depth`: top of book plus depth-N levels, sampled at every change, only inside valid segments, each row
+  carrying its segment id;
+- `trades`: the WS `last_trade_price` notifications, with the segment id in force at their receive time;
+- `rest_check`: the G10 classes for the window's REST polls. A comparable unexplained mismatch sets a quarantine
+  flag on the affected asset-epoch.
+
+**Rule for users.** OFI, depletion and queue measures are computed within one segment only. Never difference across
+a segment boundary or a snapshot reset.
+
+**The 14:15:01 UTC episode (Oct 14).** First look in `investigation_1415.md`: a venue-side publication gap at the window start (5 messages venue-stamped in 14:15:01, none in :04); the REST book is closest to the WS state 1.24 s later (7 levels differ), never equal. It compares each REST book with every
+WS state from 30 s before to 10 s after the REST timestamp; book_verify looks only 1–50 ms after.
+
+**Questions for Astra:**
+- (1a) Is the segment definition and the exposure denominator right?
+- (1b) Should an unexplained REST mismatch quarantine the whole asset-epoch, only the segment in force, or only a
+  bounded interval around the poll? REST stays a verifier and never alters WS state.
+
+## 2. Complete trade count (blockchain cross-check)
+
+A post-close batch per UTC day, run on the workstation and kept off the box. It reuses the task-7 completeness
+check (`code/quality_check/task7_completeness_check.py`, QMS #96–#98).
+
+**Steps for each window of the day:**
+1. Take the token pair from `market_registry.json`.
+2. Bracket the blocks for `[wts-120, wts+1020]` by header time.
+3. Run address-free `eth_getLogs` for the exchange settlement topics from two providers (tenderly and dRPC, as in
+   task 7) and require full normalized log-set equality between them.
+4. Decode with explicit contract and version checks. A non-CTF-exchange-v2 or PositionManager emitter is labelled
+   unsupported, never guessed.
+5. Use finalized blocks only.
+
+**Matching.**
+- Link chain groups to WS notifications by `(transaction hash, token)` only, never by side, size or price.
+- For discrepancies, fetch receipts from both providers.
+- The run is idempotent and resumable through per-day checkpoints.
+
+**Outputs per window:**
+- chain fills (constituent fills separate from terminal matches; maker/taker, amounts, fee, order hash, block,
+  settlement time);
+- WS notifications;
+- `matched` / `chain_only` (missed by WS) / `ws_only` (failed or unknown) / `unsupported`;
+- the measured v4 omission rate, with its denominator.
+
+**Questions for Astra:**
+- (2a) The product: a complete trade table per window (chain fills with the linked WS receive time). Agree?
+- (2b) Run daily on the workstation (needs the PC on), or weekly over a preselected sample?
+
+## 3. Sub-second timing qualification
+
+**What exists.** Each WS message has three receive clocks taken first in the callback (`t` wall, `m` monotonic,
+`pf` perf counter), and the venue's millisecond `timestamp` in the payload. Chrony state is logged every 10 minutes
+(ctrl `clock` events) and every minute by rv4prod-watch.
+
+**Measurement 1, venue-to-receive delay.** `d = t - venue_ts/1000` per PM message (and per Binance trade with
+Binance's event time). Report p50/p95/p99/max per hour and per message type, with chrony offset and dispersion
+alongside.
+- It is not pure network delay: the venue clock is unknown.
+- What it qualifies is stability and tails, and their correlation with load.
+
+**Measurement 2, local backlog.**
+- Inter-arrival compression: messages whose receive times bunch while their venue times spread.
+- The sink's max queue age from the ctrl heartbeats.
+- If needed, an optional later recorder change records callback duration and enqueue-to-write latency per record.
+  That is a package change, so it would get its own review.
+
+**Result.** For each hour, the horizon above which timing claims are safe. Proposed rule: horizon at least 10 × the
+hour's p99 of `d` minus its p50. Busy hours are flagged.
+
+**Question for Astra:** (3a) Is this rule acceptable, or which one?
+
+## 4. Fill simulation
+
+**What is not possible.** Exact fills are not possible from public data: aggregated L2 has no order ids, does not
+separate cancels from fills, and gives no queue rank.
+
+**What is feasible now: a bounded queue model.**
+- A hypothetical resting order at price p joins at time t0 inside a valid segment. Its queue ahead is Q0, the
+  displayed size at p.
+- Trades at p (WS notifications, or chain fills where linked) consume the queue ahead first (FIFO).
+- A non-trade size decrease is a cancel of unknown position. Two bounds:
+  - optimistic: every cancel was ahead of us;
+  - pessimistic: every cancel was behind us.
+- Output: fill-time bounds and a fill-probability range per order and horizon. Nothing is ever a point estimate.
+- The model runs only within one segment. Leaving the segment ends the simulation as "unknown".
+
+**Calibration** needs our own orders. That means a separate, operator-approved live probe with the authenticated
+user channel, outside the recorder.
+
+**Question for Astra:** (4a) Is the bounded model the right deliverable for now?
+
+## Order of work
+1. Segments (1) with the 14:15 investigation.
+2. Timing (3), which is cheap on existing data.
+3. Chain cross-check (2), the heaviest.
+4. The bounded fill model (4), which needs 1 and 2.
+
+**Daily report.** One per UTC day combines coverage, exposure, REST agreement, chain completeness and the timing
+distribution.
+
+**Review.** Each part gets one focused review of its diff and outputs. Astra keeps the strict G10 failure and the
+recorded evidence unchanged throughout.
