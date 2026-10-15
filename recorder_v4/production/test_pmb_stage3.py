@@ -234,12 +234,20 @@ def fake_launcher(script):
 
 def kill(unit, proc):
     proc.kill()
+    return True
+
+
+def alive(unit, proc):
+    return proc.poll() is None
+
+
+SUP = dict(kill=kill, alive=alive, reset=lambda unit: None, poll_s=0.05)
 
 
 def supervise(tmp_path, script, **kw):
     out = tmp_path / "res"
-    r, path = S.supervise_rebuild(str(out), "s.md5", "d.md5", "drive:x", launcher=fake_launcher(script), kill=kill,
-                                  poll_s=0.05, **kw)
+    r, path = S.supervise_rebuild(str(out), "s.md5", "d.md5", "drive:x", launcher=fake_launcher(script),
+                                  **{**SUP, **kw})
     assert path.exists() and json.loads(path.read_text())["invocation"] == r["invocation"]
     assert not list(out.glob(".scratch_*")) and not list(out.glob(".worker_*"))
     return r, path
@@ -285,14 +293,70 @@ def test_admission_names_and_cleanup_failures(tmp_path, monkeypatch):
     def launch(unit, argv):
         launched.append(unit)
         raise AssertionError("must not launch")
-    r, path = S.supervise_rebuild(str(tmp_path / "res"), "s", "d", "drive:x", launcher=launch, kill=kill,
-                                  free=lambda p: 5 * 10 ** 9)
+    r, path = S.supervise_rebuild(str(tmp_path / "res"), "s", "d", "drive:x", launcher=launch,
+                                  free=lambda p: 5 * 10 ** 9, **SUP)
     assert r["result"] == "aborted" and not launched and path.exists()
     script = lambda s, res, inv: f"import json; open({res!r}, 'w').write(json.dumps({{'invocation': {inv!r}, 'result': 'pass'}}))"
+    monkeypatch.setattr(S.time, "strftime", lambda fmt, t=None: "20261016T021500Z")      # the same second
     r1, p1 = supervise(tmp_path / "n", script, free=lambda p: 20 * 10 ** 9)
     r2, p2 = supervise(tmp_path / "n", script, free=lambda p: 20 * 10 ** 9)
-    assert p1 != p2 and r1["invocation"] != r2["invocation"]          # same second, distinct results
+    assert p1 != p2 and r1["invocation"] != r2["invocation"] and r1["invocation"].startswith("20261016T021500Z_")
     monkeypatch.setattr(S.shutil, "rmtree", lambda p, onerror=None: onerror(None, str(p), (OSError, OSError("busy"), None)))
-    r, path = S.supervise_rebuild(str(tmp_path / "f"), "s", "d", "drive:x", launcher=fake_launcher(script), kill=kill,
-                                  free=lambda p: 20 * 10 ** 9, poll_s=0.05)
-    assert r["result"] == "aborted" and r["cleanup_errors"]
+    r, path = S.supervise_rebuild(str(tmp_path / "f"), "s", "d", "drive:x", launcher=fake_launcher(script),
+                                  free=lambda p: 20 * 10 ** 9, **SUP)
+    assert r["result"] == "aborted" and any("cleanup" in e for e in r["errors"])
+
+
+def test_a_worker_that_survives_the_kill_keeps_its_scratch_and_aborts(tmp_path):
+    procs = []
+
+    def launch(unit, argv):
+        a = dict(zip(argv[1::2], argv[2::2]))
+        p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        procs.append((p, a["--scratch"]))
+        return p
+    try:
+        r, path = S.supervise_rebuild(str(tmp_path / "res"), "s", "d", "drive:x", launcher=launch,
+                                      kill=lambda u, p: False, alive=lambda u, p: True, reset=lambda u: None,
+                                      free=lambda p: 20 * 10 ** 9, poll_s=0.05, total_max_s=0.2, escalate_s=0.3)
+        assert r["result"] == "aborted" and any("not confirmed empty" in e for e in r["errors"])
+        assert any("kill not accepted" in e for e in r["errors"]) and Path(procs[0][1]).exists()   # kept, not removed
+    finally:
+        procs[0][0].kill()
+
+
+def test_a_supervisor_error_kills_the_worker_cleans_up_and_publishes(tmp_path):
+    calls = []
+
+    def free(p):
+        calls.append(1)
+        if len(calls) > 1:
+            raise RuntimeError("statvfs failed")
+        return 20 * 10 ** 9
+    r, path = supervise(tmp_path, lambda s, res, inv: "import time; time.sleep(30)", free=free)
+    assert r["result"] == "aborted" and any("supervisor error" in e for e in r["errors"]) and path.exists()
+
+    def bad_launch(unit, argv):
+        raise OSError("sudo missing")
+    r, path = S.supervise_rebuild(str(tmp_path / "l"), "s", "d", "drive:x", launcher=bad_launch,
+                                  free=lambda p: 20 * 10 ** 9, **SUP)
+    assert r["result"] == "aborted" and path.exists() and not list((tmp_path / "l").glob(".scratch_*"))
+
+
+def test_a_malformed_worker_result_is_aborted(tmp_path):
+    for body in ("[1, 2]", '"pass"', '{"invocation": "%s", "result": "yes"}'):
+        r, _ = supervise(tmp_path / str(abs(hash(body))),
+                         lambda s, res, inv, b=body: f"open({res!r}, 'w').write({(b % inv) if '%s' in b else b!r})",
+                         free=lambda p: 20 * 10 ** 9)
+        assert r["result"] == "aborted"
+
+
+def test_the_prune_needs_a_supervised_result_of_this_run(tmp_path):
+    root, src, drive, sec, dev = world(tmp_path)
+    p = tmp_path / "plain.json"
+    p.write_text(json.dumps({"result": "pass", "at": NOW}))                    # no supervisor fields
+    s, rows = do_prune(tmp_path, root, sec, dev, p)
+    assert s["deleted"] == 0 and src.exists()
+    p.write_text(json.dumps({"result": "pass", "invocation": "x", "supervised_at": NOW + 3600}))   # in the future
+    s, rows = do_prune(tmp_path, root, sec, dev, p)
+    assert s["deleted"] == 0 and src.exists()

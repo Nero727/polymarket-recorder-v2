@@ -167,7 +167,8 @@ def rclone_copy(remote: str, files: list, dest: Path, max_bytes: int, timeout_s:
     lst.write_text("\n".join(files) + "\n")
     try:
         subprocess.run(["rclone", "copy", remote, str(dest), "--files-from", str(lst), "--max-transfer",
-                        str(max(1, max_bytes)), "--transfers", "2", "-q"], check=True, timeout=timeout_s)
+                        str(max(1, max_bytes)), "--cutoff-mode", "hard", "--transfers", "2", "-q"],
+                       check=True, timeout=timeout_s)
     finally:
         lst.unlink()
 
@@ -239,95 +240,164 @@ def remote_rebuild_worker(scratch: Path, result_path: Path, invocation: str, sec
         os.replace(tmp, result_path)
 
 
+RESULTS = ("pass", "failed", "aborted", "no_candidate")
+
+
 def scope_launcher(unit: str, argv: list) -> subprocess.Popen:
+    """The worker in a transient systemd scope: 250 MB, half a core, and RuntimeMaxSec as systemd's own lifetime
+    backstop (it ends the scope even if this supervisor is gone)."""
     return subprocess.Popen(["sudo", "-n", "systemd-run", "--quiet", "--scope", "--unit", unit, "-p", "MemoryMax=250M",
-                             "-p", "MemorySwapMax=0", "-p", "CPUQuota=50%", "sudo", "-n", "-u", "ubuntu", "nice",
-                             "-n", "19", "ionice", "-c3", sys.executable, "-I", str(Path(__file__).resolve())] + argv)
+                             "-p", "MemorySwapMax=0", "-p", "CPUQuota=50%", "-p", f"RuntimeMaxSec={int(TOTAL_MAX_S) + 60}",
+                             "sudo", "-n", "-u", "ubuntu", "nice", "-n", "19", "ionice", "-c3", sys.executable, "-I",
+                             str(Path(__file__).resolve())] + argv)
 
 
-def scope_kill(unit: str, proc: subprocess.Popen) -> None:
-    subprocess.run(["sudo", "-n", "systemctl", "kill", "--signal=KILL", unit + ".scope"], timeout=30)
+def scope_kill(unit: str, proc: subprocess.Popen) -> bool:
+    """SIGKILL to every process of the scope; True when systemctl accepted it."""
+    try:
+        return subprocess.run(["sudo", "-n", "systemctl", "kill", "--signal=KILL", unit + ".scope"],
+                              timeout=30, capture_output=True).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def scope_alive(unit: str, proc: subprocess.Popen) -> bool:
+    """True while any process remains: the scope's cgroup has members, or (no cgroup) the launcher still runs, or the
+    state cannot be read."""
+    cg = Path(f"/sys/fs/cgroup/system.slice/{unit}.scope/cgroup.procs")
+    try:
+        return bool(cg.read_text().strip()) or proc.poll() is None
+    except FileNotFoundError:
+        return proc.poll() is None
+    except OSError:
+        return True
+
+
+def scope_reset(unit: str) -> None:
+    try:
+        subprocess.run(["sudo", "-n", "systemctl", "reset-failed", unit + ".scope"], timeout=30, capture_output=True)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def terminate(unit: str, proc, kill: Callable, alive: Callable, escalate_s: float, errors: list) -> bool:
+    """Kill the scope, confirm it is empty, repeat the kill every 5 s up to escalate_s; True when confirmed empty."""
+    end = time.monotonic() + escalate_s
+    while True:
+        if not kill(unit, proc):
+            errors.append("scope kill not accepted")
+        t = time.monotonic() + min(5.0, max(0.0, end - time.monotonic()))
+        while time.monotonic() < t:
+            if not alive(unit, proc):
+                return True
+            time.sleep(0.05)
+        if not alive(unit, proc):
+            return True
+        if time.monotonic() >= end:
+            errors.append("worker scope still alive after the kill escalation")
+            return False
 
 
 def supervise_rebuild(out_dir: str, second_md5_file: str, dev_md5_file: str, remote: str,
-                      launcher: Callable = scope_launcher, kill: Callable = scope_kill,
-                      free: Callable[[Path], int] = lambda p: shutil.disk_usage(p).free,
-                      poll_s: float = 2.0, total_max_s: float = TOTAL_MAX_S) -> tuple[dict, Path]:
-    """QMS #125 S3-R1: runs OUTSIDE the capped worker.  Admits the run with free >= reserve + headroom + the scratch
-    limit; polls every poll_s: the disk reserve, the scratch size (<= SCRATCH_MAX_B) and the external deadline; on a
-    breach kills the worker's whole scope (rclone included).  Always removes the scratch (errors recorded and turned
-    into an aborted result) and publishes exactly one result for this invocation under a unique name; a worker that
-    died without a valid result for this invocation gives an aborted result.  Returns (result, path)."""
+                      launcher: Callable = scope_launcher, kill: Callable = scope_kill, alive: Callable = scope_alive,
+                      reset: Callable = scope_reset, free: Callable[[Path], int] = lambda p: shutil.disk_usage(p).free,
+                      poll_s: float = 2.0, total_max_s: float = TOTAL_MAX_S, escalate_s: float = 60.0) -> tuple[dict, Path]:
+    """QMS #125 S3-R1 (#125r1): runs OUTSIDE the capped worker.  Bounds, in layers: rclone's hard --max-transfer
+    cutoffs (the worker's copies together stay within the declared bytes, at most SCRATCH_MAX_B); systemd's
+    RuntimeMaxSec on the worker's scope; and this supervisor, which admits the run with free >= reserve + headroom +
+    SCRATCH_MAX_B and every poll_s checks the disk reserve, the scratch size and its own deadline (polling detects, it
+    is not a quota).  On a breach, on any error of its own, or when the worker ends, it confirms the scope empty (kill,
+    re-kill every 5 s, up to escalate_s).  Only a confirmed-empty scope lets it remove the scratch; otherwise the
+    scratch is kept and reported.  Every path ends in one try/finally that publishes exactly one result for this
+    invocation under a unique name (pass only when the worker's own result for this invocation says pass and nothing
+    else went wrong); if publishing itself fails, the exception propagates and no result path is printed, so the
+    prune stays blocked.  Returns (result, path)."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     inv = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + f"_{os.getpid()}_{secrets.token_hex(4)}"
     scratch, wres = out / f".scratch_{inv}", out / f".worker_{inv}.json"
     final = out / f"remote_rebuild_{inv}.json"
-    res = None
-    breach = None
-    if free(out) < RESERVE_B + HEADROOM_B + SCRATCH_MAX_B:
-        res = {"result": "aborted", "why": "free space below reserve + headroom + the scratch limit"}
-    else:
-        scratch.mkdir()
-        unit = f"pmb-rebuild-{inv.replace('_', '-')}"
-        proc = launcher(unit, ["remote-rebuild-worker", "--scratch", str(scratch), "--result", str(wres),
-                               "--invocation", inv, "--drive-md5-second", second_md5_file,
-                               "--drive-md5-dev", dev_md5_file, "--remote", remote])
-        deadline = time.monotonic() + total_max_s
-        while proc.poll() is None:
-            if time.monotonic() > deadline:
-                breach = "external deadline"
-            elif free(out) < RESERVE_B + HEADROOM_B:
-                breach = "free space below the reserve"
-            elif dir_bytes(scratch) > SCRATCH_MAX_B:
-                breach = "scratch above SCRATCH_MAX_B"
-            if breach:
-                kill(unit, proc)
-                try:
-                    proc.wait(timeout=60)
-                except subprocess.TimeoutExpired:
-                    breach += "; worker did not end after the kill"
-                break
-            time.sleep(poll_s)
-        if breach is None:
-            try:
-                w = json.loads(wres.read_text())
-                res = w if w.get("invocation") == inv and w.get("result") else None
-            except (OSError, ValueError):
-                res = None
-            if res is None:
-                res = {"result": "aborted", "why": f"worker ended (exit {proc.returncode}) without a valid result"}
-        else:
-            res = {"result": "aborted", "why": breach}
-    errors = []
-    if scratch.exists():
-        shutil.rmtree(scratch, onerror=lambda f, p, e: errors.append(f"{p}: {e[1]}"))
-        if scratch.exists():
-            errors.append("scratch still present")
+    unit = f"pmb-rebuild-{inv.replace('_', '-')}"
+    res, errors, proc, empty = None, [], None, True
     try:
-        wres.unlink()
-    except FileNotFoundError:
-        pass
-    if errors:
-        res = {**res, "result": "aborted", "cleanup_errors": errors[:20], "why": (res.get("why") or "") + "; cleanup failed"}
-    res = {**res, "invocation": inv, "supervised_at": time.time()}
-    tmp = out / f".{final.name}.tmp"
-    tmp.write_text(json.dumps(res, indent=1))
-    with open(tmp, "r+b") as fh:
-        os.fsync(fh.fileno())
-    os.link(tmp, final)
-    tmp.unlink()
+        if free(out) < RESERVE_B + HEADROOM_B + SCRATCH_MAX_B:
+            res = {"result": "aborted", "why": "free space below reserve + headroom + the scratch limit"}
+        else:
+            scratch.mkdir()
+            proc = launcher(unit, ["remote-rebuild-worker", "--scratch", str(scratch), "--result", str(wres),
+                                   "--invocation", inv, "--drive-md5-second", second_md5_file,
+                                   "--drive-md5-dev", dev_md5_file, "--remote", remote])
+            empty = False
+            deadline = time.monotonic() + total_max_s
+            breach = None
+            while proc.poll() is None and breach is None:
+                if time.monotonic() > deadline:
+                    breach = "external deadline"
+                elif free(out) < RESERVE_B + HEADROOM_B:
+                    breach = "free space below the reserve"
+                elif dir_bytes(scratch) > SCRATCH_MAX_B:
+                    breach = "scratch above SCRATCH_MAX_B"
+                else:
+                    time.sleep(poll_s)
+            if breach:
+                res = {"result": "aborted", "why": breach}
+            else:
+                try:
+                    w = json.loads(wres.read_text())
+                except (OSError, ValueError):
+                    w = None
+                ok = isinstance(w, dict) and w.get("invocation") == inv and w.get("result") in RESULTS
+                res = w if ok else {"result": "aborted", "why": f"worker ended (exit {proc.returncode}) without a "
+                                                                  "valid result for this invocation"}
+    except BaseException as e:  # noqa: BLE001 - every failure of the supervisor itself ends in a published abort
+        errors.append(f"supervisor error: {type(e).__name__}: {str(e)[:200]}")
+    finally:
+        if proc is not None and not empty:
+            try:
+                empty = (not alive(unit, proc)) or terminate(unit, proc, kill, alive, escalate_s, errors)
+            except BaseException as e:  # noqa: BLE001
+                errors.append(f"termination error: {type(e).__name__}: {str(e)[:200]}")
+                empty = False
+            reset(unit)
+        if empty and scratch.exists():
+            shutil.rmtree(scratch, onerror=lambda f, p, e: errors.append(f"cleanup {p}: {e[1]}"))
+            if scratch.exists():
+                errors.append("scratch still present after cleanup")
+        elif not empty:
+            errors.append(f"scratch kept ({scratch.name}): the worker scope was not confirmed empty")
+        try:
+            if wres.exists():
+                wres.unlink()
+        except OSError as e:
+            errors.append(f"worker result file not removed: {e}")
+        if res is None or errors:
+            base = res if isinstance(res, dict) else {}
+            res = {**base, "result": "aborted", "why": "; ".join(filter(None, [base.get("why")] + errors))[:1000],
+                   "errors": errors[:20]}
+        res = {**res, "invocation": inv, "supervised_at": time.time()}
+        tmp = out / f".{final.name}.tmp"
+        tmp.write_text(json.dumps(res, indent=1))
+        with open(tmp, "r+b") as fh:
+            os.fsync(fh.fileno())
+        os.link(tmp, final)
+        tmp.unlink()
     return res, final
 
 
 def current_rebuild(path: Optional[str], now: float) -> Optional[dict]:
-    """The result of THIS run's supervised rebuild (QMS #125 S3-R1b); None when absent or unreadable."""
+    """The result of THIS run's supervised rebuild (QMS #125 S3-R1b): the wrapper passes exactly the file the
+    supervisor printed; it must carry an invocation and supervised_at (not in the future).  None when unusable."""
     if not path:
         return None
     try:
-        return json.load(open(path))
+        r = json.load(open(path))
     except (OSError, ValueError):
         return {"result": "unreadable"}
+    if not isinstance(r, dict) or not r.get("invocation") or not isinstance(r.get("supervised_at"), (int, float)):
+        return {"result": "not a supervised result"}
+    if r["supervised_at"] > now + 300:
+        return {"result": "supervised_at in the future"}
+    return r
 
 
 # --------------------------------------------------------------------------------------------------------- prune
@@ -364,7 +434,7 @@ def prune(ns_dir: str, second_md5_file: str, dev_md5_file: str, rebuild_result: 
                "dry_run": not delete}
     lr = current_rebuild(rebuild_result, now)                   # THIS run's supervised result only (QMS #125)
     rebuild_ok = (bool(lr) and lr.get("result") == "pass"
-                  and now - float(lr.get("supervised_at", lr.get("at", 0))) <= REBUILD_CURRENT_S)
+                  and now - float(lr.get("supervised_at", 0)) <= REBUILD_CURRENT_S)
     summary["remote_rebuild"] = {k: (lr or {}).get(k) for k in ("invocation", "result", "pair", "why")}
 
     def on_drive(sd: Path, name: str, md5_list: dict = second) -> bool:
