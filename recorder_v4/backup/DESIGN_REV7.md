@@ -14,6 +14,16 @@ stage 2–3 plan.**
 - **Reference coding worked on the pilot:** it rebuilt all 4 chunks byte-identically; 68.1 MB became 8.66 MB (12.7%).
 
 ## Stage 1 — Binance trades move to a second process (no storage change)
+**Revision 2 (after QMS #118, 2026-10-15): stage 1 is split.**
+- **1a (now):** aux runs next to the unchanged main recorder, which keeps capturing Binance trades; nothing is handed
+  off, so an aux stop loses no data. Needs #118 R1 (installer), R2 (shutdown deadline), R5 (continuity), R6 (watchdog);
+  built on branch `recorder-v4-rev7` (eaa7768). The raw namespace is `second` ("aux" is a reserved name on Windows).
+- **1b (later):** the handoff (main gains `--no-binance-trades`, Gates A/B, rollback). Needs #118 R3, R4, R7, R8, R9 and
+  its own review; `deploy_7.sh` and `rollback_7.sh` exit at once until then.
+- Changed from below: the shutdown budget is one deadline from the start of shutdown (170 s, 60 s of it reserved for
+  the raw sink), not 90 s for the stop steps; continuity bounds every hour by Binance REST (first trade id at each
+  hour start), so an empty or cut-off hour shows as missing ids.
+
 **Aux process** (`recorder_v4_aux.service`, raw namespace `aux`, own session and ordinals; program `rv4_aux.py`):
 - `AuxRecorder` subclasses the main `Recorder`, so the tested run loop, raw heartbeat, clock status, session manifest
   and clean-shutdown accounting run unchanged.
