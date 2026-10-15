@@ -31,9 +31,9 @@ def om(block, tx, li, token, side=0, maker=10_000_000, taker=20_000_000):
 
 
 class FakeChain:
-    def __init__(self, logs, drop_b=(), fail_a_blocks=(), receipts_unresolved=False):
+    def __init__(self, logs, drop_b=(), fail_a_blocks=(), receipts_unresolved=False, receipt_omits_token=None):
         self.logs, self.drop_b, self.fail_a_blocks = logs, set(drop_b), set(fail_a_blocks)
-        self.receipts_unresolved = receipts_unresolved
+        self.receipts_unresolved, self.receipt_omits_token = receipts_unresolved, receipt_omits_token
         self.calls = []
 
     def __call__(self, url, body):
@@ -55,8 +55,10 @@ class FakeChain:
             if self.receipts_unresolved:
                 return {"jsonrpc": "2.0", "id": 1, "result": None}
             tx = p[0]
-            return {"jsonrpc": "2.0", "id": 1, "result": {"status": "0x1",
-                    "logs": [lg for lg in self.logs if lg["transactionHash"] == tx]}}
+            omit = self.receipt_omits_token
+            return {"jsonrpc": "2.0", "id": 1, "result": {"status": "0x1", "logs": [
+                lg for lg in self.logs if lg["transactionHash"] == tx
+                and not (omit and C.words(lg["data"])[1] == int(omit))]}}
         raise AssertionError(m)
 
 
@@ -207,8 +209,9 @@ def test_the_run_keeps_state_and_never_rewrites_a_report(tmp_path):
     first = rep.read_bytes()
     s2 = C.run(str(tmp_path / "raw"), str(tmp_path / "out"), now=now + 60, all_four=True, post=fc)
     assert s2["resolved"] == [] and rep.read_bytes() == first
-    ev = tmp_path / "out" / f"pm_chain_{WTS}_rpc.jsonl.gz"
-    assert all(json.loads(x) for x in gzip.open(ev, "rt"))
+    r = json.loads(rep.read_text())
+    ev = tmp_path / "out" / r["rpc_evidence"]["name"]
+    assert ev.name.startswith(f"pm_chain_{WTS}_rpc_") and all(json.loads(x) for x in gzip.open(ev, "rt"))
 
 
 def test_an_unresolvable_window_expires_as_inconclusive(tmp_path):
@@ -220,3 +223,60 @@ def test_an_unresolvable_window_expires_as_inconclusive(tmp_path):
     s = C.run(str(tmp_path / "raw"), str(tmp_path / "out"), now=WTS + 900 + 21 * 3600, all_four=True, post=fc)
     r = json.loads((tmp_path / "out" / f"pm_chain_{WTS}.json").read_text())
     assert r["outcome"]["union"]["reasons"][0] == "inputs_expired"
+
+
+def test_unreadable_or_unpaired_capture_is_unavailable_not_a_miss(tmp_path):
+    logs = setup(tmp_path, notified_main=("0xa",), notified_backup=("0xa",))
+    sd = tmp_path / "raw" / "dev" / "session_S"
+    for name, content in (("pm_S_2026101515_009.manifest.json", "{broken"),
+                          ("pm_S_2026101515_008.jsonl.gz", None),
+                          ("pm_S_2026101515_007.failed.manifest.json", "{}")):
+        p = sd / name
+        if content is None:
+            p.write_bytes(gzip.compress(b""))
+        else:
+            p.write_text(content)
+        r = check(tmp_path, FakeChain(logs))
+        assert r["outcome"]["main"]["outcome"] == "INCONCLUSIVE"
+        assert "inputs_unavailable" in r["outcome"]["main"]["reasons"][0]
+        assert r["outcome"]["union"]["outcome"] == "INCONCLUSIVE"
+        p.unlink()
+
+
+def test_each_bucket_needs_its_own_log_in_the_receipt(tmp_path):
+    root = tmp_path / "raw"
+    registry(root)
+    chunk(root, "dev", "pm", [(WTS + 300, {"x": 1}), (WTS + 3000, {"x": 1})])     # capture, but no notification
+    chunk(root, "second", "pmb", [(WTS + 300, {"x": 1}), (WTS + 3000, {"x": 1})])
+    logs = [om(CORE_BLOCK, "0xa", 1, UP), om(CORE_BLOCK, "0xa", 2, DN)]       # one transaction, both tokens
+    r = check(tmp_path, FakeChain(logs, receipt_omits_token=DN))
+    m = r["outcome"]["main"]
+    assert {bk["token"]: bk["receipt"] for bk in m["missing"]} == {UP: True, DN: False}
+    assert m["outcome"] == "INCONCLUSIVE" and "receipt_contradicts_settlement" in m["reasons"]
+
+
+def test_an_overdue_window_expires_without_being_evaluated(tmp_path):
+    logs = setup(tmp_path)
+    fc = FakeChain(logs)
+    hour = WTS - WTS % 3600
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "state.json").write_text(json.dumps({"next_hour": hour + 3600, "pending": {
+        str(WTS): {"first_attempt": 0, "last_reason": "earlier outage"}}}))
+    C.run(str(tmp_path / "raw"), str(tmp_path / "out"), now=WTS + 900 + 21 * 3600, post=fc)
+    r = json.loads((tmp_path / "out" / f"pm_chain_{WTS}.json").read_text())
+    assert r["outcome"]["main"]["reasons"][0] == "inputs_expired" and fc.calls == []
+
+
+def test_an_orphan_evidence_file_is_never_attached_to_a_new_report(tmp_path):
+    import hashlib
+    logs = setup(tmp_path)
+    out = tmp_path / "out"
+    out.mkdir()
+    orphan = out / f"pm_chain_{WTS}_rpc_20261015T000000Z_1.jsonl.gz"           # an interrupted earlier attempt
+    orphan.write_bytes(gzip.compress(b"{}"))
+    now = WTS - WTS % 3600 + 2 * 3600 + 2400
+    C.run(str(tmp_path / "raw"), str(out), now=now, all_four=True, post=FakeChain(logs))
+    r = json.loads((out / f"pm_chain_{WTS}.json").read_text())
+    ev = out / r["rpc_evidence"]["name"]
+    assert ev != orphan and orphan.exists()
+    assert hashlib.sha256(ev.read_bytes()).hexdigest() == r["rpc_evidence"]["sha256"]

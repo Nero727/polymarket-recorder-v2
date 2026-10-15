@@ -9,7 +9,7 @@
 set -u -o pipefail
 I=/home/ubuntu/rv4_pmchain_incoming; Q=/home/ubuntu/rv4_quality; L=/home/ubuntu/rv4prod_records/install_pm_chain
 CRON="40 * * * * $Q/pm_chain_hourly.sh >> $Q/pm_chain_hourly.log 2>&1"
-SHA_CHECK=60e29cabe37be1d81b112ddcf32390bbf79b1fdc9291fa61aac7b470bb858a1a
+SHA_CHECK=923e0521b850d04f184f0166b2e54d3775afdeab477fb03608a692545ddae898
 SHA_HOURLY=42bdea730187fa65ea3984db4fe85b8ef32bca567bb83e61a33170a6692c07d6
 [ ! -e $L ] || { echo "STOP: $L exists (run once)" >&2; exit 1; }
 mkdir -p -m 700 $L || exit 1
@@ -27,14 +27,16 @@ trap 'die "interrupted by a signal"' INT TERM HUP
 python3 -I -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" $I/pm_chain_check.py && bash -n $I/pm_chain_hourly.sh \
   || die "syntax"
 for f in pm_chain_check.py pm_chain_hourly.sh; do [ ! -e $Q/$f ] || die "$Q/$f exists"; done
-install -m 644 $I/pm_chain_check.py $Q/pm_chain_check.py && added="pm_chain_check.py" || die "install pm_chain_check.py"
-install -m 755 $I/pm_chain_hourly.sh $Q/pm_chain_hourly.sh && added="$added pm_chain_hourly.sh" || die "install pm_chain_hourly.sh"
+added="pm_chain_check.py"                     # recorded BEFORE each install: a partial copy is moved aside too
+install -m 644 $I/pm_chain_check.py $Q/pm_chain_check.py || die "install pm_chain_check.py"
+added="$added pm_chain_hourly.sh"
+install -m 755 $I/pm_chain_hourly.sh $Q/pm_chain_hourly.sh || die "install pm_chain_hourly.sh"
 crontab -l > $L/crontab.tmp && crontab -l | cmp -s - $L/crontab.tmp && mv $L/crontab.tmp $L/crontab.before \
   || die "crontab backup"
 (grep -vxF "$CRON" $L/crontab.before; [ $? -le 1 ] || exit 1; echo "$CRON") > $L/crontab.new || die "cron candidate"
 cmp -s <(grep -vxF "$CRON" $L/crontab.before) <(grep -vxF "$CRON" $L/crontab.new) \
   && [ "$(grep -cxF "$CRON" $L/crontab.new)" = 1 ] || die "cron candidate does not keep every existing line"
-touch $L/crontab.changed
+touch $L/crontab.changed && [ -e $L/crontab.changed ] || die "rollback marker"   # QMS #123 R5: before any change
 crontab $L/crontab.new || die "cron install"
 crontab -l | cmp -s - $L/crontab.new || die "installed crontab differs from the candidate"
 date -u +%FT%TZ > $L/done

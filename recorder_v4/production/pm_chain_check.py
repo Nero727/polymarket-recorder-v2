@@ -95,11 +95,16 @@ class Rpc:
                 try:
                     raw = self.post(url, body)
                     raw = raw if isinstance(raw, str) else json.dumps(raw)
-                    resp = json.loads(raw)
                 except Exception as e:  # noqa: BLE001
                     resp = {"error": {"transport": f"{type(e).__name__}: {e}"}}
-                    raw = json.dumps(resp)
-                self.evidence.write(self.label, url, t, body, raw)
+                    self.evidence.write(self.label, url, t, body, json.dumps({"transport_error": str(e)[:500]}))
+                else:
+                    try:
+                        resp = json.loads(raw)
+                        self.evidence.write(self.label, url, t, body, raw)
+                    except ValueError:                        # kept verbatim (as a JSON string), never replaced
+                        resp = {"error": {"unparsable_body": raw[:200]}}
+                        self.evidence.write(self.label, url, t, body, json.dumps({"unparsed_body": raw}))
                 if isinstance(resp, dict) and resp.get("result") is not None:
                     return resp["result"], url
                 last = resp.get("error") if isinstance(resp, dict) else resp
@@ -217,13 +222,21 @@ def sessions(ns_dir: Path) -> list:
 
 
 def capture_files(ns_dir: Path, stream: str, lo: float, hi: float) -> list:
-    """Final chunks of a stream overlapping [lo, hi]; NotReady while an open .part may hold receptions <= hi."""
+    """Final chunks of a stream overlapping [lo, hi]; NotReady while an open .part may hold receptions <= hi.
+    Fail closed (QMS #123 R1): a manifest that cannot be read, a chunk without its manifest, or a failure/recovery
+    artefact of the stream makes the inputs unavailable (LookupError), because its receptions cannot be excluded."""
     out = []
     for sd in sessions(ns_dir):
-        for n in sorted(os.listdir(sd)):
+        names = sorted(os.listdir(sd))
+        mans = {n[:-len(".manifest.json")] for n in names if n.endswith(".manifest.json")}
+        for n in names:
             if not n.startswith(stream + "_"):
                 continue
-            if n.endswith(".jsonl.part") and ".recovered." not in n:
+            if ".failed." in n or ".recovered." in n:
+                raise LookupError(f"inputs_unavailable: failure or recovery artefact {sd.name}/{n}")
+            if n.endswith(".jsonl.gz") and n[:-len(".jsonl.gz")] not in mans:
+                raise LookupError(f"inputs_unavailable: chunk without manifest {sd.name}/{n}")
+            if n.endswith(".jsonl.part"):
                 try:
                     with open(sd / n, encoding="utf-8") as fh:
                         first = fh.readline()
@@ -232,14 +245,15 @@ def capture_files(ns_dir: Path, stream: str, lo: float, hi: float) -> list:
                     t0 = None
                 if t0 is None or t0 <= hi:
                     raise NotReady(f"open chunk {sd.name}/{n}")
-            elif n.endswith(".manifest.json") and ".ref." not in n and ".failed." not in n and ".recovered." not in n:
+            elif n.endswith(".manifest.json") and ".ref." not in n:
                 try:
                     m = json.load(open(sd / n))
-                except (OSError, ValueError):
-                    continue
-                if m.get("stream") != stream or m.get("status") != "complete":
-                    continue
-                if m["first_recv_wall"] <= hi and m["last_recv_wall"] >= lo:
+                    span = (float(m["first_recv_wall"]), float(m["last_recv_wall"]))
+                except (OSError, ValueError, KeyError, TypeError):
+                    raise LookupError(f"inputs_unavailable: unreadable manifest {sd.name}/{n}")
+                if m.get("stream") != stream or m.get("status") != "complete" or m.get("gz") is None:
+                    raise LookupError(f"inputs_unavailable: manifest not a complete {stream} chunk {sd.name}/{n}")
+                if span[0] <= hi and span[1] >= lo:
                     gz = sd / m["gz"]
                     if not gz.is_file():
                         raise LookupError(f"inputs_unavailable: {sd.name}/{m['gz']}")
@@ -303,16 +317,24 @@ def link(groups: list, core: tuple, notes: dict) -> dict:
     return {"buckets": buckets, "boundary_groups": boundary, "ws_only": [list(k) for k in ws_only]}
 
 
-def receipt_ok(rpc: Rpc, tx: str, gs: list) -> Optional[bool]:
-    """True: status 1 and every group's log present; False: contradicted; None: unresolved."""
+def fetch_receipt(rpc: Rpc, tx: str) -> Optional[dict]:
     try:
         r, _ = rpc.call("eth_getTransactionReceipt", [tx])
     except NotReady:
         return None
+    return r
+
+
+def receipt_ok(r: Optional[dict], gs: list) -> Optional[bool]:
+    """For ONE bucket (QMS #123 R2): True = status 1 and every one of its groups' logs (emitter, log index, topics,
+    data) is in the receipt; False = contradicted; None = no receipt."""
+    if r is None:
+        return None
     if int(r.get("status", "0x0"), 16) != 1:
         return False
-    have = {(lg["address"].lower(), int(lg["logIndex"], 16), lg["data"].lower()) for lg in r.get("logs", [])}
-    return all((EXCHANGE, g["log_index"], g["data"]) in have for g in gs)
+    have = {(lg["address"].lower(), int(lg["logIndex"], 16), tuple(t.lower() for t in lg["topics"]), lg["data"].lower())
+            for lg in r.get("logs", [])}
+    return all((EXCHANGE, g["log_index"], tuple(g["topics"]), g["data"]) in have for g in gs)
 
 
 # ---------------------------------------------------------------------------------------------------- one window
@@ -391,8 +413,8 @@ def check_window(raw: Path, wts: int, a: Rpc, b: Rpc, now: float) -> dict:
             why.append("no_capture_files")                    # this source captured nothing in the interval
         for bk in (miss if not no_capture else []):           # receipts only where a miss could be stated
             if bk["tx"] not in receipts:
-                receipts[bk["tx"]] = receipt_ok(b, bk["tx"], gby[(bk["tx"], bk["token"])])
-            bk["receipt"] = receipts[bk["tx"]]
+                receipts[bk["tx"]] = fetch_receipt(b, bk["tx"])         # fetched once per transaction,
+            bk["receipt"] = receipt_ok(receipts[bk["tx"]], gby[(bk["tx"], bk["token"])])   # judged per bucket
         if any(bk.get("receipt", False) is None for bk in miss):
             why.append("receipts_unresolved")
         if any(bk.get("receipt") is False for bk in miss):
@@ -470,19 +492,20 @@ def run(raw: str, out_dir: str, now: Optional[float] = None, all_four: bool = Fa
             del pending[w]
             save()
             continue
-        evp = out / f"pm_chain_{wts}_rpc.jsonl.gz"
-        evtmp = out / f".pm_chain_{wts}_rpc.jsonl.gz.tmp{os.getpid()}"
+        attempt = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now)) + f"_{os.getpid()}"
+        evp = out / f"pm_chain_{wts}_rpc_{attempt}.jsonl.gz"  # one file per attempt; the report names its own
+        evtmp = out / f".{evp.name}.tmp"
         ev = Evidence(evtmp)
-        a, b = Rpc(PROVIDER_A, "A", ev, post), Rpc(PROVIDER_B, "B", ev, post)
-        try:
-            res = check_window(rawp, wts, a, b, now)
-        except NotReady as e:
-            pending[w]["last_reason"] = str(e)[:200]
-            if now > wts + WINDOW_S + EXPIRE_AFTER_END_S:
-                res = {"tool": "pm_chain_check.py", "window_ts": wts, "outcome": {
-                    s: {"outcome": "INCONCLUSIVE", "reasons": ["inputs_expired", str(e)[:200]]}
-                    for s in ("main", "backup", "union")}}
-            else:
+        if now > wts + WINDOW_S + EXPIRE_AFTER_END_S:           # QMS #123 R3: never evaluate past the retention
+            res = {"tool": "pm_chain_check.py", "window_ts": wts, "outcome": {
+                s: {"outcome": "INCONCLUSIVE", "reasons": ["inputs_expired", str(pending[w].get("last_reason"))[:200]]}
+                for s in ("main", "backup", "union")}}
+        else:
+            a, b = Rpc(PROVIDER_A, "A", ev, post), Rpc(PROVIDER_B, "B", ev, post)
+            try:
+                res = check_window(rawp, wts, a, b, now)
+            except NotReady as e:
+                pending[w]["last_reason"] = str(e)[:200]
                 ev.close()
                 evtmp.unlink()                                # only the resolving attempt's evidence is kept
                 summary["not_ready"].append({"window_ts": wts, "why": str(e)[:200]})
@@ -491,8 +514,7 @@ def run(raw: str, out_dir: str, now: Optional[float] = None, all_four: bool = Fa
         ev.close()
         with open(evtmp, "r+b") as fh:                        # (read-write: Windows refuses fsync on read-only)
             os.fsync(fh.fileno())
-        if not evp.exists():
-            os.link(evtmp, evp)
+        os.link(evtmp, evp)                                   # a new name: never another attempt's file
         evtmp.unlink()
         res["rpc_evidence"] = {"name": evp.name, "sha256": hashlib.sha256(evp.read_bytes()).hexdigest(),
                                "calls": ev.calls}

@@ -70,11 +70,18 @@ enumerations equal, tokens valid, inputs available, ≥ 1 core group, every MISS
 ## Output and operation
 - Per window `pm_chain_<wts>.json` (outcome per main/backup/union with reasons; per bucket: tx, token, leg, c, n per
   source, status, block times, sides, shares, receipt status; WS_ONLY; boundary and zero-share counts; enumeration
-  summaries of A and B) plus every raw RPC response `pm_chain_<wts>_rpc.jsonl.gz`; written once (temporary file, fsync,
-  hard link); a state file (cursor `next` hour, pending NOT_READY windows with first-attempt time) replaced
-  atomically — the bin_continuity v2 pattern (QMS #118r2).
-- Window selection: hourly at :40, one of the four windows that ended in the previous hour, by the rank of
-  sha256(window_ts) (deterministic, label-blind); `--all` checks all four.
+  summaries of A and B) plus every RPC request and raw response of the resolving attempt in
+  `pm_chain_<wts>_rpc_<attempt>.jsonl.gz` (a body that is not JSON is kept verbatim as a string; the report names its
+  own attempt's file and its sha256, so an earlier interrupted attempt's file is never attached); written once
+  (temporary file, fsync, hard link); a state file (cursor `next` hour, pending NOT_READY windows with first-attempt
+  time) replaced atomically — the bin_continuity v2 pattern (QMS #118r2). An overdue window (more than 20 h after its
+  end) is closed as INCONCLUSIVE `inputs_expired` before any evaluation (QMS #123 R3).
+- Window selection: hourly at :40, one of the four windows of the hour two hours earlier (the latest hour whose
+  windows' watermarks have passed), by the rank of sha256(window_ts) (deterministic, label-blind); `--all` checks all
+  four.
+- Capture inputs fail closed (QMS #123 R1): an unreadable manifest, a chunk without its manifest or a failure/recovery
+  artefact of the stream makes the window INCONCLUSIVE `inputs_unavailable`. Receipts are fetched once per transaction
+  and judged per bucket (QMS #123 R2).
 - Cron (ubuntu) in a scope (MemoryMax 250M, CPUQuota 50 %, nice 19); results copied to Drive "Recorder v4
   quality/pm_chain"; read-only on the raw tree; exit 0 only for NO_CERTAIN_MISS of the union.
 - Cost: 2 × ~6 log chunks + ~25 header calls + receipts per window; about 1,000 RPC calls a day.
