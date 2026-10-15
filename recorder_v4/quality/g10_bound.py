@@ -67,7 +67,9 @@ def main(argv: list[str]) -> int:
     if before != after:
         raise SystemExit("STOP: the view changed while it was verified")
     before["method"] = "in_memory" if in_memory else "streamed"
-    Path(out).write_text(json.dumps({"binding": before, "evidence": ev}, indent=1, default=str), encoding="utf-8")
+    tmp = Path(out + ".tmp")                     # atomic: an interrupted run never leaves a partial evidence file
+    tmp.write_text(json.dumps({"binding": before, "evidence": ev}, indent=1, default=str), encoding="utf-8")
+    tmp.replace(out)
     print(f"G10 result {ev['result']}; full windows {ev['full_windows']}; mismatches {len(ev['mismatches'])}; "
           f"files bound {len(before['files'])}; {before['method']}")
     return 0
