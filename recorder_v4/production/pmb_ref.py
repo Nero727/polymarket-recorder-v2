@@ -24,12 +24,15 @@ Stage 2 deletes nothing except its own uncommitted .refwip files.
 Disk and time bounds (QMS #120 S2-R2b, #121, #121r1): the run starts only with >= ADMIT_FREE_B free; a chunk starts
 only with >= RESERVE_B + its source gz size + MANIFEST_MAX_B + HEADROOM_B free.  A guard (free space >= RESERVE_B +
 HEADROOM_B, and the chunk's time limit CHUNK_MAX_S or the run's --max-minutes deadline, whichever is first) runs
-immediately BEFORE every write of the body (each batch of at most 2,000 lines or 1 MiB, the final batch, and the
-compressor's final flush) and of the manifest, at every phase boundary, and cooperatively every 2,000 lines read on
-either stream (source, witnesses, body).  The checks are cooperative, not a hard time bound; between two of them the
-tool does at most 2,000 lines of work (well under a second on the box), while HEADROOM_B covers about two minutes of
-all capture at the 2026-10-15 peak (~4 MB/s raw).  Output is bounded: the body by the source gz size (checked after
-each write), the manifest by MANIFEST_MAX_B (serialized and measured before it is written).  An abort removes only the
+immediately BEFORE every explicit write of an encoded batch (a batch is flushed every 2,000 lines or once it passes
+1 MiB, so it can exceed 1 MiB by one record; the final batch too), before the successful close of the compressor and
+before the manifest write, at every phase boundary, and cooperatively every 2,000 lines read per input file (the
+source and the body each have their own counter, every witness file its own).  The checks are cooperative, not a
+hard bound on work or time: hashing, serialization and window eviction run between checks, and when a guard aborts,
+the compressor still flushes its pending output while the exception unwinds (that output belongs to batches the guard
+had admitted; the body is then removed).  HEADROOM_B covers about two minutes of all capture at the 2026-10-15 peak
+(~4 MB/s raw).  Output is bounded: the body by the source gz size (a rejection condition checked after each write),
+the manifest by MANIFEST_MAX_B (serialized and measured before it is written).  An abort removes only the
 attempt's .refwip files.  The rebuild never writes.  Memory: the rebuild holds witness payloads for
 the +-(30 + 5) s window only, capped at MAX_WINDOW_BYTES (the chunk is skipped above it; the source stays).
 
