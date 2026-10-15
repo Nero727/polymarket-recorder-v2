@@ -74,7 +74,7 @@ elif [ "$1" = - ]; then cat > "$SB/crontab.new" && mv "$SB/crontab.new" "$SB/cro
 else cp "$1" "$SB/crontab"; fi
 EOF
   printf '#!/bin/bash\nexit 0\n' > $SB/bin/systemd-analyze
-  printf '#!/bin/bash\nexit 0\n' > $SB/bin/sleep
+  printf '#!/bin/bash\n[ -z "${SLOW_SLEEP:-}" ] || exec /usr/bin/sleep 4\nexit 0\n' > $SB/bin/sleep
   printf '#!/bin/bash\necho Avail; echo 20000000000\n' > $SB/bin/df
   printf '#!/bin/bash\nexec python "$@"\n' > $SB/bin/python3
   chmod +x $SB/bin/*
@@ -122,6 +122,18 @@ check "exit 1" '[ "$rc" = 1 ]'
 check "crontab restored" 'crontab_is_original'
 check "unit restored, aux on stage 1" '[ "$(cat $SB/etc/recorder_v4_aux.service)" = "OLD UNIT stage 1" ] && [ "$(cat $SB/aux_running_on)" = "stage 1" ]'
 check "restored.ok" '[ -e $(L)/restored.ok ]'
+rm -rf $SB
+
+echo "G: a TERM signal after the unit swap -> every change undone, aux back on stage 1"
+setup
+SLOW_SLEEP=1 PATH=$SB/bin:$PATH bash $SB/install.sh > $SB/out.txt 2>&1 &
+pid=$!
+for i in $(seq 1 40); do [ -e $SB/aux_running_on ] && break; /usr/bin/sleep 0.25; done
+kill -TERM $pid
+wait $pid; echo $? > $SB/rc
+check "interrupted run exits 1" '[ "$(cat $SB/rc)" = 1 ] && grep -q "interrupted by a signal" $(L)/stopped.txt'
+check "unit restored, aux on stage 1" '[ "$(cat $SB/etc/recorder_v4_aux.service)" = "OLD UNIT stage 1" ] && [ "$(cat $SB/aux_running_on)" = "stage 1" ]'
+check "watchdog restored, restored.ok" '[ "$(cat $SB/usr/rv4prod_watch.py)" = "OLD WATCH" ] && [ -e $(L)/restored.ok ]'
 rm -rf $SB
 
 echo "E: an unknown leftover record directory = STOP, nothing changed"

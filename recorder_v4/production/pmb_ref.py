@@ -21,10 +21,13 @@ each written to a ".refwip" file (never matched by the raw sink's recovery globs
 complete when both files exist, the body's sha256 equals the manifest's and the rebuild is verified.
 Stage 2 deletes nothing except its own uncommitted .refwip files.
 
-Disk bounds (QMS #120 S2-R2b): the run starts only with >= ADMIT_FREE_B free; a chunk starts only with >= RESERVE_B +
-its source gz size + HEADROOM_B free; while writing, free space is checked every CHECK_BYTES of output and every
-CHECK_LINES lines, and the chunk is aborted (its .refwip removed) when free space falls below RESERVE_B + HEADROOM_B or
-the body grows beyond the source gz size.  The rebuild never writes.  Memory: the rebuild holds witness payloads for
+Disk and time bounds (QMS #120 S2-R2b, #121): the run starts only with >= ADMIT_FREE_B free; a chunk starts only with
+>= RESERVE_B + its source gz size + MANIFEST_MAX_B + HEADROOM_B free.  A guard (free space >= RESERVE_B + HEADROOM_B,
+and the chunk's time limit CHUNK_MAX_S or the run's --max-minutes deadline, whichever is first) runs at every phase
+boundary (witness verification, before and after the body, before publication) and inside the encode and rebuild
+loops at least every 2,000 lines, CHECK_BYTES of output, CHECK_LINES lines or CHECK_S seconds.  Output is bounded: the
+body by the source gz size, the manifest by MANIFEST_MAX_B (serialized and measured before it is written).  An abort
+removes only the attempt's .refwip files.  The rebuild never writes.  Memory: the rebuild holds witness payloads for
 the +-(30 + 5) s window only, capped at MAX_WINDOW_BYTES (the chunk is skipped above it; the source stays).
 
 Usage:  pmb_ref.py compact RAW_ROOT [--aux-ns second] [--main-ns dev] [--max-chunks 20] [--max-minutes 45]
@@ -52,9 +55,12 @@ MARGIN_NS = 5 * 10 ** 9                         # tolerance for receive-time jit
 MAX_WINDOW_BYTES = 160 * 2 ** 20
 ADMIT_FREE_B = 8_000_000_000
 RESERVE_B = 6_000_000_000
-HEADROOM_B = 500_000_000                        # concurrent writers while one chunk runs (main + aux < 1 MB/s)
-CHECK_BYTES = 4 * 2 ** 20
+HEADROOM_B = 500_000_000                        # concurrent writers between two checks: main + aux peak ~4 MB/s raw
+CHECK_BYTES = 4 * 2 ** 20                       # (2026-10-15) for <= CHECK_S, plus this chunk's own output
 CHECK_LINES = 50_000
+CHECK_S = 5.0
+CHUNK_MAX_S = 900.0                             # one chunk's time limit (a 270k-line chunk took ~110 s at 50 % CPU)
+MANIFEST_MAX_B = 4 * 2 ** 20
 WIP = ".refwip"
 LOCK = "/run/lock/rv4_pmb_ref.lock"
 SLACK_S = (W_NS + MARGIN_NS) / 1e9 + 5.0        # witness selection by wall time
@@ -395,7 +401,7 @@ def encode(src_path: Path, witness_paths: list[Path], out_fh, on_progress: Calla
                     b = fbits(v)
                     put(b - prev["f:" + k], out)
                     prev["f:" + k] = b
-        if len(out) >= 1 << 20 or n % CHECK_LINES == 0:
+        if len(out) >= 1 << 20 or n % 2000 == 0:            # the caller's checks run at least every 2,000 lines
             out_fh.write(out)
             out.clear()
             on_progress(n)
@@ -406,7 +412,8 @@ def encode(src_path: Path, witness_paths: list[Path], out_fh, on_progress: Calla
 
 
 # ------------------------------------------------------------------------------------------------------- decoder
-def rebuild(body_path: Path, dictionary: dict, witness_paths: list[Path]) -> dict:
+def rebuild(body_path: Path, dictionary: dict, witness_paths: list[Path],
+            tick: Callable[[], None] = lambda: None) -> dict:
     """Streams the rebuild: {raw_sha256, raw_lines, window_peak_bytes}.  Each line is assembled from exact JSON pieces
     (key literals, dictionary literals, int and float text, payload literals); nothing is written.  Raises ValueError
     when a reference cannot be resolved or the window would exceed MAX_WINDOW_BYTES."""
@@ -480,6 +487,8 @@ def rebuild(body_path: Path, dictionary: dict, witness_paths: list[Path]) -> dic
                     parts.append(kl + float.__repr__(bitsf(prev["f:" + k])))
             h.update(("{" + ",".join(parts) + "}\n").encode("utf-8"))
             n += 1
+            if n % 2000 == 0:
+                tick()                                        # the caller's time and disk guard
     return {"raw_sha256": h.hexdigest(), "raw_lines": n, "window_peak_bytes": peak}
 
 
@@ -490,6 +499,8 @@ def ref_paths(src: dict) -> tuple[Path, Path]:
 
 
 def pair_complete(src: dict) -> bool:
+    """Both files present, the manifest names this source, the rebuild was verified and the body's bytes and sha256
+    equal the manifest's (a damaged body of the same size is redone)."""
     body, man = ref_paths(src)
     try:
         rm = json.load(open(man))
@@ -497,53 +508,71 @@ def pair_complete(src: dict) -> bool:
         return False
     if not body.is_file() or rm.get("source", {}).get("gz_sha256") != src["gz_sha256"]:
         return False
-    return bool((rm.get("rebuild") or {}).get("verified")) and body.stat().st_size == rm["ref"]["bytes"]
+    if not (rm.get("rebuild") or {}).get("verified"):
+        return False
+    n, sha, _ = file_hashes(body)
+    return n == rm["ref"]["bytes"] and sha == rm["ref"]["sha256"]
 
 
-def compact_one(src: dict, main_ns: Path, root: Path) -> dict:
+def compact_one(src: dict, main_ns: Path, root: Path, run_deadline: float = float("inf")) -> dict:
+    """One chunk.  Every phase boundary and the two long loops call guard(): it aborts the chunk when its time limit
+    (CHUNK_MAX_S, or the run's deadline) has passed or free space is below RESERVE_B + HEADROOM_B.  Output is bounded:
+    the body by the source gz size, the manifest by MANIFEST_MAX_B (serialized before it is written).  On abort only
+    this attempt's .refwip files are removed; sources and witnesses are never touched."""
     out = {"source": src["gz"], "session": Path(src["_dir"]).name}
+    t0 = time.monotonic()
+    deadline = min(run_deadline, t0 + CHUNK_MAX_S)
+
+    def guard(where: str) -> None:
+        if time.monotonic() > deadline:
+            raise Abort(f"time limit reached ({where})")
+        if free_bytes(root) < RESERVE_B + HEADROOM_B:
+            raise Abort(f"free space below the reserve ({where})")
     wit, why = witness_plan(src, main_ns)
     if why:
         return {**out, "result": "deferred", "why": why}
-    if free_bytes(root) < RESERVE_B + src["gz_bytes"] + HEADROOM_B:
+    if free_bytes(root) < RESERVE_B + src["gz_bytes"] + MANIFEST_MAX_B + HEADROOM_B:
         return {**out, "result": "skipped", "why": "disk below the per-chunk reserve"}
-    ok, _ = verify_chunk(src)
-    if not ok:
-        return {**out, "result": "failed", "why": "source gz does not match its manifest"}
-    wrec = []
-    for w in wit:
-        ok, md5 = verify_chunk(w)
-        if not ok:
-            return {**out, "result": "failed", "why": f"witness {w['gz']} missing or not matching its manifest"}
-        wrec.append({"namespace": main_ns.name, "session": Path(w["_dir"]).name, "gz": w["gz"],
-                     "gz_bytes": w["gz_bytes"], "gz_sha256": w["gz_sha256"], "raw_sha256": w["raw_sha256"], "md5": md5})
-    wpaths = [Path(w["_dir"]) / w["gz"] for w in wit]
     body, man = ref_paths(src)
     wip = body.with_name(body.name + WIP)
-    t0 = time.monotonic()
+    mwip = man.with_name(man.name + WIP)
     try:
+        ok, _ = verify_chunk(src)
+        if not ok:
+            raise Abort("source gz does not match its manifest")
+        wrec = []
+        for w in wit:
+            guard("witness verification")
+            ok, md5 = verify_chunk(w)
+            if not ok:
+                raise Abort(f"witness {w['gz']} missing or not matching its manifest")
+            wrec.append({"namespace": main_ns.name, "session": Path(w["_dir"]).name, "gz": w["gz"],
+                         "gz_bytes": w["gz_bytes"], "gz_sha256": w["gz_sha256"], "raw_sha256": w["raw_sha256"],
+                         "md5": md5})
+        wpaths = [Path(w["_dir"]) / w["gz"] for w in wit]
+        guard("before the body")
         with open(wip, "wb") as raw_fh:
-            last_check = [0]
+            last = {"size": 0, "t": time.monotonic()}
 
-            def progress(_n: int) -> None:
+            def progress(n: int) -> None:
                 size = raw_fh.tell()
                 if size > src["gz_bytes"]:
                     raise Abort("reference body larger than its source")
-                if size - last_check[0] >= CHECK_BYTES or _n % CHECK_LINES == 0:
-                    last_check[0] = size
-                    if free_bytes(root) < RESERVE_B + HEADROOM_B:
-                        raise Abort("free space fell below the reserve")
+                now = time.monotonic()
+                if size - last["size"] >= CHECK_BYTES or n % CHECK_LINES == 0 or now - last["t"] >= CHECK_S:
+                    last.update(size=size, t=now)
+                    guard("encoding")
             with gzip.GzipFile(fileobj=raw_fh, mode="wb", compresslevel=9, mtime=0) as gz:
                 enc = encode(Path(src["_dir"]) / src["gz"], wpaths, gz, progress)
             raw_fh.flush()
             os.fsync(raw_fh.fileno())
         if wip.stat().st_size > src["gz_bytes"]:
             raise Abort("reference body larger than its source")
-        rb = rebuild(wip, enc["dictionary"], wpaths)
+        guard("after the body")
+        rb = rebuild(wip, enc["dictionary"], wpaths, tick=lambda: guard("rebuild"))
         if rb["raw_sha256"] != src["raw_sha256"] or rb["raw_lines"] != src["raw_lines"]:
             raise Abort(f"rebuild differs ({rb['raw_lines']} lines)")
         bn, bsha, _ = file_hashes(wip)
-        durable(wip, body)
         rm = {"tool": "pmb_ref.py", "format": FORMAT, "encoder_sha256": file_hashes(Path(__file__))[1],
               "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "window_s": W_NS // 10 ** 9,
               "source": {"namespace": Path(src["_dir"]).parent.name, "session": Path(src["_dir"]).name,
@@ -552,17 +581,22 @@ def compact_one(src: dict, main_ns: Path, root: Path) -> dict:
               "witnesses": wrec, "ref": {"name": body.name, "bytes": bn, "sha256": bsha},
               "dictionary": enc["dictionary"], "stats": enc["stats"],
               "rebuild": {"verified": True, **rb}}
-        mwip = man.with_name(man.name + WIP)
-        with open(mwip, "w", encoding="utf-8") as fh:
-            json.dump(rm, fh, separators=(",", ":"))
+        mbytes = json.dumps(rm, separators=(",", ":")).encode("utf-8")
+        if len(mbytes) > MANIFEST_MAX_B:
+            raise Abort(f"manifest larger than MANIFEST_MAX_B ({len(mbytes)} bytes)")
+        guard("before publication")
+        durable(wip, body)
+        with open(mwip, "wb") as fh:
+            fh.write(mbytes)
             fh.flush()
             os.fsync(fh.fileno())
         durable(mwip, man)
-        return {**out, "result": "compacted", "ref_bytes": bn, "source_gz_bytes": src["gz_bytes"],
-                "ratio": round(bn / src["gz_bytes"], 4), "witnesses": len(wrec), **enc["stats"],
-                "window_peak_bytes": rb["window_peak_bytes"], "seconds": round(time.monotonic() - t0, 1)}
+        return {**out, "result": "compacted", "ref_bytes": bn, "manifest_bytes": len(mbytes),
+                "source_gz_bytes": src["gz_bytes"], "ratio": round(bn / src["gz_bytes"], 4), "witnesses": len(wrec),
+                **enc["stats"], "window_peak_bytes": rb["window_peak_bytes"],
+                "seconds": round(time.monotonic() - t0, 1)}
     except (Abort, ValueError, OSError) as e:
-        for p in (wip, man.with_name(man.name + WIP)):
+        for p in (wip, mwip):
             try:
                 p.unlink()
             except FileNotFoundError:
@@ -592,7 +626,7 @@ def compact(root: str, aux_ns: str = "second", main_ns: str = "dev", max_chunks:
         if summary["done"] + summary["failed"] >= max_chunks or time.monotonic() > t_end:
             summary["pending"] += 1
             continue
-        r = compact_one(m, rootp / main_ns, rootp)
+        r = compact_one(m, rootp / main_ns, rootp, run_deadline=t_end)
         emit(json.dumps(r, separators=(",", ":")))
         summary[{"compacted": "done"}.get(r["result"], r["result"])] += 1
     return summary

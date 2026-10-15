@@ -162,3 +162,48 @@ def test_the_rebuild_window_cap_fails_closed(tmp_path, monkeypatch):
     monkeypatch.setattr(P, "MAX_WINDOW_BYTES", 2000)
     s, rows = run(tmp_path)
     assert rows[0]["result"] == "failed" and "MAX_WINDOW_BYTES" in rows[0]["why"] and not ref_manifest(src).exists()
+
+
+def test_the_manifest_is_capped_before_it_is_written(tmp_path, monkeypatch):
+    src = scenario(tmp_path)
+    monkeypatch.setattr(P, "MANIFEST_MAX_B", 100)
+    s, rows = run(tmp_path)
+    assert rows[0]["result"] == "failed" and "MANIFEST_MAX_B" in rows[0]["why"]
+    assert not ref_manifest(src).exists() and not list(tmp_path.rglob("*" + P.WIP))
+    assert not (src.parent / src.name.replace(".jsonl.gz", ".ref.gz")).exists()     # nothing published
+
+
+def test_the_time_limit_stops_a_chunk_in_flight(tmp_path, monkeypatch):
+    src = scenario(tmp_path)
+    monkeypatch.setattr(P, "CHUNK_MAX_S", 0.0)
+    s, rows = run(tmp_path)
+    assert rows[0]["result"] == "failed" and "time limit" in rows[0]["why"] and src.is_file()
+    assert not list(tmp_path.rglob("*" + P.WIP))
+
+
+def test_disk_is_checked_again_after_the_rebuild(tmp_path, monkeypatch):
+    src = scenario(tmp_path)
+    rebuilt = []
+    real = P.rebuild
+
+    def rebuild(*a, **k):
+        r = real(*a, **k)
+        rebuilt.append(1)
+        return r
+    monkeypatch.setattr(P, "rebuild", rebuild)
+    monkeypatch.setattr(P, "free_bytes", lambda p: 1e9 if rebuilt else 20e9)   # the disk fills during the rebuild
+    s, rows = run(tmp_path)
+    assert rebuilt and rows[0]["result"] == "failed" and "reserve (after" not in rows[0]["why"]
+    assert "before publication" in rows[0]["why"] and not ref_manifest(src).exists()
+    assert not (src.parent / src.name.replace(".jsonl.gz", ".ref.gz")).exists() and not list(tmp_path.rglob("*" + P.WIP))
+
+
+def test_a_damaged_body_of_the_same_size_is_redone(tmp_path):
+    src = scenario(tmp_path)
+    run(tmp_path)
+    body = src.parent / src.name.replace(".jsonl.gz", ".ref.gz")
+    b = bytearray(body.read_bytes())
+    b[len(b) // 2] ^= 0xFF
+    body.write_bytes(bytes(b))
+    s, rows = run(tmp_path)
+    assert s["done"] == 1 and P.verify(str(ref_manifest(src)), str(tmp_path))["ok"]
