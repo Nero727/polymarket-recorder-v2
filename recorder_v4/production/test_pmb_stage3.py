@@ -53,11 +53,13 @@ def world(tmp_path, **drive_kw):
     return root, src, drive, sec, dev
 
 
-def rebuild_result(tmp_path, result="pass", at=NOW - 3600, name="20261016T021500Z"):
+def rebuild_result(tmp_path, result="pass", at=NOW - 600, name="this_run"):
+    """This run's supervised result file (the prune reads exactly this file)."""
     d = tmp_path / "rebuild"
     d.mkdir(exist_ok=True)
-    (d / f"remote_rebuild_{name}.json").write_text(json.dumps({"result": result, "at": at, "stamp": name}))
-    return d
+    p = d / f"remote_rebuild_{name}.json"
+    p.write_text(json.dumps({"result": result, "at": at, "supervised_at": at, "invocation": name}))
+    return p
 
 
 def do_prune(tmp_path, root, sec, dev, rdir, delete=True, now=NOW):
@@ -125,15 +127,16 @@ def test_each_condition_alone_blocks_deletion(tmp_path):
         assert s["deleted"] == 0 and src.exists(), kw
 
 
-def test_the_latest_remote_rebuild_must_pass_and_be_fresh(tmp_path):
+def test_only_this_runs_passing_rebuild_authorizes_deletion(tmp_path):
     root, src, drive, sec, dev = world(tmp_path)
-    rdir = rebuild_result(tmp_path, "pass", name="20261015T021500Z")
-    rebuild_result(tmp_path, "failed", name="20261016T021500Z")       # a later failure vetoes an older pass
-    s, rows = do_prune(tmp_path, root, sec, dev, rdir)
-    assert s["deleted"] == 0 and src.exists() and s["latest_remote_rebuild"]["result"] == "failed"
-    shutil.rmtree(rdir)
-    s, rows = do_prune(tmp_path, root, sec, dev, rebuild_result(tmp_path, "pass", at=NOW - 49 * 3600))
-    assert s["deleted"] == 0 and src.exists()                        # older than 48 h
+    s, rows = do_prune(tmp_path, root, sec, dev, rebuild_result(tmp_path, "failed"))
+    assert s["deleted"] == 0 and src.exists() and s["remote_rebuild"]["result"] == "failed"
+    s, rows = do_prune(tmp_path, root, sec, dev, rebuild_result(tmp_path, "pass", at=NOW - 4 * 3600, name="old"))
+    assert s["deleted"] == 0 and src.exists()                        # not this run's (older than 3 h)
+    s, rows = do_prune(tmp_path, root, sec, dev, tmp_path / "missing.json")
+    assert s["deleted"] == 0 and src.exists()                        # absent result
+    s, rows = do_prune(tmp_path, root, sec, dev, None)
+    assert s["deleted"] == 0 and src.exists()
 
 
 def test_an_interrupted_deletion_completes_only_from_the_ledger(tmp_path):
@@ -150,7 +153,6 @@ def test_an_interrupted_deletion_completes_only_from_the_ledger(tmp_path):
 def test_a_fallback_chunk_on_drive_is_removed_after_its_retention(tmp_path):
     root = tmp_path / "raw"
     src = F.scenario(root)                                           # never compacted: full upload
-    sec = drive_listing(root, tmp_path / "drive", "second", tmp_path / "second.md5")
     late = F.T0 + 37 * 3600
     sec = tmp_path / "second.md5"
     files = S.uploads(str(root / "second"), now=late)
@@ -178,32 +180,119 @@ def fake_copy(drive):
     return copy
 
 
-def test_remote_rebuild_from_drive_alone(tmp_path):
+def worker(tmp_path, sec, dev, drive, copy=None, name="w"):
+    scratch = tmp_path / f"scratch_{name}"
+    scratch.mkdir()
+    res = tmp_path / f"result_{name}.json"
+    r = S.remote_rebuild_worker(scratch, res, "inv-" + name, str(sec), str(dev), "drive:x", now=F.T0 + 3600,
+                                copy=copy or fake_copy(drive))
+    assert json.loads(res.read_text())["invocation"] == "inv-" + name
+    return r
+
+
+def test_the_worker_rebuilds_from_drive_alone(tmp_path):
     root, src, drive, sec, dev = world(tmp_path)
     shutil.rmtree(root)                                              # nothing local: Drive must suffice
-    r = S.remote_rebuild(str(tmp_path / "unused"), str(tmp_path / "res"), str(sec), str(dev), "drive:x",
-                         now=F.T0 + 3600, copy=fake_copy(drive), free=lambda p: 20 * 10 ** 9)
+    r = worker(tmp_path, sec, dev, drive)
     assert r["result"] == "pass" and r["rebuild"]["raw_lines"] > 0
-    assert list((tmp_path / "res").glob("remote_rebuild_*.json")) and not list((tmp_path / "res").glob(".scratch*"))
 
 
-def test_remote_rebuild_fails_or_aborts_safely(tmp_path):
+def test_the_worker_fails_on_a_damaged_drive_copy_and_aborts_on_transfer_errors(tmp_path):
     root, src, drive, sec, dev = world(tmp_path)
     wit = next((drive / "dev" / "session_M1").glob("pm_*.jsonl.gz"))
-    good = wit.read_bytes()
-    bad = bytearray(good)
+    bad = bytearray(wit.read_bytes())
     bad[len(bad) // 2] ^= 0xFF
-    wit.write_bytes(bytes(bad))                                      # Drive copy damaged
-    r = S.remote_rebuild("x", str(tmp_path / "r1"), str(sec), str(dev), "drive:x", now=F.T0 + 3600,
-                         copy=fake_copy(drive), free=lambda p: 20 * 10 ** 9)
+    wit.write_bytes(bytes(bad))
+    r = worker(tmp_path, sec, dev, drive, name="a")
     assert r["result"] == "failed" and "witness" in r["why"]
-    wit.write_bytes(good)
-    r = S.remote_rebuild("x", str(tmp_path / "r2"), str(sec), str(dev), "drive:x", now=F.T0 + 3600,
-                         copy=fake_copy(drive), free=lambda p: 6 * 10 ** 9)       # below reserve + headroom
-    assert r["result"] == "aborted" and not list((tmp_path / "r2").glob(".scratch*"))
 
     def boom(*a, **k):
         raise subprocess.TimeoutExpired("rclone", 1)
-    r = S.remote_rebuild("x", str(tmp_path / "r3"), str(sec), str(dev), "drive:x", now=F.T0 + 3600, copy=boom,
-                         free=lambda p: 20 * 10 ** 9)
-    assert r["result"] == "aborted" and not list((tmp_path / "r3").glob(".scratch*"))
+    r = worker(tmp_path, sec, dev, drive, copy=boom, name="b")
+    assert r["result"] == "aborted"
+
+
+def test_the_real_rclone_adapter_creates_its_destination_first(tmp_path, monkeypatch):
+    seen = {}
+
+    def run(cmd, check, timeout):
+        dest, lst = Path(cmd[3]), Path(cmd[cmd.index("--files-from") + 1])
+        seen.update(dest_exists=dest.is_dir(), files=lst.read_text().split(), list_outside=lst.parent != dest)
+    monkeypatch.setattr(S.subprocess, "run", run)
+    S.rclone_copy("drive:x/second", ["a/b.gz", "a/c.json"], tmp_path / "s" / "second", 10, 5)
+    assert seen == {"dest_exists": True, "files": ["a/b.gz", "a/c.json"], "list_outside": True}
+    assert not list((tmp_path / "s").glob(".files_*"))
+
+
+def fake_launcher(script):
+    """A worker stand-in in a real subprocess: script(scratch, result, invocation) -> python source."""
+    def launch(unit, argv):
+        a = dict(zip(argv[1::2], argv[2::2]))
+        return subprocess.Popen([sys.executable, "-c", script(a["--scratch"], a["--result"], a["--invocation"])])
+    return launch
+
+
+def kill(unit, proc):
+    proc.kill()
+
+
+def supervise(tmp_path, script, **kw):
+    out = tmp_path / "res"
+    r, path = S.supervise_rebuild(str(out), "s.md5", "d.md5", "drive:x", launcher=fake_launcher(script), kill=kill,
+                                  poll_s=0.05, **kw)
+    assert path.exists() and json.loads(path.read_text())["invocation"] == r["invocation"]
+    assert not list(out.glob(".scratch_*")) and not list(out.glob(".worker_*"))
+    return r, path
+
+
+def test_the_supervisor_publishes_the_workers_pass(tmp_path):
+    def script(scratch, result, inv):
+        return f"import json; open({result!r}, 'w').write(json.dumps({{'invocation': {inv!r}, 'result': 'pass'}}))"
+    r, path = supervise(tmp_path, script, free=lambda p: 20 * 10 ** 9)
+    assert r["result"] == "pass"
+
+
+def test_a_worker_that_dies_without_a_result_is_aborted(tmp_path):
+    r, _ = supervise(tmp_path, lambda s, res, inv: "import os; os._exit(9)", free=lambda p: 20 * 10 ** 9)
+    assert r["result"] == "aborted" and "without a valid result" in r["why"]
+    r, _ = supervise(tmp_path, lambda s, res, inv: f"open({res!r}, 'w').write('{{}}')", free=lambda p: 20 * 10 ** 9)
+    assert r["result"] == "aborted"                                  # a result of another invocation is not accepted
+
+
+def test_the_scratch_limit_the_deadline_and_the_reserve_kill_the_worker(tmp_path, monkeypatch):
+    grow = lambda s, res, inv: (f"import time; f = open({s!r} + '/big', 'wb')\n"
+                                "for i in range(200):\n    f.write(b'x' * 100000); f.flush(); time.sleep(0.01)\n"
+                                "time.sleep(30)")
+    monkeypatch.setattr(S, "SCRATCH_MAX_B", 1_000_000)
+    r, _ = supervise(tmp_path / "a", grow, free=lambda p: 20 * 10 ** 9)
+    assert r["result"] == "aborted" and "scratch" in r["why"]
+    monkeypatch.setattr(S, "SCRATCH_MAX_B", 400_000_000)
+    r, _ = supervise(tmp_path / "b", lambda s, res, inv: "import time; time.sleep(30)", free=lambda p: 20 * 10 ** 9,
+                     total_max_s=0.5)
+    assert r["result"] == "aborted" and "deadline" in r["why"]
+    calls = []
+
+    def free(p):
+        calls.append(1)
+        return 20 * 10 ** 9 if len(calls) == 1 else 1 * 10 ** 9      # admitted, then the disk fills
+    r, _ = supervise(tmp_path / "c", lambda s, res, inv: "import time; time.sleep(30)", free=free)
+    assert r["result"] == "aborted" and "reserve" in r["why"]
+
+
+def test_admission_names_and_cleanup_failures(tmp_path, monkeypatch):
+    launched = []
+
+    def launch(unit, argv):
+        launched.append(unit)
+        raise AssertionError("must not launch")
+    r, path = S.supervise_rebuild(str(tmp_path / "res"), "s", "d", "drive:x", launcher=launch, kill=kill,
+                                  free=lambda p: 5 * 10 ** 9)
+    assert r["result"] == "aborted" and not launched and path.exists()
+    script = lambda s, res, inv: f"import json; open({res!r}, 'w').write(json.dumps({{'invocation': {inv!r}, 'result': 'pass'}}))"
+    r1, p1 = supervise(tmp_path / "n", script, free=lambda p: 20 * 10 ** 9)
+    r2, p2 = supervise(tmp_path / "n", script, free=lambda p: 20 * 10 ** 9)
+    assert p1 != p2 and r1["invocation"] != r2["invocation"]          # same second, distinct results
+    monkeypatch.setattr(S.shutil, "rmtree", lambda p, onerror=None: onerror(None, str(p), (OSError, OSError("busy"), None)))
+    r, path = S.supervise_rebuild(str(tmp_path / "f"), "s", "d", "drive:x", launcher=fake_launcher(script), kill=kill,
+                                  free=lambda p: 20 * 10 ** 9, poll_s=0.05)
+    assert r["result"] == "aborted" and r["cleanup_errors"]

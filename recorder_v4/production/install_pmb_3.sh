@@ -14,8 +14,8 @@ I=/home/ubuntu/rv4_pmb3_incoming; Q=/home/ubuntu/rv4_quality; L=/home/ubuntu/rv4
 G=/home/ubuntu/.config/gdrive/sync_rv4raw.sh; P=/usr/local/lib/rv4prod/pmb_stage3.py
 CRON="15 2 * * * $Q/pmb_stage3.sh >> $Q/pmb_stage3.log 2>&1"
 SHA_SYNC=2c1cdf7a4a3cbf46675bd45c1a20d2446a07778860149819c71c10ffcfbbae31
-SHA_PY=f5df1667d7846eccb2add97cd5deb3c6d6b6341591614d1941e58c9c05fefa8d
-SHA_SH=3edad14fe42903e24919829bbd40ec2391b549cf15ac6c836f29d521339d6aaf
+SHA_PY=21afa0995469d0eb4245933d84c091592f893d0764ebf2b7a2cff253f0284d06
+SHA_SH=399b140a975748a9225dc53bab041d11ee15b6cafc7ce705c0d9884077f9b4b1
 ts=$(date -u +%Y%m%dT%H%M%SZ)
 if [ -e $L ]; then
   [ -e $L/restored.ok ] && [ ! -e $L/done ] || { echo "STOP: $L exists and is not a restored failed run" >&2; exit 1; }

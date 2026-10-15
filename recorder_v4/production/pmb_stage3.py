@@ -6,22 +6,28 @@ Subcommands (namespace NS_DIR = /srv/rv4prod/raw/second):
                              source manifest (pmb_*.manifest.json); the reference pair (body and manifest) of every
                              complete pair; the full chunk of a source without a complete pair 36 h after its end
                              (fallback).  Never a full chunk otherwise.
-  remote-rebuild NS_DIR OUT --drive-md5-second F --drive-md5-dev F --remote REMOTE
-                             (ubuntu; rclone)  choose one reference pair on Drive whose source hour lies in the last
-                             48 h (lowest sha256 of its name), download it, its source manifest and every witness into
-                             a scratch directory, check each file against the recorded sizes and hashes, rebuild it
-                             with pmb_ref.rebuild and compare with the source raw_sha256 / raw_lines.  Bounded
-                             (S3-R1): the download is admitted only when free space >= RESERVE_B + HEADROOM_B + the
-                             declared bytes, capped with rclone --max-transfer, and limited to DOWNLOAD_MAX_S; the
-                             rebuild runs under a time and disk guard (REBUILD_MAX_S, the reserve); memory and CPU by
-                             the wrapper's scope.  Any limit -> result "aborted" (not a pass); the scratch directory
-                             is always removed; nothing is deleted.  Writes OUT/remote_rebuild_<stamp>.json once.
-  prune NS_DIR --drive-md5-second F --drive-md5-dev F --rebuild-dir D --ledger L [--delete]
+  supervise-rebuild - OUT --drive-md5-second F --drive-md5-dev F --remote REMOTE
+                             (ubuntu, OUTSIDE the cap; QMS #125 S3-R1)  admits the run only with free >= RESERVE_B +
+                             HEADROOM_B + SCRATCH_MAX_B, starts the worker in a named systemd scope (250 MB, half a
+                             core), and every 2 s checks the disk reserve, the scratch size (<= SCRATCH_MAX_B) and the
+                             external deadline TOTAL_MAX_S (download, hashing and rebuild together); a breach kills
+                             the whole scope (rclone included).  It always removes the scratch (a cleanup error makes
+                             the result aborted) and publishes exactly one result under a unique name
+                             OUT/remote_rebuild_<time>_<pid>_<random>.json; a worker that died without a valid result
+                             for this invocation gives "aborted".  The last output line is that file's path.
+  remote-rebuild-worker      (the capped worker)  chooses one reference pair on Drive whose source hour lies in the last
+                             48 h (lowest sha256 of its name), downloads it, its source manifest and every witness
+                             (rclone, --max-transfer as a second cap), checks every file against the recorded sizes,
+                             hashes and the Drive md5 listing, rebuilds with pmb_ref.rebuild and compares with the
+                             source raw_sha256 / raw_lines; result pass / failed / aborted / no_candidate.
+  prune NS_DIR --drive-md5-second F --drive-md5-dev F --rebuild-result R --ledger L [--delete --enable-flag E]
                              (capture user)  delete a full chunk X only when (1) its local reference pair is complete
                              and names X's gz_sha256 and raw_sha256, (2) Drive holds the reference body, the reference
-                             manifest and X's source manifest md5-equal to the local files, (3) every witness is on
-                             Drive with the md5 recorded at compaction, (4) the LATEST remote-rebuild result in D
-                             passed and is at most 48 h old (a later failed or aborted result vetoes).  Order: a ledger
+                             manifest and X's source manifest md5-equal to the local files (in the listings taken by
+                             this run under the sync lock), (3) every witness is on Drive with the md5 recorded at
+                             compaction, (4) R, THIS run's supervised rebuild result, passed within the last 3 h (an
+                             absent, failed or aborted result vetoes; QMS #125 S3-R1b).  --delete needs an existing
+                             enable-flag file.  Order: a ledger
                              intent line (fsynced) BEFORE each unlink, then the unlink, then a done line.  A source
                              manifest without its gz is deleted only if the ledger holds the gz intent and (2) still
                              holds; else kept and reported.  Fallback chunks (full chunk on Drive md5-equal, with its
@@ -34,6 +40,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -47,11 +54,13 @@ import pmb_ref  # noqa: E402
 
 FALLBACK_AFTER_S = 36 * 3600
 RETAIN_S = 24 * 3600
-REBUILD_FRESH_S = 48 * 3600
+REBUILD_FRESH_S = 48 * 3600                     # candidate pairs: source hour within the last 48 h
+REBUILD_CURRENT_S = 3 * 3600                    # the prune accepts only this run's result (at most 3 h old)
 RESERVE_B = 6_000_000_000
 HEADROOM_B = 500_000_000
+SCRATCH_MAX_B = 400_000_000                     # hard scratch limit, polled by the supervisor
 DOWNLOAD_MAX_S = 900
-REBUILD_MAX_S = 900
+TOTAL_MAX_S = 1800                              # external deadline of the whole worker (download, hashing, rebuild)
 
 
 def md5_file(p: Path) -> str:
@@ -139,24 +148,38 @@ def choose_pair(second_md5: dict, now: float) -> Optional[str]:
     return min(cands, key=lambda p: hashlib.sha256(p.encode()).hexdigest()) if cands else None
 
 
+def dir_bytes(d: Path) -> int:
+    total = 0
+    for root, _, files in os.walk(d):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(root, f))
+            except OSError:
+                pass
+    return total
+
+
 def rclone_copy(remote: str, files: list, dest: Path, max_bytes: int, timeout_s: float) -> None:
-    lst = dest / ".files"
+    """rclone copy of the listed files into dest (created first); --max-transfer as a second cap behind the
+    supervisor's scratch limit; the list file sits next to dest, never inside the copy."""
+    dest.mkdir(parents=True, exist_ok=True)
+    lst = dest.parent / f".files_{dest.name}"
     lst.write_text("\n".join(files) + "\n")
-    subprocess.run(["rclone", "copy", remote, str(dest), "--files-from", str(lst), "--max-transfer",
-                    str(max_bytes), "--transfers", "2", "-q"], check=True, timeout=timeout_s)
-    lst.unlink()
+    try:
+        subprocess.run(["rclone", "copy", remote, str(dest), "--files-from", str(lst), "--max-transfer",
+                        str(max(1, max_bytes)), "--transfers", "2", "-q"], check=True, timeout=timeout_s)
+    finally:
+        lst.unlink()
 
 
-def remote_rebuild(ns_dir: str, out_dir: str, second_md5_file: str, dev_md5_file: str, remote: str,
-                   now: Optional[float] = None, copy: Callable = rclone_copy,
-                   free: Callable[[Path], int] = lambda p: shutil.disk_usage(p).free) -> dict:
+def remote_rebuild_worker(scratch: Path, result_path: Path, invocation: str, second_md5_file: str,
+                          dev_md5_file: str, remote: str, now: Optional[float] = None, copy: Callable = rclone_copy) -> dict:
+    """The capped worker: download one pair and its witnesses from Drive into scratch (created by the supervisor),
+    verify every file, rebuild, and write its result to result_path.  The supervisor enforces the disk reserve, the
+    scratch limit and the deadline from outside, kills this worker on a breach and always removes scratch."""
     now = time.time() if now is None else now
-    out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
     second_md5, dev_md5 = read_md5_list(second_md5_file), read_md5_list(dev_md5_file)
-    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
-    res = {"tool": "pmb_stage3.py remote-rebuild", "at": now, "stamp": stamp, "result": None}
-    scratch = out / f".scratch_{stamp}_{os.getpid()}"
+    res = {"tool": "pmb_stage3.py remote-rebuild", "invocation": invocation, "at": now, "result": None}
     try:
         pick = choose_pair(second_md5, now)
         if pick is None:
@@ -164,8 +187,6 @@ def remote_rebuild(ns_dir: str, out_dir: str, second_md5_file: str, dev_md5_file
             return res
         res["pair"] = pick
         sess = pick.split("/")[0]
-        scratch.mkdir()
-        # the reference manifest first (small), then the declared bytes of everything else
         copy(remote + "/second", [pick], scratch / "second", 10 * 2 ** 20, 120)
         rm_path = scratch / "second" / pick
         if md5_file(rm_path) != second_md5[pick]:
@@ -177,12 +198,11 @@ def remote_rebuild(ns_dir: str, out_dir: str, second_md5_file: str, dev_md5_file
         wits = [f"{w['session']}/{w['gz']}" for w in rm["witnesses"]]
         declared = rm["ref"]["bytes"] + sum(w["gz_bytes"] for w in rm["witnesses"]) + 2 ** 20
         res["declared_bytes"] = declared
-        if free(out) < RESERVE_B + HEADROOM_B + declared:
-            res.update(result="aborted", why="free space below reserve + headroom + declared bytes")
+        if declared > SCRATCH_MAX_B:
+            res.update(result="aborted", why=f"declared bytes {declared} above SCRATCH_MAX_B")
             return res
-        t0 = time.monotonic()
-        copy(remote + "/second", [body_rel, src_rel], scratch / "second", rm["ref"]["bytes"] + 2 ** 20, DOWNLOAD_MAX_S)
-        copy(remote + "/dev", wits, scratch / "dev", declared, max(1.0, DOWNLOAD_MAX_S - (time.monotonic() - t0)))
+        copy(remote + "/second", [body_rel, src_rel], scratch / "second", declared - dir_bytes(scratch), DOWNLOAD_MAX_S)
+        copy(remote + "/dev", wits, scratch / "dev", declared - dir_bytes(scratch), DOWNLOAD_MAX_S)
         body = scratch / "second" / body_rel
         if body.stat().st_size != rm["ref"]["bytes"] or sha256_file(body) != rm["ref"]["sha256"]:
             res.update(result="failed", why="reference body differs from its manifest")
@@ -201,45 +221,113 @@ def remote_rebuild(ns_dir: str, out_dir: str, second_md5_file: str, dev_md5_file
                 res.update(result="failed", why=f"witness {w['gz']} md5 on Drive differs from the recorded md5")
                 return res
             wpaths.append(p)
-        deadline = time.monotonic() + REBUILD_MAX_S
-
-        def guard() -> None:
-            if time.monotonic() > deadline:
-                raise TimeoutError("rebuild time limit")
-            if free(out) < RESERVE_B + HEADROOM_B:
-                raise OSError("free space below the reserve during the rebuild")
-        rb = pmb_ref.rebuild(body, rm["dictionary"], wpaths, tick=guard)
+        rb = pmb_ref.rebuild(body, rm["dictionary"], wpaths)
         ok = rb["raw_sha256"] == src_m["raw_sha256"] == rm["source"]["raw_sha256"] and \
             rb["raw_lines"] == src_m["raw_lines"] == rm["source"]["raw_lines"]
         res.update(result="pass" if ok else "failed", rebuild=rb, source_raw_sha256=src_m["raw_sha256"],
                    why=None if ok else "rebuild differs from the source")
         return res
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, TimeoutError) as e:
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
         res.update(result="aborted", why=f"{type(e).__name__}: {str(e)[:200]}")
         return res
     except (OSError, ValueError, KeyError) as e:
-        res.update(result="aborted" if "reserve" in str(e) else "failed", why=f"{type(e).__name__}: {str(e)[:200]}")
+        res.update(result="failed", why=f"{type(e).__name__}: {str(e)[:200]}")
         return res
     finally:
-        shutil.rmtree(scratch, ignore_errors=True)
-        p = out / f"remote_rebuild_{stamp}.json"
-        tmp = out / f".{p.name}.tmp{os.getpid()}"
+        tmp = result_path.with_name(result_path.name + ".tmp")
         tmp.write_text(json.dumps(res, indent=1))
-        with open(tmp, "r+b") as fh:
-            os.fsync(fh.fileno())
-        if not p.exists():
-            os.link(tmp, p)
-        tmp.unlink()
+        os.replace(tmp, result_path)
 
 
-def latest_rebuild(rebuild_dir: str) -> Optional[dict]:
-    files = sorted(Path(rebuild_dir).glob("remote_rebuild_*.json"))
-    if not files:
+def scope_launcher(unit: str, argv: list) -> subprocess.Popen:
+    return subprocess.Popen(["sudo", "-n", "systemd-run", "--quiet", "--scope", "--unit", unit, "-p", "MemoryMax=250M",
+                             "-p", "MemorySwapMax=0", "-p", "CPUQuota=50%", "sudo", "-n", "-u", "ubuntu", "nice",
+                             "-n", "19", "ionice", "-c3", sys.executable, "-I", str(Path(__file__).resolve())] + argv)
+
+
+def scope_kill(unit: str, proc: subprocess.Popen) -> None:
+    subprocess.run(["sudo", "-n", "systemctl", "kill", "--signal=KILL", unit + ".scope"], timeout=30)
+
+
+def supervise_rebuild(out_dir: str, second_md5_file: str, dev_md5_file: str, remote: str,
+                      launcher: Callable = scope_launcher, kill: Callable = scope_kill,
+                      free: Callable[[Path], int] = lambda p: shutil.disk_usage(p).free,
+                      poll_s: float = 2.0, total_max_s: float = TOTAL_MAX_S) -> tuple[dict, Path]:
+    """QMS #125 S3-R1: runs OUTSIDE the capped worker.  Admits the run with free >= reserve + headroom + the scratch
+    limit; polls every poll_s: the disk reserve, the scratch size (<= SCRATCH_MAX_B) and the external deadline; on a
+    breach kills the worker's whole scope (rclone included).  Always removes the scratch (errors recorded and turned
+    into an aborted result) and publishes exactly one result for this invocation under a unique name; a worker that
+    died without a valid result for this invocation gives an aborted result.  Returns (result, path)."""
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    inv = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + f"_{os.getpid()}_{secrets.token_hex(4)}"
+    scratch, wres = out / f".scratch_{inv}", out / f".worker_{inv}.json"
+    final = out / f"remote_rebuild_{inv}.json"
+    res = None
+    breach = None
+    if free(out) < RESERVE_B + HEADROOM_B + SCRATCH_MAX_B:
+        res = {"result": "aborted", "why": "free space below reserve + headroom + the scratch limit"}
+    else:
+        scratch.mkdir()
+        unit = f"pmb-rebuild-{inv.replace('_', '-')}"
+        proc = launcher(unit, ["remote-rebuild-worker", "--scratch", str(scratch), "--result", str(wres),
+                               "--invocation", inv, "--drive-md5-second", second_md5_file,
+                               "--drive-md5-dev", dev_md5_file, "--remote", remote])
+        deadline = time.monotonic() + total_max_s
+        while proc.poll() is None:
+            if time.monotonic() > deadline:
+                breach = "external deadline"
+            elif free(out) < RESERVE_B + HEADROOM_B:
+                breach = "free space below the reserve"
+            elif dir_bytes(scratch) > SCRATCH_MAX_B:
+                breach = "scratch above SCRATCH_MAX_B"
+            if breach:
+                kill(unit, proc)
+                try:
+                    proc.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    breach += "; worker did not end after the kill"
+                break
+            time.sleep(poll_s)
+        if breach is None:
+            try:
+                w = json.loads(wres.read_text())
+                res = w if w.get("invocation") == inv and w.get("result") else None
+            except (OSError, ValueError):
+                res = None
+            if res is None:
+                res = {"result": "aborted", "why": f"worker ended (exit {proc.returncode}) without a valid result"}
+        else:
+            res = {"result": "aborted", "why": breach}
+    errors = []
+    if scratch.exists():
+        shutil.rmtree(scratch, onerror=lambda f, p, e: errors.append(f"{p}: {e[1]}"))
+        if scratch.exists():
+            errors.append("scratch still present")
+    try:
+        wres.unlink()
+    except FileNotFoundError:
+        pass
+    if errors:
+        res = {**res, "result": "aborted", "cleanup_errors": errors[:20], "why": (res.get("why") or "") + "; cleanup failed"}
+    res = {**res, "invocation": inv, "supervised_at": time.time()}
+    tmp = out / f".{final.name}.tmp"
+    tmp.write_text(json.dumps(res, indent=1))
+    with open(tmp, "r+b") as fh:
+        os.fsync(fh.fileno())
+    os.link(tmp, final)
+    tmp.unlink()
+    return res, final
+
+
+def current_rebuild(path: Optional[str], now: float) -> Optional[dict]:
+    """The result of THIS run's supervised rebuild (QMS #125 S3-R1b); None when absent or unreadable."""
+    if not path:
         return None
     try:
-        return json.load(open(files[-1]))
+        return json.load(open(path))
     except (OSError, ValueError):
-        return {"result": "unreadable", "file": files[-1].name}
+        return {"result": "unreadable"}
 
 
 # --------------------------------------------------------------------------------------------------------- prune
@@ -265,7 +353,7 @@ class Ledger:
             os.fsync(fh.fileno())
 
 
-def prune(ns_dir: str, second_md5_file: str, dev_md5_file: str, rebuild_dir: str, ledger_path: str,
+def prune(ns_dir: str, second_md5_file: str, dev_md5_file: str, rebuild_result: Optional[str], ledger_path: str,
           delete: bool = False, now: Optional[float] = None, emit: Callable[[str], None] = print) -> dict:
     now = time.time() if now is None else now
     ns = Path(ns_dir)
@@ -274,9 +362,10 @@ def prune(ns_dir: str, second_md5_file: str, dev_md5_file: str, rebuild_dir: str
     intents = {e["file"] for e in led.entries() if e.get("action") == "intent_delete"}
     summary = {"deleted": 0, "would_delete": 0, "kept": 0, "fallback_deleted": 0, "refs_deleted": 0,
                "dry_run": not delete}
-    lr = latest_rebuild(rebuild_dir)
-    rebuild_ok = bool(lr) and lr.get("result") == "pass" and now - float(lr.get("at", 0)) <= REBUILD_FRESH_S
-    summary["latest_remote_rebuild"] = {k: (lr or {}).get(k) for k in ("stamp", "result", "pair")}
+    lr = current_rebuild(rebuild_result, now)                   # THIS run's supervised result only (QMS #125)
+    rebuild_ok = (bool(lr) and lr.get("result") == "pass"
+                  and now - float(lr.get("supervised_at", lr.get("at", 0))) <= REBUILD_CURRENT_S)
+    summary["remote_rebuild"] = {k: (lr or {}).get(k) for k in ("invocation", "result", "pair", "why")}
 
     def on_drive(sd: Path, name: str, md5_list: dict = second) -> bool:
         p = sd / name
@@ -358,23 +447,35 @@ def prune(ns_dir: str, second_md5_file: str, dev_md5_file: str, rebuild_dir: str
 if __name__ == "__main__":
     import argparse
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["uploads", "remote-rebuild", "prune"])
-    ap.add_argument("ns_dir")
+    ap.add_argument("cmd", choices=["uploads", "supervise-rebuild", "remote-rebuild-worker", "prune"])
+    ap.add_argument("ns_dir", nargs="?")
     ap.add_argument("out", nargs="?")
     ap.add_argument("--drive-md5-second")
     ap.add_argument("--drive-md5-dev")
     ap.add_argument("--remote", default="drive:Recorder v4 raw")
-    ap.add_argument("--rebuild-dir")
+    ap.add_argument("--scratch")
+    ap.add_argument("--result")
+    ap.add_argument("--invocation")
+    ap.add_argument("--rebuild-result")
     ap.add_argument("--ledger")
     ap.add_argument("--delete", action="store_true")
+    ap.add_argument("--enable-flag")
     a = ap.parse_args()
     if a.cmd == "uploads":
         print("\n".join(uploads(a.ns_dir)))
         sys.exit(0)
-    if a.cmd == "remote-rebuild":
-        r = remote_rebuild(a.ns_dir, a.out, a.drive_md5_second, a.drive_md5_dev, a.remote)
-        print(json.dumps({k: r.get(k) for k in ("stamp", "result", "pair", "why")}))
+    if a.cmd == "remote-rebuild-worker":
+        r = remote_rebuild_worker(Path(a.scratch), Path(a.result), a.invocation, a.drive_md5_second, a.drive_md5_dev,
+                                  a.remote)
         sys.exit(0 if r["result"] in ("pass", "no_candidate") else 2)
-    s = prune(a.ns_dir, a.drive_md5_second, a.drive_md5_dev, a.rebuild_dir, a.ledger, delete=a.delete)
+    if a.cmd == "supervise-rebuild":
+        r, path = supervise_rebuild(a.out, a.drive_md5_second, a.drive_md5_dev, a.remote)
+        print(json.dumps({k: r.get(k) for k in ("invocation", "result", "pair", "why")}))
+        print(path)                                           # last line: this run's result file
+        sys.exit(0 if r["result"] in ("pass", "no_candidate") else 2)
+    if a.delete and not (a.enable_flag and Path(a.enable_flag).exists()):
+        print(json.dumps({"error": "--delete requires an existing --enable-flag file"}))
+        sys.exit(1)
+    s = prune(a.ns_dir, a.drive_md5_second, a.drive_md5_dev, a.rebuild_result, a.ledger, delete=a.delete)
     print(json.dumps(s))
     sys.exit(0)
