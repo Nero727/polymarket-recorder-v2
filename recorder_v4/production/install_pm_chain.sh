@@ -9,7 +9,7 @@
 set -u -o pipefail
 I=/home/ubuntu/rv4_pmchain_incoming; Q=/home/ubuntu/rv4_quality; L=/home/ubuntu/rv4prod_records/install_pm_chain
 CRON="40 * * * * $Q/pm_chain_hourly.sh >> $Q/pm_chain_hourly.log 2>&1"
-SHA_CHECK=923e0521b850d04f184f0166b2e54d3775afdeab477fb03608a692545ddae898
+SHA_CHECK=4bfb8afba564cd4f34a3d280f9ef25c806912916c9f685aea793b1d381b65632
 SHA_HOURLY=42bdea730187fa65ea3984db4fe85b8ef32bca567bb83e61a33170a6692c07d6
 [ ! -e $L ] || { echo "STOP: $L exists (run once)" >&2; exit 1; }
 mkdir -p -m 700 $L || exit 1

@@ -28,9 +28,11 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import math
 import os
 import sys
 import time
+import urllib.error
 import urllib.request
 from collections import defaultdict
 from pathlib import Path
@@ -83,8 +85,12 @@ class Rpc:
     def _post(url: str, body: dict) -> str:
         req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={
             "content-type": "application/json", "user-agent": "rv4-pm-chain/1"})
-        with urllib.request.urlopen(req, timeout=30) as r:
-            return r.read().decode()
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as e:                   # the error body is evidence too
+            body = e.read().decode("utf-8", errors="replace")
+            return body if body.strip() else json.dumps({"http_status": e.code})
 
     def call(self, method: str, params: list, retries: int = 3):
         body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
@@ -251,6 +257,8 @@ def capture_files(ns_dir: Path, stream: str, lo: float, hi: float) -> list:
                     span = (float(m["first_recv_wall"]), float(m["last_recv_wall"]))
                 except (OSError, ValueError, KeyError, TypeError):
                     raise LookupError(f"inputs_unavailable: unreadable manifest {sd.name}/{n}")
+                if not (math.isfinite(span[0]) and math.isfinite(span[1]) and span[0] <= span[1]):
+                    raise LookupError(f"inputs_unavailable: invalid receive span {sd.name}/{n}")   # QMS #123r1
                 if m.get("stream") != stream or m.get("status") != "complete" or m.get("gz") is None:
                     raise LookupError(f"inputs_unavailable: manifest not a complete {stream} chunk {sd.name}/{n}")
                 if span[0] <= hi and span[1] >= lo:
@@ -365,12 +373,15 @@ def check_window(raw: Path, wts: int, a: Rpc, b: Rpc, now: float) -> dict:
     res["tokens"] = legs
     if now < W:
         raise NotReady("before the watermark")
-    try:
-        files = {"main": capture_files(raw / "dev", "pm", wts - PAD_BEFORE_S, W),
-                 "backup": capture_files(raw / "second", "pmb", wts - PAD_BEFORE_S, W)}
-    except LookupError as e:
-        return {**res, "outcome": {s: {"outcome": "INCONCLUSIVE", "reasons": [str(e)]}
-                                   for s in ("main", "backup", "union")}}
+    files, unavailable = {}, {}                               # a capture problem affects only its source and
+    for s, ns, st in (("main", "dev", "pm"), ("backup", "second", "pmb")):    # the union (QMS #123r1)
+        try:
+            files[s] = capture_files(raw / ns, st, wts - PAD_BEFORE_S, W)
+        except LookupError as e:
+            files[s], unavailable[s] = [], str(e)
+    if len(unavailable) == 2:
+        return {**res, "outcome": {**{s: {"outcome": "INCONCLUSIVE", "reasons": [unavailable[s]]} for s in unavailable},
+                                   "union": {"outcome": "INCONCLUSIVE", "reasons": list(unavailable.values())}}}
     chain = Chain(a, b)
     fa, fb = chain.finalized(a), chain.finalized(b)
     lo = chain.first_at_or_after(wts - PAD_BEFORE_S, fa)
@@ -408,10 +419,14 @@ def check_window(raw: Path, wts: int, a: Rpc, b: Rpc, now: float) -> dict:
         lk = link(groups, core, notes[s])
         miss = [bk for bk in lk["buckets"] if bk["status"] == "MISSING_CERTAIN"]
         why = list(reasons)
+        if s in unavailable:
+            why.append(unavailable[s])
+        if s == "union" and unavailable:
+            why.extend(unavailable.values())
         no_capture = (not files[s]) if s != "union" else not (files["main"] or files["backup"])
         if no_capture:
             why.append("no_capture_files")                    # this source captured nothing in the interval
-        for bk in (miss if not no_capture else []):           # receipts only where a miss could be stated
+        for bk in (miss if not (no_capture or why) else []):  # receipts only where a miss could be stated
             if bk["tx"] not in receipts:
                 receipts[bk["tx"]] = fetch_receipt(b, bk["tx"])         # fetched once per transaction,
             bk["receipt"] = receipt_ok(receipts[bk["tx"]], gby[(bk["tx"], bk["token"])])   # judged per bucket

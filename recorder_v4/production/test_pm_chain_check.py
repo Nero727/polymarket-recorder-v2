@@ -280,3 +280,22 @@ def test_an_orphan_evidence_file_is_never_attached_to_a_new_report(tmp_path):
     ev = out / r["rpc_evidence"]["name"]
     assert ev != orphan and orphan.exists()
     assert hashlib.sha256(ev.read_bytes()).hexdigest() == r["rpc_evidence"]["sha256"]
+
+
+def test_invalid_manifest_spans_fail_closed_and_only_for_their_source(tmp_path):
+    logs = setup(tmp_path, notified_main=("0xa",), notified_backup=("0xa", "0xb"))
+    sd = tmp_path / "raw" / "dev" / "session_S"
+    for span in (("NaN", WTS + 300), (WTS + 500, WTS + 100)):     # non-finite; reversed
+        rows = [(WTS + 300, ltp("0xb", UP))]                      # the notification sits in the malformed chunk
+        chunk(tmp_path / "raw", "dev", "pm", rows, idx=5)
+        man = sd / "pm_S_2026101515_005.manifest.json"
+        m = json.loads(man.read_text())
+        m["first_recv_wall"], m["last_recv_wall"] = span
+        man.write_text(json.dumps(m))
+        r = check(tmp_path, FakeChain(logs))
+        assert r["outcome"]["main"]["outcome"] == "INCONCLUSIVE"
+        assert any("invalid receive span" in x for x in r["outcome"]["main"]["reasons"])
+        assert r["outcome"]["backup"]["outcome"] == "NO_CERTAIN_MISS"            # the healthy source is evaluated
+        assert r["outcome"]["union"]["outcome"] == "INCONCLUSIVE"
+        man.unlink()
+        (sd / "pm_S_2026101515_005.jsonl.gz").unlink()
