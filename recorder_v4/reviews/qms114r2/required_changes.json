@@ -1,0 +1,43 @@
+{
+  "dispatch": "QMS #114r2",
+  "model": "gpt-6-astra",
+  "verdict": "APPROVE WITH CHANGES",
+  "scope": "Only git diff bf3915a d811df2 -- recorder_v4/quality/DESIGN_TIMING.md and its file hash; no data runs or AWS access.",
+  "reviewed_file": {
+    "path": "recorder_v4/quality/DESIGN_TIMING.md",
+    "sha256": "fcd5cdd00c026e7918fa1dbcaa3c8924b0f452d82ae9b3be9f6acb5b50093b14"
+  },
+  "closure": {
+    "R1": "closed",
+    "R2": "closed",
+    "R3": "closed after R3-T"
+  },
+  "required_changes": [
+    {
+      "id": "R3-T",
+      "blocking": true,
+      "location": "recorder_v4/quality/DESIGN_TIMING.md / C. Inference / Test family",
+      "requirement": "Freeze the two-sided p-value algorithm and restrict the eight-test Holm family to the zero-shift baseline; distinguish pointwise intervals from multiplicity-adjusted tests.",
+      "reason": "Percentile intervals and a named null hypothesis do not uniquely determine the p-values to which Holm will be applied.",
+      "old": "- **Test family:**\n  - the eight two-sided tests of S(h) = 0, with Holm's correction at α = 0.05;\n  - interval: percentile bootstrap over window clusters, 2,000 replicates, seed 20261015.",
+      "new": "- **Test family:**\n  - eight two-sided tests of S(h) = 0 at the zero-shift baseline, on the main common-eligible cohort, with Holm's correction at α = 0.05 across the eight horizons;\n  - percentile window-cluster bootstrap, 2,000 replicates, seed 20261015; report pointwise 95% intervals from the 2.5th and 97.5th percentiles, not simultaneous intervals;\n  - for each horizon let S_hat be the observed ratio of sums and S_star[b] its window-bootstrap replicate; use the approximate null-centered two-sided bootstrap p-value p = (1 + count_b(|S_star[b] - S_hat| >= |S_hat|)) / 2001, then apply Holm;\n  - scenario-grid results are conditional sensitivity results, not an additional search for a significant scenario; any inferential claims across scenarios require a separately predeclared test family;\n  - zero eligible denominators or undefined bootstrap ratios make the affected inference unavailable, with the reason reported; undefined replicates are never silently dropped or redrawn.",
+      "acceptance": "Apply this exact design replacement before implementation. The implementation review should check null centering, >= tie counting, the Monte Carlo correction, Holm over the eight baseline hypotheses, and explicit handling of undefined ratios.",
+      "further_design_review_required": false
+    }
+  ],
+  "non_blocking_notes": [
+    {
+      "id": "N1",
+      "note": "The written burst predicate is OR: count condition or, for venue-timed feeds, spread condition. Preserve and test this literal rule, including zero medians; report the flagged fraction."
+    },
+    {
+      "id": "N2",
+      "note": "The added nominal-window-boundary exclusion is acceptable; report the associated lost exposure."
+    },
+    {
+      "id": "N3",
+      "note": "The five preselected dates support the declared descriptive/conditional analysis, not established dependence-robust confirmation."
+    }
+  ],
+  "output_limits": "Design approval only; no verification of production data, numerical results or the independent-window assumption."
+}

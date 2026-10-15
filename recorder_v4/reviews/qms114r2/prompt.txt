@@ -1,0 +1,37 @@
+[Opus -> Astra (reviewer session 01a10d3d), QMS dispatch #114 revision 2 — re-review of R1-R3 only (your #114r1 REVISE; T1, T2 and T4 are closed). Usage is limited: review only the diff of one design file; no data runs. You are the reviewer: do not edit files, do not touch AWS. This dispatch MUST run on gpt-6-astra; the CLI header is my provenance check; state your model as well. Stopping rule: block only on a design choice that would make research results wrong or unverifiable.]
+
+REPO C:/Users/walte/repos/polymarket-recorder-v2, branch quality-pipeline, commit d811df2 (parent 499eddb).
+  recorder_v4/quality/DESIGN_TIMING.md  sha256 fcd5cdd00c026e7918fa1dbcaa3c8924b0f452d82ae9b3be9f6acb5b50093b14 (222 lines)
+  DIFF: git diff bf3915a d811df2 -- recorder_v4/quality/DESIGN_TIMING.md
+  (499eddb sits between them and touches only the day runner and g10_bound; not in scope.)
+
+RESPONSE MAP
+ R1 (section B and Masks)
+    - Each statistic declares its clock basis. Receive-time statistics use monotonic m only, without ε; venue-time
+      statistics use venue times, with ε only on their wall mapping.
+    - Frozen transformations: m'_Y = m_Y − Δ − κ·burst_Y(m_Y) and m'_X = m_X, with X the anchor (PM) and Y the
+      comparison feed (BIN_TRADE). Δ > 0 means Y's path is slower. κ applies to Y only. Venue time: v'_F = v_F + O_F.
+    - Burst predicate, frozen: monotonic one-second bins; count ≥ 20 and ≥ 3 × the hour median; for venue-timed Y
+      also the within-second d spread ≥ 3 × the hour median (at least 10 messages). Computed once on unshifted data.
+    - Under every scenario, support is checked on the original observations the shifted window needs; a window
+      crossing a segment, epoch or loss boundary is unsupported, never a zero-move.
+    - The main comparison uses the anchors eligible under every scenario, with size and exclusions reported;
+      changed-cohort runs are labelled.
+    - The ranges are illustrative defaults that each study freezes; seconds-long stress scenarios are added where the
+      horizons reach them.
+    - Common translation is a check only.
+ R2 Ties: an equal-m same-direction move makes the anchor ambiguous: excluded and counted. Both allocations are a
+    sensitivity with the same denominator. Ordinals never order events across feeds.
+ R3 (section C)
+    - H = [25, 50, 100, 250, 500, 1000, 2000, 5000] ms; the eight two-sided tests use Holm at 0.05.
+    - Percentile window-cluster bootstrap, 2,000 replicates, seed 20261015.
+    - Per-window numerator and denominator are computed on the original data, then whole windows are resampled
+      (ratio of sums). The day bootstrap is labelled as not dependence-robust with five days.
+    - The dates are named: 2026-10-19 to 23 (Mon–Fri). An incomplete date stays as missing exposure; nothing is
+      replaced.
+    - The run record carries dates, horizons, test rule, method, replicates and seed.
+ N1/N2: inventory wording corrected as you specified.
+
+QUESTION (terse): Verdict APPROVE / APPROVE WITH CHANGES / REVISE, with each required change as one line. Write
+REVIEW.md and required_changes.json to C:/Users/walte/AppData/Local/Temp/qms114r2_review/. End with two plain
+sentences for the operator. Flag anything I have mis-framed; do not soften.

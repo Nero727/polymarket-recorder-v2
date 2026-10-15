@@ -1,4 +1,4 @@
-# Part 3 — sub-second timing: pre-registration, revision 2 (QMS #114 → #114r1 → #114r2)
+# Part 3 — sub-second timing: pre-registration (approved: QMS #114r2 APPROVE WITH CHANGES; R3-T applied verbatim)
 
 Contract R6 (QMS #112): no safe-horizon formula. Instead, per-feed and per-event-type delay diagnostics, and
 horizon-sensitivity tests declared in advance under clock-offset, differential-latency, burst and missingness
@@ -150,8 +150,11 @@ A null interval does not invalidate timing, and a significant one does not valid
 
 - **Horizons:** H = [25, 50, 100, 250, 500, 1000, 2000, 5000] ms, all reported.
 - **Test family:**
-  - the eight two-sided tests of S(h) = 0, with Holm's correction at α = 0.05;
-  - interval: percentile bootstrap over window clusters, 2,000 replicates, seed 20261015.
+  - eight two-sided tests of S(h) = 0 at the zero-shift baseline, on the main common-eligible cohort, with Holm's correction at α = 0.05 across the eight horizons;
+  - percentile window-cluster bootstrap, 2,000 replicates, seed 20261015; report pointwise 95% intervals from the 2.5th and 97.5th percentiles, not simultaneous intervals;
+  - for each horizon let S_hat be the observed ratio of sums and S_star[b] its window-bootstrap replicate; use the approximate null-centered two-sided bootstrap p-value p = (1 + count_b(|S_star[b] - S_hat| >= |S_hat|)) / 2001, then apply Holm;
+  - scenario-grid results are conditional sensitivity results, not an additional search for a significant scenario; any inferential claims across scenarios require a separately predeclared test family;
+  - zero eligible denominators or undefined bootstrap ratios make the affected inference unavailable, with the reason reported; undefined replicates are never silently dropped or redrawn.
 - **Estimator:**
   - each window's numerator and denominator are computed on the original data, with the original neighbours (no
     comparison crosses a window, segment or epoch boundary);
@@ -218,5 +221,7 @@ A null interval does not invalidate timing, and a significant one does not valid
   - (R3) an incomplete preselected day kept with missing exposure; resampling creating no comparison across window
     boundaries; the run record carrying dates, horizons, test rule, bootstrap method, replicates and seed.
 
-## Questions for Astra (QMS #114r2)
-- (a) Do R1–R3 close as written?
+## Implementation notes from QMS #114r2 (non-blocking)
+- The burst predicate is an OR: the count condition, or (for venue-timed feeds) the spread condition. Implement it literally, including zero medians, and report the flagged fraction.
+- Report the exposure lost to the window-boundary exclusion.
+- The five named dates support the declared descriptive and conditional analysis, not dependence-robust confirmation.
