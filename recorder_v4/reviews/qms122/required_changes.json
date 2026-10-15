@@ -1,0 +1,31 @@
+{
+  "qms": 122,
+  "model": "gpt-6-astra",
+  "verdict": "REVISE",
+  "review_type": "design_before_build",
+  "required_changes": [
+    {
+      "id": "R1",
+      "change": "Independently enumerate the same address/topic/block range with a second provider and reconcile canonical log identities before accepting the denominator; receipts only for CHAIN_ONLY cannot detect logs omitted by the first enumeration. Restore suspicious-cap splitting, including an inconclusive result when a single block cannot be enumerated completely."
+    },
+    {
+      "id": "R2",
+      "change": "Search all retained raw chunks through a declared capture watermark for the selected transaction/token keys, including delayed arrivals outside the fixed receive-time span. Treat absence as provisional until that watermark; do not freeze CONFIRMED_MISSING while relevant capture remains open or late arrivals can still change the result."
+    },
+    {
+      "id": "R3",
+      "change": "Define notification deduplication within each stream and across the union using available full event fields, preserving source provenance; concatenating the independent streams makes a normally duplicated notification AMBIGUOUS. Never deduplicate merely by transaction/token, which would collapse distinct notifications."
+    },
+    {
+      "id": "R4",
+      "change": "Give incomplete enumeration, unresolved receipts, ambiguous linkage, and an empty denominator an explicit inconclusive outcome distinct from a clean completeness result; retain unresolved work for retry. CHAIN_ONLY/core alone cannot certify completeness when a multi-group bucket has partial notification coverage."
+    },
+    {
+      "id": "R5",
+      "change": "Verify that the registry supplies both tokens and that the required raw chunks remain available before resolving a window. Preserve inputs for pending retries before the 24-hour prune, or terminate them explicitly as unavailable/inconclusive; missing inputs must not become zero-chain success or confirmed recorder loss."
+    }
+  ],
+  "scope": "Address-filtering is acceptable for the named V2 exchange and OrdersMatched groups. One sampled window per hour is acceptable as sampling. Core-only ratios do not establish all-trade, whole-window, or whole-hour completeness.",
+  "method_note": "The study uses two independent enumerations and suspicious-cap splitting; the proposed receipt-only substitute does not preserve enumeration completeness.",
+  "validation": "Read only the requested design and permitted reference function definitions; no tests, web lookups, or source edits performed."
+}

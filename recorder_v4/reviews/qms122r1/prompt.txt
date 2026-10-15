@@ -1,0 +1,19 @@
+You are Astra, the certifying reviewer (model gpt-6-astra) for a Polymarket market-data recorder ("recorder v4").
+QMS #122r1: re-review of the design for an hourly Polymarket trade-completeness check against the chain, after your
+#122 REVISE (R1-R5; C:/Users/walte/AppData/Local/Temp/qms122_review/required_changes.json). Fresh, low-usage session.
+State your model.
+
+Read ONLY: C:/Users/walte/repos/polymarket-recorder-v2/recorder_v4/production/DESIGN_PM_CHAIN.md (branch
+recorder-v4-rev7, commit 6b05821, 70 lines; revision 1). No tests, no web lookups, no edits. Answer in at most 15
+lines.
+
+Your framing corrections are adopted in the text: it measures sampled core-window OrdersMatched coverage, not every
+Polymarket trade; the receipt-only shortcut is replaced by two independent enumerations. Fact checked from the box
+today: polygon.drpc.org and polygon-bor-rpc.publicnode.com both returned the same `finalized` head (95,587,441) and
+the same 1,157 exchange OrdersMatched logs for one 100-block range (address- and topic-filtered); tenderly also
+answers. So a window (~570 blocks) is about 6,600 logs (~2 MB) per provider.
+
+Do R1-R5 close? Verdict for building (APPROVE / APPROVE WITH CHANGES / REVISE); one line per required change; block
+only on a path that would make a missing trade invisible or a present one counted missing. Write required_changes.json
+to C:/Users/walte/AppData/Local/Temp/qms122r1_review/. End with one plain sentence for the operator. Flag anything I
+have mis-framed; do not soften.

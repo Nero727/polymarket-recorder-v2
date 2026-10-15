@@ -1,0 +1,11 @@
+﻿{
+  "review": "QMS #122r3",
+  "model": "gpt-6-astra",
+  "document": "C:/Users/walte/repos/polymarket-recorder-v2/recorder_v4/production/DESIGN_PM_CHAIN.md",
+  "revision": 3,
+  "verdict": "APPROVE",
+  "required_changes": [],
+  "rationale": "The n >= 1 fallback applies for every c and makes no coverage claim. Certain misses require n = 0, valid inputs, matching complete enumerations and corroborating receipts. Unresolved evidence prevents a conclusive outcome, and the always-reported bucket counts preserve visibility. No blocking path to a false or hidden certain miss was identified in the design.",
+  "framing": "The result is a lower bound for sampled core OrdersMatched groups absent from the defined receive interval as of W, separately for main, backup and union; it is not a general trade miss rate or a completeness certificate. NOT_READY is also an operational outcome.",
+  "scope": "Design-only review of the specified file. No tests, web lookups, repository verification or source edits performed."
+}

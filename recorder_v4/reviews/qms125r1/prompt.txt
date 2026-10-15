@@ -1,0 +1,32 @@
+You are Astra, the certifying reviewer (model gpt-6-astra) for a Polymarket market-data recorder ("recorder v4").
+QMS #125r1: re-review of rev 7 stage 3 after your #125 REVISE (S3-R1a, S3-R1b, the rclone_copy defect;
+C:/Users/walte/AppData/Local/Temp/qms125_review/required_changes.json). Fresh, low-usage session. State your model.
+
+Review ONLY: C:/Users/walte/repos/polymarket-recorder-v2, git diff 46eca26 38a7329 -- recorder_v4/production (4 files:
+pmb_stage3.py, test_pmb_stage3.py, pmb_stage3.sh, install_pmb_3.sh). Do not run tests (15 stage 3 + 16 compactor;
+installer harness 9) and do no web lookups. Do not edit. Answer in at most 15 lines.
+
+Response map:
+- S3-R1a: supervise_rebuild runs outside the cap (the wrapper calls it directly as ubuntu). Admission: free >= 6 GB +
+  500 MB + SCRATCH_MAX_B (400 MB). The worker runs in a named systemd scope (MemoryMax 250M, CPUQuota 50 %). Every 2 s
+  the supervisor checks free >= reserve + headroom, scratch size <= SCRATCH_MAX_B and the external deadline TOTAL_MAX_S
+  (1,800 s covering download, hashing and rebuild); a breach runs `systemctl kill --signal=KILL <unit>.scope` (rclone
+  included). rclone --max-transfer stays as a second cap; the worker also refuses declared bytes above SCRATCH_MAX_B.
+- S3-R1b: the supervisor always removes the scratch (a cleanup error turns the result into aborted, with the errors);
+  it publishes exactly one result for this invocation under a unique name (UTC time, pid, 8 random hex) by temporary
+  file, fsync and hard link; a worker that died without a valid result carrying this invocation id gives aborted. The
+  wrapper takes the supervisor's last output line (that file) and passes it as --rebuild-result; prune accepts only that
+  file with result pass and supervised within 3 h; absent / failed / aborted / older veto. --delete also needs an existing
+  --enable-flag file (the wrapper copies ENABLE_DELETION to it only when it exists).
+- rclone_copy: creates the destination first; the list file sits beside it; a test covers the real adapter with a
+  patched subprocess.run.
+- Tests of the supervisor use real worker subprocesses: pass; death without a result; a foreign result; the scratch
+  limit, the deadline and the disk reserve each killing a running worker; admission refusal without launching; two runs
+  in the same second with distinct names; a cleanup failure -> aborted.
+- Your framing note stands as stated: md5 comparisons use the listings taken by this run under the sync lock before
+  the rebuild; safety assumes archived identities stay unchanged (uploads use --immutable).
+
+Verdict (APPROVE / APPROVE WITH CHANGES / REVISE) for installing with deletion disabled; block only on a path that could
+delete a backup chunk not recoverable from Drive, or an unsafe production path. Say whether S3-R1 closes. Write
+required_changes.json to C:/Users/walte/AppData/Local/Temp/qms125r1_review/. End with one plain sentence for the
+operator. Flag anything I have mis-framed; do not soften.

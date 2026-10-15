@@ -1,0 +1,13 @@
+model: gpt-6-astra
+Model: **gpt-6-astra**.
+**APPROVE WITH CHANGES** for installation with deletion disabled; **S3-R1a/S3-R1b close for this safety gate**.
+No blocking unsafe production path or unrecoverable-backup deletion path identified in the specified diff.
+Nonblocking corrections: “not in the future” actually permits +300 seconds; kill-call timeouts invalidate exact five-second retries and a strict 60-second bound.
+“Exactly one published result on every exception” remains false: setup/finalizer exceptions can bypass publication, although failure prevents returning an authorizing path.
+Unconditional scratch-removal documentation is stale; the initial manifest cap is **10 MiB**, and transfer limits are not filesystem quotas.
+Installer Python hash matches. No tests or web lookups performed; live results remain operator-reported evidence.
+Written: [required_changes.json](C:/Users/walte/AppData/Local/Temp/qms125r2_review/required_changes.json).
+
+Install revision 02f6e47 with deletion disabled and correct the overstated guarantees.
+tokens used
+24.658

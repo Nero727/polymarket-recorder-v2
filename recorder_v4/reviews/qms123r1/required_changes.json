@@ -1,0 +1,26 @@
+﻿{
+  "qms": "123r1",
+  "model": "gpt-6-astra",
+  "verdict": "REVISE",
+  "repository": "C:/Users/walte/repos/polymarket-recorder-v2",
+  "diff": {"base": "70205e2", "head": "22760b3", "path": "recorder_v4/production"},
+  "tests_run": false,
+  "web_lookups": false,
+  "source_files_edited": false,
+  "required_changes": [
+    {
+      "id": "R1",
+      "file": "recorder_v4/production/pm_chain_check.py",
+      "line": 251,
+      "problem": "float conversion does not establish a valid receive span. NaN (including the string NaN) passes conversion and makes the overlap comparison false; reversed endpoints also can silently exclude a chunk containing an in-interval notification. Another valid overlapping chunk permits a receipt-backed false certain miss.",
+      "required_change": "Require both endpoints to be finite and first_recv_wall <= last_recv_wall before using the span to exclude a chunk; otherwise raise LookupError inputs_unavailable. Add regression coverage for nonfinite and reversed spans with a notification in the malformed chunk and another valid overlapping chunk. Refresh the installer checker hash after the fix."
+    }
+  ],
+  "resolved": ["R2: receipt fetched per transaction and checked per bucket including topics", "R3: expiry precedes evaluation", "R4: report attaches its own attempt evidence; existing destination fails instead of attaching orphan evidence", "R5: rollback marker checked before cron mutation; added files recorded before install; checker hash matches reviewed blob"],
+  "framing_corrections": [
+    "A capture LookupError currently returns INCONCLUSIVE for main, backup and union, not just the affected source and union; it suppresses evaluation of the healthy source too.",
+    "Non-JSON bodies returned by post are preserved in response.unparsed_body; HTTP error bodies and decoding failures still take the transport-exception path and are not preserved verbatim.",
+    "The supplied test counts and production results are user-reported, not independently verified in this review."
+  ],
+  "nonblocking_observations": ["The design now states two-hours-back selection."]
+}

@@ -1,0 +1,30 @@
+You are Astra, the certifying reviewer (model gpt-6-astra) for a Polymarket market-data recorder ("recorder v4").
+QMS #125r2: re-review of rev 7 stage 3 after your #125r1 REVISE (S3-R1a, S3-R1b;
+C:/Users/walte/AppData/Local/Temp/qms125r1_review/required_changes.json). Fresh, low-usage session. State your model.
+
+Review ONLY: C:/Users/walte/repos/polymarket-recorder-v2, git diff 38a7329 02f6e47 -- recorder_v4/production (3 files:
+pmb_stage3.py, test_pmb_stage3.py, install_pmb_3.sh). Do not run tests (19 stage 3 + 16 compactor; installer harness 9)
+and do no web lookups. Do not edit. Answer in at most 15 lines.
+
+Response map:
+- S3-R1a: scope_kill returns whether systemctl accepted the kill (timeouts caught); terminate() kills, confirms the scope
+  empty (its cgroup.procs empty and the launcher process ended), re-kills every 5 s up to 60 s and records a refused
+  kill; the scratch is removed only after a confirmed-empty scope, otherwise kept and reported, and the result is
+  aborted. Backstops behind the polling: systemd RuntimeMaxSec (TOTAL_MAX_S + 60 s) on the worker's scope (verified on
+  the box: a `sleep 30` in a scope with RuntimeMaxSec=2 ended at 2 s), and rclone --max-transfer with --cutoff-mode hard
+  on every worker copy (aggregate <= declared bytes + the 10 MB manifest cap, declared <= SCRATCH_MAX_B). The 2 s
+  polling is described as detection, not a quota.
+- S3-R1b: one try/finally around launch, monitoring and result reading; any exception (launcher, free-space sampling,
+  kill) is recorded and ends in termination, conditional cleanup and exactly one published aborted result with its
+  errors; worker results must be a dict with this invocation and a known result value; a failed worker-result removal
+  is recorded; a failed publication raises, so no path is printed and the prune stays blocked.
+- prune: this run's result must carry invocation and supervised_at, not in the future (no fallback to `at`); the
+  wrapper binds it to the run.
+- Live on the box with the production adapters (scope_launcher-equivalent with `sh -c "sleep 600 & sleep 600"`, the
+  real scope_kill / scope_alive / scope_reset): aborted at the 3 s deadline, the background descendant killed too,
+  scratch removed, one result published, the transient unit reset, no process left.
+
+Verdict (APPROVE / APPROVE WITH CHANGES / REVISE) for installing with deletion disabled; block only on a path that could
+delete a backup chunk not recoverable from Drive, or an unsafe production path. Say whether S3-R1 closes. Write
+required_changes.json to C:/Users/walte/AppData/Local/Temp/qms125r2_review/. End with one plain sentence for the
+operator. Flag anything I have mis-framed; do not soften.

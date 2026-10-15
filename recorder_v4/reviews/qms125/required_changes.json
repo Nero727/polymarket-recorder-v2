@@ -1,0 +1,42 @@
+﻿{
+  "qms": "125",
+  "model": "gpt-6-astra",
+  "verdict": "REVISE",
+  "scope": "Static review of git diff 357f8c9..46eca26, six production files, against DESIGN_PMB_STAGE3.md and QMS 124 S3-R1; installation with deletion initially disabled.",
+  "S3-R1": "OPEN: resource containment and failure handling are incomplete; combined-load capture-health validation remains an enablement gate.",
+  "required_changes": [
+    {
+      "id": "S3-R1a",
+      "file": "recorder_v4/production/pmb_stage3.py",
+      "path": "remote_rebuild / rclone_copy: manifest and subsequent downloads, hashing, rebuild",
+      "change": "Enforce the disk reserve throughout downloads, including manifest admission, and verification; enforce a hard aggregate scratch/transfer bound and external wall-clock deadline. The current admission is a single check; concurrent writers can consume the headroom during downloads, independent copy budgets exceed the declared aggregate, and --max-transfer without hard cutoff does not establish the claimed strict cap. Hashing is outside the rebuild deadline and rebuild ticks are cooperative. Preserve the reserve and terminate children on limit breaches.",
+      "blocking_reason": "Unsafe production shared-disk/resource path, including while deletion is disabled."
+    },
+    {
+      "id": "S3-R1b",
+      "file": "recorder_v4/production/pmb_stage3.sh; recorder_v4/production/pmb_stage3.py",
+      "path": "scope remote-rebuild -> latest result selection -> prune; scratch/result finalization",
+      "change": "Use supervision outside the capped worker to clean its scratch and persist a unique terminal failure/aborted result when the worker fails, is killed, or cannot write its result; never authorize deletion from an older result after a missing current result. Require the current invocation's validated pass before enabling its prune. Make result names collision-safe; same-second runs currently discard the later result. Cleanup errors must be surfaced rather than ignored.",
+      "blocking_reason": "OOM/SIGKILL bypasses Python finally, retaining shared-disk scratch; the wrapper ignores the rebuild exit status and can reuse an earlier pass."
+    }
+  ],
+  "nonblocking_findings": [
+    {
+      "file": "recorder_v4/production/pmb_stage3.py; recorder_v4/production/test_pmb_stage3.py",
+      "path": "rclone_copy: lst.write_text",
+      "finding": "The destination directory is never created before writing dest/.files. Every real selected-candidate rebuild fails on its first copy. fake_copy creates parents and hides this. Create the destination before writing the list and cover the real adapter before the end-to-end gate. This alone fails closed and is not an installation safety blocker."
+    }
+  ],
+  "framing": [
+    "Ledger intent is flushed and fsynced before each unlink.",
+    "LATEST applies only to successfully persisted result files; it does not cover missing results after a killed worker or a same-second filename collision.",
+    "Drive MD5 comparison uses listings captured before the rebuild, not a fresh remote lookup at each unlink. This relies on the shared lock and immutable archived identities.",
+    "Scratch removal and exactly-one result are not guaranteed for OOM/SIGKILL, ignored cleanup errors, or result-write failures.",
+    "The wrapper gates --delete on ENABLE_DELETION and invokes prune as rv4capture; the installer rejects a pre-existing flag. The Python CLI itself does not enforce the flag.",
+    "Ledger upload to the quality folder instead of whole-file-JSON state snapshots is acceptable.",
+    "Fallback deletion and orphan-reference cleanup are not gated by rebuild_ok; they require their own MD5-equal Drive copies, so this is not independently a recoverability blocker.",
+    "The reported box check and passing tests were supplied evidence, not independently verified."
+  ],
+  "limitations": "No tests run, no web lookups, no source edits. Read the specified diff/design and relevant approved dependency excerpts. Only this review artifact was written.",
+  "operator": "Fix the production resource and failed-run handling paths before installation, and keep deletion disabled until the dry-run, end-to-end recovery, and combined-load capture-health gates pass."
+}

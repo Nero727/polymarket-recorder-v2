@@ -1,0 +1,13 @@
+model: gpt-6-astra
+Model: **gpt-6-astra**. Verdict: **REVISE**.
+R1 remains incomplete: `capture_files()` accepts NaN and reversed spans, silently excluding potentially overlapping chunks.
+With another valid chunk present, an excluded notification can become a receipt-backed false certain miss.
+Require finite, ordered endpoints; otherwise raise `LookupError inputs_unavailable`. Add regression coverage and re-pin the checker hash.
+R2–R5 address the prior defects; the checker hash matches the reviewed commit.
+Framing correction: a capture `LookupError` makes **all three** outcomes INCONCLUSIVE, suppressing the healthy source’s evaluation too.
+Non-JSON preservation covers returned bodies; HTTP-error bodies and decoding failures still become transport errors.
+Tests were not run; no web lookups or source edits occurred. Production results remain user-reported.
+Written: [required_changes.json](C:/Users/walte/AppData/Local/Temp/qms123r1_review/required_changes.json).
+Do not install until invalid manifest spans fail closed and the checker hash is updated.
+tokens used
+36.193

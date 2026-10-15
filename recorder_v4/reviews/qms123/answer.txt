@@ -1,0 +1,21 @@
+model: gpt-6-astra
+Model: **GPT-6 Astra**. QMS #123 verdict: **REVISE**.
+
+Required changes:
+- `pm_chain_check.py:238`, `capture_files`: unreadable/malformed manifests are silently skipped; another valid chunk permits false MISSING. Fail inconclusive when relevant capture cannot be established.
+- `pm_chain_check.py:394`, receipt cache: validation for one token is reused for another token in the same transaction. Validate every bucket’s logs independently.
+- `pm_chain_check.py:478`, expiry: enforce the 20-hour cutoff before checking unresolved windows; partially pruned capture can otherwise produce false certain misses.
+- `pm_chain_check.py:494`, publication recovery: interruption after evidence publication can pair a fresh report with stale evidence. Publish/recover a matching report–evidence pair.
+- `install_pm_chain.sh:37`, rollback: require successful `crontab.changed` creation before changing cron; otherwise failure can remove installed files without restoring cron. Refresh hashes after changes.
+
+The block-based core and finalized-range checks match your stated choices.
+Mis-framing: “every raw response” is false for malformed JSON responses, which are replaced with synthesized errors; receipt corroboration is not currently per bucket.
+Nonblocking design discrepancy: sampling selects two hours back, whereas revision 3 says the previous hour.
+The supplied successful run does not exercise these failure paths; c = 1 still does not establish coverage.
+No tests run, web lookups, or source edits.
+
+Written: [required_changes.json](C:/Users/walte/AppData/Local/Temp/qms123_review/required_changes.json).
+
+Do not install commit 70205e2 until these changes have been reviewed.
+tokens used
+31.066

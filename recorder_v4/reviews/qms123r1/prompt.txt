@@ -1,0 +1,33 @@
+You are Astra, the certifying reviewer (model gpt-6-astra) for a Polymarket market-data recorder ("recorder v4").
+QMS #123r1: re-review of the chain check code after your #123 REVISE (R1-R5;
+C:/Users/walte/AppData/Local/Temp/qms123_review/required_changes.json). Fresh, low-usage session. State your model.
+
+Review ONLY: C:/Users/walte/repos/polymarket-recorder-v2, git diff 70205e2 22760b3 -- recorder_v4/production (5 files:
+pm_chain_check.py, test_pm_chain_check.py, install_pm_chain.sh, new test_install_pm_chain.sh, DESIGN_PM_CHAIN.md). Do
+not run tests (15 chain-check tests, installer harness 8 checks) and do no web lookups. Do not edit. Answer in at most
+15 lines.
+
+Response map:
+- R1 capture_files: a manifest that cannot be read or lacks a numeric span, a stream manifest not complete or without
+  gz, a stream .jsonl.gz without its manifest, and any .failed./.recovered. file of the stream raise LookupError ->
+  INCONCLUSIVE inputs_unavailable for that source and the union.
+- R2: fetch_receipt once per transaction; receipt_ok(receipt, groups) per bucket compares (emitter, log index, topics,
+  data). Test: one transaction settling both tokens, receipt omitting one token's log -> that bucket False, outcome
+  INCONCLUSIVE receipt_contradicts_settlement.
+- R3: run() closes a pending window more than 20 h past its end as INCONCLUSIVE inputs_expired before any evaluation
+  (test: zero RPC calls).
+- R4: evidence file per attempt, pm_chain_<wts>_rpc_<attempt>.jsonl.gz, hard-linked under a new name; the report
+  names its own file and sha256 (test: an earlier orphan file stays unattached).
+- R5: installer: `touch crontab.changed && [ -e crontab.changed ] || die` before the crontab change; files recorded as
+  added before each install so a partial copy is moved aside; hashes re-pinned. Harness: success, readback failure
+  after the change (crontab restored, files moved aside), a changed file stops before any change.
+- Non-JSON response bodies are now kept verbatim (as a JSON string) in the evidence; the design text states the
+  two-hours-back selection.
+- Real run on the box after these changes, the four windows of 16:00 UTC today: both enumerations complete and equal
+  in each; main certain misses 2/1274, 0/542, 3/987, 3/963 core groups, every one with a receipt showing the group's
+  log; backup INCONCLUSIVE no_capture_files (it started 17:39).
+
+Verdict (APPROVE / APPROVE WITH CHANGES / REVISE) for installing; block only on a path that makes a certain miss claimed
+falsely or hidden, or an unsafe production path. Write required_changes.json to
+C:/Users/walte/AppData/Local/Temp/qms123r1_review/. End with one plain sentence for the operator. Flag anything I have
+mis-framed; do not soften.

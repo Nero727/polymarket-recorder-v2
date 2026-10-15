@@ -1,0 +1,28 @@
+﻿{
+    "model":  "gpt-6-astra",
+    "resolved":  [
+                     "R1: finite ordered receive spans checked before overlap exclusion; NaN and reversed-span regression scenarios present; installer SHA-256 matches the committed checker blob."
+                 ],
+    "repository":  "C:/Users/walte/repos/polymarket-recorder-v2",
+    "diff":  {
+                 "path":  "recorder_v4/production",
+                 "head":  "2456d42",
+                 "base":  "22760b3"
+             },
+    "tests_run":  false,
+    "web_lookups":  false,
+    "verdict":  "APPROVE",
+    "required_changes":  [
+
+                         ],
+    "assessment":  "No installation blocker found in the specified diff under the requested false-or-hidden certain miss and unsafe production path criteria.",
+    "qms":  "123r2",
+    "source_files_edited":  false,
+    "framing_corrections":  [
+                                "Source isolation applies to caught LookupError, not every capture problem: NotReady still defers the whole window.",
+                                "HTTP error bodies are retained as decoded text with replacement of invalid UTF-8; empty or whitespace-only error bodies become a status object, so preservation is not byte-exact.",
+                                "A sufficiently large integer endpoint can raise uncaught OverflowError during float conversion rather than LookupError; it aborts rather than certifying a miss.",
+                                "The reported 16 tests and 8 installer harness cases were not executed or independently verified."
+                            ],
+    "checker_sha256":  "4bfb8afba564cd4f34a3d280f9ef25c806912916c9f685aea793b1d381b65632"
+}

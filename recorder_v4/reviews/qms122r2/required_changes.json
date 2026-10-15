@@ -1,0 +1,22 @@
+﻿{
+  "review": "QMS #122r2",
+  "model": "GPT-6-astra",
+  "verdict": "REVISE",
+  "scope": "Read only DESIGN_PM_CHAIN.md revision 2 and QMS #122r1 required_changes.json. No tests, web lookups, or repository edits. Commit and branch not independently verified.",
+  "assessments": [
+    {"id":"R1","status":"CLOSED","reason":"Carried forward; not reopened."},
+    {"id":"R2","status":"CLOSED","reason":"Individual receptions are filtered before deduplication/linkage, including chunks crossing W; earliest qualifying reception is retained."},
+    {"id":"R3","status":"OPEN","reason":"The c=1 implication needs a closed-universe invariant: every qualifying notification for this transaction and token must describe a counted V2 OrdersMatched group. Uniqueness within the counted V2 groups does not establish membership in that set. The allowed documents do not establish this invariant."},
+    {"id":"R4","status":"OPEN","reason":"Multi-group ambiguity and removal of EXCESS are addressed, but COMPLETE inherits the unsupported c=1 coverage inference."},
+    {"id":"R5","status":"CLOSED","reason":"Carried forward; not reopened."}
+  ],
+  "required_changes": [
+    {
+      "id":"R3/R4",
+      "change":"Establish the notification-domain invariant that every qualifying last_trade_price naming a transaction and token corresponds to one of that bucket's counted V2 OrdersMatched groups, including exclusion of other settlement paths and excluded events as notification origins. Without that invariant, classify c=1,n>=1 as UNDECIDED and propagate INCONCLUSIVE rather than COMPLETE.",
+      "failure_path":"If a transaction contains one counted V2 group and a different same-token execution outside the counted set, a notification for the latter can satisfy n>=1 while the counted group's notification is absent. The current rule certifies COVERED and can certify COMPLETE.",
+      "evidence_limit":"This is a gap in the stated implication, not a verified claim that such transactions occur; the permitted documents neither establish nor rule out the path."
+    }
+  ],
+  "framing":"Exactly one V2 settlement is a uniqueness statement within a restricted set, not proof that a notification belongs to that set. n=0 supports absence within the declared receive interval as of W; receipts corroborate the settlement only."
+}

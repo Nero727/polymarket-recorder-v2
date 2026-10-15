@@ -1,0 +1,20 @@
+model: gpt-6-astra
+Model: **gpt-6-astra**.
+Verdict: **APPROVE WITH CHANGES** for building; production deletion remains gated.
+
+Required change S3-R1: Bound remote download/scratch space and rebuild memory, runtime and I/O; enforce disk reserve with concurrent-writer headroom, abort safely without deletion, and validate main health under combined load. “~80 MB” is not a bound; `verify()` has no runtime guard.
+
+R2a **closes for stage 3 deletion safety**: verified fallback, retention of unarchived chunks and explicit degraded stopping address the loss path.
+R3 **closes at design level for recoverability**: each deletion requires complete references and matching Drive copies of every dependency; implementation gates remain outstanding.
+
+Mis-framing: “main unaffected” is too absolute because rebuilding shares production resources.
+No Drive deletion does not guarantee no overwrites; archived identities must remain unchanged.
+A crash after unlink but before ledger persistence leaves an orphan manifest; keep-and-report is safe, but ledger recovery cannot cover that window.
+A latest failed/missing rebuild must veto deletion despite any older pass within 48 hours.
+
+Written: [required_changes.json](C:/Users/walte/AppData/Local/Temp/qms124_review/required_changes.json).
+No tests, web lookups or source edits; commit provenance was not independently checked.
+
+Build stage 3 with bounded remote rebuild resources, and enable deletion only after the stated gates pass.
+tokens used
+11.223

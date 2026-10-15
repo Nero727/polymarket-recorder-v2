@@ -1,0 +1,39 @@
+{
+  "qms": "125r1",
+  "model": "gpt-6-astra",
+  "verdict": "REVISE",
+  "scope": "Static review only: git diff 46eca26 38a7329 -- recorder_v4/production (pmb_stage3.py, test_pmb_stage3.py, pmb_stage3.sh, install_pmb_3.sh); prior QMS 125 required_changes.json read. Installation with deletion disabled.",
+  "S3-R1": "OPEN: current-invocation handoff is repaired, but supervisor containment and exception finalization remain incomplete.",
+  "required_changes": [
+    {
+      "id": "S3-R1a",
+      "file": "recorder_v4/production/pmb_stage3.py",
+      "path": "scope_kill; supervise_rebuild breach handling",
+      "finding": "scope_kill ignores systemctl's nonzero return status. A systemctl timeout raises out of supervise_rebuild. If the kill returns unsuccessfully and proc.wait times out, the code merely appends a message and proceeds to rmtree and publication while the worker may still be alive. Waiting for the launcher process also does not establish that the scope has no remaining descendants.",
+      "change": "Check termination failures, retain supervision until the entire worker scope is confirmed empty, and use a bounded reliable escalation or systemd-enforced lifetime backstop. Do not remove scratch or relinquish resource supervision while writers remain alive. Exercise failed kill, kill timeout, and surviving descendant paths.",
+      "blocking_reason": "Unsafe shared-disk production path even with deletion disabled: a resource-limit breach can leave rclone/worker running without further reserve, scratch or deadline monitoring."
+    },
+    {
+      "id": "S3-R1b",
+      "file": "recorder_v4/production/pmb_stage3.py",
+      "path": "supervise_rebuild launch/monitor/finalization",
+      "finding": "There is no encompassing try/finally. Exceptions from launcher, free-space sampling, scope_kill, or malformed worker result shape can bypass scratch cleanup and terminal publication; after launch they can also abandon a live worker. wres.unlink errors other than FileNotFoundError bypass publication too.",
+      "change": "Make supervision exception-safe: record failures, ensure scope termination through the containment path, then attempt cleanup and publish a unique aborted result with errors. Explicitly handle malformed result types and cleanup failures; report publication failure without authorizing prune. Add targeted exception-path coverage.",
+      "blocking_reason": "Live worker and scratch can survive supervisor failure; the promised external containment and cleanup are not implemented for these reachable error paths."
+    }
+  ],
+  "resolved": [
+    "rclone_copy creates its destination and puts the file list beside it; the added adapter test covers this ordering with subprocess.run patched.",
+    "The wrapper passes the current supervisor output file rather than selecting the latest historical result; invocation matching and randomized result names repair the earlier missing-result/collision path under normal operation.",
+    "The CLI now requires an existing enable-flag path for --delete."
+  ],
+  "framing": [
+    "Two-second sampling is a detection threshold, not a hard 400 MB scratch quota or continuous reserve guarantee; overshoot is not bounded in this diff. The default rclone transfer cap is still not a demonstrated strict aggregate disk bound.",
+    "Always removes scratch and publishes exactly one result is false on the exception paths above; cleanup errors can also explicitly leave scratch present.",
+    "prune does not itself require supervised_at or validate invocation identity: it falls back to at, and accepts future timestamps. The wrapper supplies current-run binding; describe this as a wrapper guarantee, not independent CLI authentication.",
+    "Supervisor tests use real subprocess stand-ins with an injected proc.kill, not the production systemd scope adapter or rclone descendant termination. The foreign-result case writes an empty object, and the two-run test does not freeze/assert the same second.",
+    "MD5 evidence remains the pre-rebuild listings under the sync lock, relying on immutable archived identities. No new independently established unrecoverable-deletion path was found in this diff."
+  ],
+  "limitations": "No tests run, no web lookups, no repository edits. Reported test counts/results were not independently verified. Only the requested review JSON was written.",
+  "operator": "Do not install this revision until supervisor failure paths reliably terminate the entire scope and finalize cleanup; keep deletion disabled."
+}

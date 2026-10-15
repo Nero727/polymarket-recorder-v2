@@ -1,0 +1,63 @@
+{
+  "qms": 123,
+  "model": "gpt-6-astra",
+  "verdict": "REVISE",
+  "repository": "C:/Users/walte/repos/polymarket-recorder-v2",
+  "diff": {
+    "base": "3f77bd1",
+    "head": "70205e2",
+    "path": "recorder_v4/production"
+  },
+  "tests_run": false,
+  "web_lookups": false,
+  "source_files_edited": false,
+  "required_changes": [
+    {
+      "id": "R1",
+      "file": "recorder_v4/production/pm_chain_check.py",
+      "line": 238,
+      "path": "capture_files -> unreadable/malformed manifest -> continue",
+      "problem": "If one overlapping chunk's manifest cannot be read or parsed, that chunk is silently omitted. Another valid chunk makes no_capture false, permitting MISSING for a notification actually present in the omitted chunk.",
+      "required_change": "Treat unavailable or malformed candidate manifests as unavailable inputs (or NOT_READY when demonstrably transient); never certify absence unless their exclusion from the receive interval is established."
+    },
+    {
+      "id": "R2",
+      "file": "recorder_v4/production/pm_chain_check.py",
+      "line": 394,
+      "path": "check_window -> receipts cache keyed only by transaction",
+      "problem": "receipt_ok validates only the first (transaction, token) group's logs. Its Boolean is reused for another token in the same transaction, allowing receipt=True and a certain miss despite that token's logs being absent from the receipt.",
+      "required_change": "Cache the fetched receipt per transaction and validate each bucket independently, or key validation results by (transaction, token)."
+    },
+    {
+      "id": "R3",
+      "file": "recorder_v4/production/pm_chain_check.py",
+      "line": 478,
+      "path": "run -> check_window before expiry; expiry only in except NotReady",
+      "problem": "After an outage beyond retention, an overdue pending window can resolve against partially pruned chunks instead of inputs_expired. Removed chunk/manifest pairs are invisible to capture_files; remaining overlapping files can produce false certain misses.",
+      "required_change": "Enforce the 20-hour expiry before evaluating unresolved windows, including catch-up windows, and resolve overdue windows as INCONCLUSIVE inputs_expired."
+    },
+    {
+      "id": "R4",
+      "file": "recorder_v4/production/pm_chain_check.py",
+      "line": 494,
+      "path": "run -> interruption after evidence hard-link but before report publication -> retry",
+      "problem": "The retry computes a fresh report but keeps the old evidence file, deletes new evidence and attaches the old file's hash with the new call count. The report no longer has its resolving attempt's supporting evidence.",
+      "required_change": "Recover/publish evidence and report as a matched attempt; never attach orphan evidence from an earlier attempt to a recomputed report."
+    },
+    {
+      "id": "R5",
+      "file": "recorder_v4/production/install_pm_chain.sh",
+      "line": 37,
+      "path": "unchecked touch crontab.changed -> crontab install -> die",
+      "problem": "If marker creation fails, installation still changes cron. A subsequent signal or readback failure invokes die, removes added files, and skips cron restoration because the marker is absent.",
+      "required_change": "Require successful rollback-marker creation before changing cron, and make rollback eligibility reliable throughout that mutation. Refresh pinned hashes after checker changes."
+    }
+  ],
+  "nonblocking_observations": [
+    "Core binary search and strict below-both-finalized pull checks implement the stated block intervals.",
+    "The supplied successful run and 11 passing tests were not independently executed or verified.",
+    "Every raw response is overstated: Rpc.call replaces malformed JSON response bodies with synthesized error JSON.",
+    "Even c=1,n=1 remains NOTIFIED_UNDECIDED, not demonstrated settlement coverage.",
+    "The implementation samples the hour two hours before the current hour; the design text says previous hour."
+  ]
+}

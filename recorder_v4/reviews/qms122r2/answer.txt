@@ -1,0 +1,12 @@
+model: gpt-6-astra
+Model: GPT-6-astra. Verdict: **REVISE**.
+R2 CLOSED: reception filtering precedes deduplication and linkage, including chunks crossing W.
+R3/R4 REQUIRED: establish that every qualifying notification belongs to a counted V2 group; otherwise classify c=1, n≥1 as UNDECIDED and propagate INCONCLUSIVE.
+Your c=1 argument establishes uniqueness within V2, but does not establish notification membership in that set.
+Failure path: another same-token execution in the transaction supplies the notification while the sole counted V2 group's notification is missing, falsely producing COVERED.
+The permitted documents do not establish or exclude that path; I am not claiming it occurs.
+Multi-group ambiguity and removal of EXCESS are resolved; R1/R5 remain closed.
+Written: [required_changes.json](C:/Users/walte/AppData/Local/Temp/qms122r2_review/required_changes.json).
+Operator, establish the notification-domain invariant or make singleton coverage inconclusive before building.
+tokens used
+7.712

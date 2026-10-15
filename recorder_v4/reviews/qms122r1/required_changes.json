@@ -1,0 +1,48 @@
+{
+  "review": "QMS #122r1",
+  "model": "GPT-6 Astra",
+  "verdict": "REVISE",
+  "scope": "Read only DESIGN_PM_CHAIN.md revision 1; no tests, web lookups, or repository edits. Original required_changes.json was excluded by the read-only scope; R1-R5 assessed using the revision's labels.",
+  "assessments": [
+    {
+      "id": "R1",
+      "status": "CLOSED",
+      "reason": "Independent complete enumerations, finalized range, explicit disagreement/incompleteness outcomes, and receipt corroboration address the enumeration path."
+    },
+    {
+      "id": "R2",
+      "status": "OPEN",
+      "reason": "Selecting chunks by overlapping receive spans does not specify filtering individual receptions to the stated watermark. A chunk crossing W can credit a late notification and hide an absence as of W."
+    },
+    {
+      "id": "R3",
+      "status": "OPEN",
+      "reason": "Full-field identity is not established as a unique settlement-notification identity. Multiple field variants for one group can mask an absent group's notification; identical legitimate notifications for distinct groups can collapse and produce a false deficit."
+    },
+    {
+      "id": "R4",
+      "status": "OPEN",
+      "reason": "MATCHED counts alone do not establish coverage under R3, and EXCESS has no explicit terminal outcome."
+    },
+    {
+      "id": "R5",
+      "status": "CLOSED",
+      "reason": "Explicit token validation, unavailable-input handling, and expiry before pruning close the described input-retention path."
+    }
+  ],
+  "required_changes": [
+    {
+      "id": "R2",
+      "change": "Filter individual receptions by receive time to the declared interval ending at W before deduplication and linkage; retain reception timestamps so an earlier qualifying reception is credited even when later duplicates exist."
+    },
+    {
+      "id": "R3",
+      "change": "Establish and document the invariant that each distinct notification identity corresponds to exactly one OrdersMatched group in a (transaction, token) bucket. Where this cannot be established, report notification/group count agreement or deficit as factual observations, with coverage INCONCLUSIVE; do not certify COMPLETE or MISSING from cardinality alone."
+    },
+    {
+      "id": "R4",
+      "change": "Propagate ambiguous cardinality/linkage to INCONCLUSIVE and explicitly map EXCESS to INCONCLUSIVE unless independently resolved; receipts corroborate chain groups but cannot resolve notification identity."
+    }
+  ],
+  "framing": "The supplied provider comparison supports feasibility and cross-provider agreement for that range; it does not establish one-to-one notification/group cardinality. Current completeness and missing-group claims exceed what bucket counts alone demonstrate."
+}

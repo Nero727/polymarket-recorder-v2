@@ -1,0 +1,33 @@
+{
+  "qms": "125r2",
+  "model": "gpt-6-astra",
+  "verdict": "APPROVE WITH CHANGES",
+  "scope": "Static re-review of git diff 38a7329 02f6e47 -- recorder_v4/production, limited to pmb_stage3.py, test_pmb_stage3.py and install_pmb_3.sh. Installation with deletion disabled only.",
+  "S3-R1": "CLOSED for the requested production-safety gate: S3-R1a and S3-R1b no longer block installation with deletion disabled. Universal finalization and timing claims still need correction.",
+  "blocking_changes": [],
+  "required_changes": [
+    {
+      "id": "S3-R2a",
+      "blocking": false,
+      "file": "recorder_v4/production/pmb_stage3.py",
+      "finding": "The response map and documentation overstate the guarantees. current_rebuild accepts supervised_at up to now + 300, not strictly nonfuture. terminate waits up to 30 seconds inside each kill call, so retries are not every five seconds and the escalation is not strictly bounded to 60 seconds. Top-level and worker docstrings still promise unconditional scratch removal; the new supervisor docstring omits the initial manifest allowance from its transfer-bound description.",
+      "change": "Correct the operational description and docstrings to state the five-minute future tolerance, blocking kill-call timing, conditional scratch retention, and the initial manifest cap of 10 MiB (10 * 2**20 bytes). Do not describe transfer caps as a strict filesystem allocation quota."
+    },
+    {
+      "id": "S3-R2b",
+      "blocking": false,
+      "file": "recorder_v4/production/pmb_stage3.py",
+      "finding": "Exactly one published aborted result on every exception is still false. Setup precedes the try; finalization itself is not fully guarded. For example, a worker dict with this invocation and a known result but a non-string truthy why causes the final error join to raise if cleanup records an error. Exceptions from reset or cleanup outside its onerror handling can also bypass publication. These paths do not establish a new unsafe production writer or deletion path: containment precedes cleanup, systemd supplies the lifetime backstop, and a failed return prints no result path.",
+      "change": "Narrow the unconditional publication claim to the handled failure paths, or harden finalization and normalize worker why before joining error text. Keep publication failure fail-closed."
+    }
+  ],
+  "evidence": [
+    "scope_kill checks return status and catches OSError/TimeoutExpired; scope_alive checks the scope cgroup.procs and launcher completion; failed containment retains scratch and forces aborted.",
+    "RuntimeMaxSec is configured on the worker scope and every worker rclone copy now uses --cutoff-mode hard. The supplied live systemd observations are accepted as operator-reported evidence, not independently reproduced.",
+    "Launch/monitor/result-reading errors are caught; worker result shape, invocation and result enum are checked; worker-result unlink errors are recorded; publication errors prevent returning the result path.",
+    "The installer SHA_PY matches the exact committed pmb_stage3.py blob at 02f6e47: 8a3f77ab908ccd0eb16c63aec9b2c3160b50f8dde0baa43e89ee879806f243c5.",
+    "No new path deleting an unrecoverable backup chunk, or other blocking unsafe production path, was identified in this diff. Current-run identity remains a wrapper guarantee, not independent authentication by current_rebuild."
+  ],
+  "limitations": "No tests run, no web lookups, no repository edits. Reported test counts and live results were not independently verified. Only this requested review artifact was written.",
+  "operator": "Install revision 02f6e47 with deletion disabled and correct the overstated guarantees."
+}

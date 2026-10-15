@@ -1,0 +1,15 @@
+model: gpt-6-astra
+Model: **gpt-6-astra**. Verdict: **REVISE** for installation. **S3-R1 remains open.**
+
+- **Required S3-R1a — `pmb_stage3.py`, download/verification path:** enforce reserve monitoring throughout downloads, hard aggregate scratch limits, and externally enforced deadlines; admission-only checking and cooperative rebuild ticks do not provide these guarantees.
+- **Required S3-R1b — `pmb_stage3.sh` / `pmb_stage3.py`, worker failure → prune:** supervise cleanup/result recording outside the capped worker and require this invocation’s pass; OOM/SIGKILL can leave scratch and reuse an older pass. Prevent same-second result collisions.
+- **Functional defect, independently fail-closed — `pmb_stage3.py:rclone_copy`:** `dest/.files` is written before `dest` exists; real downloads fail immediately. The test double hides this.
+- Framing correction: MD5 comparisons use pre-rebuild Drive listings, not fresh queries at unlink; safety assumes archived identities remain immutable.
+- Ledger intent fsync precedes unlink; wrapper capture-user/enable-file gating and installer refusal are present. The ledger’s quality-folder destination is acceptable.
+- No tests or web lookups performed; reported box checks were not independently verified.
+
+[required_changes.json](C:/Users/walte/AppData/Local/Temp/qms125_review/required_changes.json)
+
+Fix the required production paths before installation and keep deletion disabled until the dry-run, end-to-end recovery, and combined-load capture-health gates pass.
+tokens used
+43.042

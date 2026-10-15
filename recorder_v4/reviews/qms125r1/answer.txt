@@ -1,0 +1,15 @@
+model: gpt-6-astra
+Model: **gpt-6-astra**. Verdict: **REVISE**, including installation with deletion disabled.
+**S3-R1 remains OPEN.**
+- **S3-R1a:** `scope_kill` ignores nonzero status; after a wait timeout, cleanup proceeds despite a potentially live worker. Confirm the entire scope is empty before ending supervision.
+- **S3-R1b:** No encompassing exception-safe finalization exists; monitoring/kill exceptions can abandon workers, scratch, and result publication.
+- **Resolved:** Current-run result handoff, collision-resistant names, and the `rclone_copy` destination defect.
+- **Mis-framing:** Two-second polling is not a hard scratch quota; “always cleans/publishes” is false on exception paths.
+- Prune accepts `at` without `supervised_at`; invocation binding comes from the wrapper.
+- Tests use subprocess stand-ins and injected kills, not production scope termination; same-second execution is not enforced.
+MD5/immutable-identity framing stands. No tests or web lookups performed; no repository edits.
+[Required changes JSON](C:/Users/walte/AppData/Local/Temp/qms125r1_review/required_changes.json) written.
+
+Do not install this revision until supervisor failure paths reliably terminate the entire scope and finalize cleanup; keep deletion disabled.
+tokens used
+29.885

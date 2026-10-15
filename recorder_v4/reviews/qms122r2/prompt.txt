@@ -1,0 +1,25 @@
+You are Astra, the certifying reviewer (model gpt-6-astra) for a Polymarket market-data recorder ("recorder v4").
+QMS #122r2: re-review of the chain-completeness check design after your #122r1 (R1 and R5 closed; R2, R3, R4 open:
+C:/Users/walte/AppData/Local/Temp/qms122r1_review/required_changes.json). Fresh, low-usage session. State your model.
+
+Read ONLY: C:/Users/walte/repos/polymarket-recorder-v2/recorder_v4/production/DESIGN_PM_CHAIN.md (branch
+recorder-v4-rev7, commit 73a6794, 85 lines; revision 2) and, if needed, that JSON. No tests, no web lookups, no edits.
+Answer in at most 12 lines.
+
+Response map:
+- R2: individual receptions are cut at W (receive time in [wts-120, W]) before deduplication and linkage, inside
+  chunks that cross W too; each notification keeps its earliest qualifying receive time.
+- R3/R4: coverage is decided only where it is logically certain, never from counts: n = 0 -> MISSING_CERTAIN (no
+  notification of the token in the transaction exists as of W); c = 1 and n >= 1 -> COVERED (the transaction holds
+  exactly one V2 settlement of that token, so every notification naming that transaction and token is about it;
+  n > 1 is an observation); c >= 2 and n >= 1 -> UNDECIDED (counts reported only). Window outcome: COMPLETE only if
+  every core bucket is COVERED; MISSING if any core bucket is MISSING_CERTAIN with a corroborating receipt; otherwise
+  INCONCLUSIVE, with the numbers of COVERED / MISSING_CERTAIN / UNDECIDED buckets and groups always reported. EXCESS
+  no longer exists as an outcome: with c = 1 it cannot hide a missing group; with c >= 2 it is UNDECIDED.
+- Flag it if you think the c = 1 argument is wrong (for example, if a notification could name a transaction and token
+  whose only V2 settlement is a different one).
+
+Verdict for building (APPROVE / APPROVE WITH CHANGES / REVISE); one line per required change; block only on a path that
+would make a missing trade invisible or a present one counted missing. Write required_changes.json to
+C:/Users/walte/AppData/Local/Temp/qms122r2_review/. End with one plain sentence for the operator. Flag anything I have
+mis-framed; do not soften.

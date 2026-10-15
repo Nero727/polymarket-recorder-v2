@@ -1,0 +1,16 @@
+model: gpt-6-astra
+Model: **GPT-6 Astra**. Verdict: **REVISE** before building.
+
+- **R1:** Restore independent enumeration and reconciliation from a second provider, plus suspicious-cap splitting; receipts for returned CHAIN_ONLY groups cannot expose omitted logs.
+- **R2:** Search retained capture through a declared watermark, including delayed notifications outside the receive-time cutoff; absence remains provisional until capture is closed.
+- **R3:** Define notification deduplication within streams and across their union, preserving provenance; never collapse distinct notifications solely by transaction/token.
+- **R4:** Make unresolved receipts, incomplete enumeration, ambiguous linkage and empty denominators explicitly inconclusive, with retries where resolvable; zero CHAIN_ONLY does not establish completeness.
+- **R5:** Validate both registry tokens and raw-input availability; preserve pending inputs before pruning or report unavailable/inconclusive instead of success or confirmed loss.
+
+Address filtering is acceptable **for the named V2 exchange**. Hourly sampling is acceptable, but this measures sampled core-window OrdersMatched coverage—not every Polymarket trade or the entire hour. Calling the receipt-only substitution equivalent to the certified enumeration method is wrong.
+
+Written: [required_changes.json](C:/Users/walte/AppData/Local/Temp/qms122_review/required_changes.json). No tests, web lookups or source edits.
+
+Operator, revise these five points before building the checker.
+tokens used
+14.292

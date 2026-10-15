@@ -1,0 +1,28 @@
+{
+  "qms": "124",
+  "model": "gpt-6-astra",
+  "verdict": "APPROVE WITH CHANGES",
+  "scope": "Stage 3 design approval for building with the required change; deletion enablement remains subject to the stated gates.",
+  "requested_branch": "recorder-v4-rev7",
+  "requested_commit": "357f8c9",
+  "required_changes": [
+    {
+      "id": "S3-R1",
+      "path": "Daily remote download and pmb_ref.py verify on the production box",
+      "change": "Bound aggregate download/scratch bytes and rebuild memory, runtime and I/O; enforce shared-disk reserve plus concurrent-writer headroom during downloads and verification, abort with scratch cleanup and no deletion when limits are reached, and validate main capture health under the combined load before enabling. The approximately 80 MB estimate is not a bound; verify() has no guard or deadline."
+    }
+  ],
+  "prior_findings": {
+    "R2a": "Closed for stage 3 deletion safety: unarchived chunks remain, full-upload fallback requires verification, and degraded aux stopping is explicit. Nominal outage capacity is not guaranteed; escalation/recovery detail remains an operational follow-up, not a blocker under the requested scope.",
+    "R3": "Closed for stage 3 recoverability at design level: complete reference publication, source identities, current remote equality and every remote witness are required before deletion, with fail-closed gates. Implementation and end-to-end verification remain pending."
+  },
+  "framing": [
+    "Durable witness availability must be established per chunk; nightly main uploads alone are insufficient. Condition 3 supplies the necessary gate.",
+    "No Drive deletions does not itself rule out overwrites; the safety argument assumes archived identities remain unchanged after verification.",
+    "The main recorder is unaffected is too absolute: downloads and rebuilding share production resources.",
+    "Deletion before ledger fsync has a crash window leaving no gz and no ledger entry. The specified keep-and-report behavior is safe, but automatic recovery from the ledger cannot cover that window.",
+    "The latest failed or missing nightly rebuild must veto deletion even if an older pass is less than 48 hours old, as the prose explicitly requires."
+  ],
+  "limitations": "Read only the permitted design and context files. No tests, web lookups or source edits. Branch/commit provenance was supplied, not independently verified. Only this requested review artifact was written.",
+  "operator": "Build stage 3 with bounded remote rebuild resources, and enable deletion only after the stated gates pass."
+}

@@ -1,0 +1,10 @@
+model: gpt-6-astra
+Model: GPT-6 Astra.
+Verdict: **APPROVE** for building; required changes: none.
+R3/R4 are closed: every n ≥ 1 bucket remains undecided, including c = 1; certain misses require receipt corroboration.
+No blocking path to a false or hidden certain miss was identified in the design.
+Framing correction: the lower bound concerns sampled core OrdersMatched groups within the defined reception interval; NOT_READY is also an operational outcome.
+Wrote [required_changes.json](C:/Users/walte/AppData/Local/Temp/qms122r3_review/required_changes.json).
+Operator, proceed with building revision 3.
+tokens used
+6.171

@@ -1,0 +1,24 @@
+You are Astra, the certifying reviewer (model gpt-6-astra) for a Polymarket market-data recorder ("recorder v4").
+QMS #122: DESIGN review (before building) of an hourly Polymarket trade-completeness check against the Polygon chain
+for recorder v4. Fresh, low-usage session. State your model.
+
+Read ONLY: C:/Users/walte/repos/polymarket-recorder-v2/recorder_v4/production/DESIGN_PM_CHAIN.md (branch
+recorder-v4-rev7, commit 705d262, 47 lines). For the method it derives from, you may consult the study's certified
+check: C:/Users/walte/OneDrive/Dokumente/Project_PolyBot/Quant_Market_Making_Study/research/02_Microstructure/markout/
+code/quality_check/task7_completeness_check.py (functions get_logs, enumerate_window, decode_event, link_window) and
+task7_side_chain_check.py (TOPIC, decode). No tests, no web lookups, no edits. Answer in at most 20 lines.
+
+Facts from the box today: the main recorder's market registry lists each window's two token ids; its last_trade_price
+events carry asset_id, transaction_hash, side, size, price and the exchange timestamp (sample:
+{"market": "0x4914...", "asset_id": "2599...0491", "price": "0.42", "size": "5", "side": "BUY", "timestamp":
+"1792085616668", "event_type": "last_trade_price", "transaction_hash": "0xf2b0..."}). The aux backup stream (stream
+pmb, namespace second, installed 2026-10-15 17:39 UTC) carries the same messages from an independent connection.
+Choices I made on purpose, flag them if wrong: address-filtered getLogs (the exchange contract only; the study used
+address-free enumeration to also inventory other emitters and V1 events, which a recorder health check does not need);
+one provider for logs plus a second provider for receipts of every CHAIN_ONLY group (the study used two full
+enumerations); one sampled window per hour.
+
+Verdict (APPROVE / APPROVE WITH CHANGES / REVISE) for building; one line per required change. Block only on a path
+that would make a missing trade invisible or a present one counted missing. Write required_changes.json to
+C:/Users/walte/AppData/Local/Temp/qms122_review/. End with one plain sentence for the operator. Flag anything I have
+mis-framed; do not soften.

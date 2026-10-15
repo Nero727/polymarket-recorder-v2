@@ -1,0 +1,13 @@
+model: gpt-6-astra
+Model: GPT-6 Astra. Verdict: **REVISE**.
+R1 — CLOSED: independent enumerations and explicit incomplete/disagreement handling address chain enumeration.
+R2 — OPEN: overlapping-chunk selection must also filter individual receptions at W; otherwise late notifications can hide an absence “as of W.”
+R3 — OPEN: full-field identity needs a proven one-to-one relationship with settlements; variants can conceal missing notifications, while identical legitimate notifications can collapse into false deficits.
+R4 — OPEN: absent that invariant, count agreement/deficit cannot certify COMPLETE/MISSING; ambiguous linkage and EXCESS require explicit INCONCLUSIVE outcomes.
+R5 — CLOSED: token validation, unavailable-input handling, and retention deadlines address the stated input risks.
+Framing: provider agreement supports enumeration feasibility; receipts prove settlements, not notification cardinality or coverage.
+Scope: assessed the revision’s R1–R5 labels; your read restriction excluded the original required-changes file.
+Written: [required_changes.json](C:/Users/walte/AppData/Local/Temp/qms122r1_review/required_changes.json).
+Operator, fix the reception cutoff and notification-to-settlement counting contract before building the certifying check.
+tokens used
+6.863
