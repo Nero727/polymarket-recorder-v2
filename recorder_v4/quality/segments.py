@@ -541,6 +541,10 @@ class Segmenter:
         self._n += 1
         if self._n % INVARIANT_EVERY == 0:
             self._check_invariant()
+            # The replay's top-of-book history is unused here (read only by its in-stream loss retraction, which this
+            # tool never triggers: it feeds no status envelopes) and grows with every change; trim it to bound memory.
+            self.counts["top_changes_trimmed"] = self.counts.get("top_changes_trimmed", 0) + len(self.r.top_changes)
+            self.r.top_changes.clear()
 
     def finish(self) -> None:
         if self._last is None:
