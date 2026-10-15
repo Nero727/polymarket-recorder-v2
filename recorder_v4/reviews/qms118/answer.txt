@@ -1,0 +1,23 @@
+model: gpt-6-astra
+Model: **gpt-6-astra**. QMS #118 verdict: **REVISE**.
+
+Required changes:
+
+- **118-R1 — `install_aux_7.sh`:** Copy `SHA256SUMS` explicitly; it is absent from its own file list, so fresh installation necessarily fails destination verification.
+- **118-R2 — `make_v4.py`:** Enforce one shutdown deadline across every stop, socket close and join; current waits escape the 90-second budget and risk systemd killing capture before finalization.
+- **118-R3 — `deploy_7.sh`, `bin_continuity.py`:** Require fresh, consecutive, complete overlap hours tied to the current aux invocation and verified chunks; stale/partial or empty comparisons can currently authorize disabling main trades.
+- **118-R4 — `rv4prod_watch.py`, `continuity_hourly.sh`:** Implement bounded external stall detection, recovery and ongoing latency enforcement; hourly logging leaves sole-copy aux outages without a recovery deadline.
+- **118-R5 — `bin_continuity.py`, `continuity_hourly.sh`:** Reject empty/truncated coverage, persist unresolved gaps and boundary timestamps, retry missed hours, and paginate aggregates without skipping equal timestamps; current behavior can hide or leave outages unreconciled.
+- **118-R6 — `rv4prod_watch.py`:** Prevent aux stop delays/exceptions from bypassing main disk protection, refresh free space, and establish bounded growth headroom plus trade recovery; the 4 GB guard alone is insufficient.
+- **118-R7 — `deploy_7.sh`:** Handle quiescent systemd `failed/exit-code` within the validated exit-3 exception; requiring `inactive` first can reject the expected 6f transition and leave main stopped.
+- **118-R8 — `deploy_7.sh`:** Verify both sides of the old-session chunk inventory and prove remote retention before accepting missing files; silent skips and successful script exit can conceal unverified loss.
+- **118-R9 — `rollback_7.sh`, `deploy_7.sh`:** Verify rollback payloads and exact replacement units before stopping main; corrupt backups or invalid units currently fail after capture is down, and rollback checks arguments rather than renewed trades.
+
+**S1-R4a: OPEN. S1-R4b: OPEN. S1-R2: OPEN.**
+No additional concrete defect identified in the inspected aux stand-ins or namespace-loop isolation.
+Static review only; no tests, web lookups or source edits.
+Written: [required_changes.json](C:/Users/walte/AppData/Local/Temp/qms118_review/required_changes.json).
+
+Keep main Binance trade capture enabled and do not run the rev 7 handoff until these changes are reviewed.
+tokens used
+65.621

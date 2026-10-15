@@ -1,0 +1,16 @@
+model: gpt-6-astra
+Model: **gpt-6-astra**. Stage 1a verdict: **APPROVE**. **R1 closes**; R2, R5 and R6 remain closed.
+The candidate uses the validated backup exclusively; construction, installation and readback failures invoke recorded rollback.
+No remaining data-loss/corruption or unsafe-deployment blocker identified in the specified diff.
+
+Framing corrections: rollback is attempted, not guaranteed; restoration failures withhold `restored.ok`.
+Scenario F’s “everything else undone” assertion checks only watchdog restoration and unit absence.
+Process substitution also hides filter errors; candidate construction separately checks its filtering status.
+The harness contains **30 checks**, not 31; passing results are user-reported.
+No tests, web lookups or repository edits performed. Directory fsync remains best effort.
+
+Wrote [required_changes.json](C:/Users/walte/AppData/Local/Temp/qms118r3_review/required_changes.json) with no required changes.
+
+Proceed with stage 1a and keep main Binance trade capture enabled.
+tokens used
+12.773

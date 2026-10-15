@@ -1,0 +1,43 @@
+﻿{
+    "qms":  "118r1",
+    "model":  "gpt-6-astra",
+    "verdict":  "REVISE",
+    "scope":  "Stage 1a only; static review of git diff 36519ec eaa7768 -- recorder_v4. Reviewed make_v4.py instead of generated recorder_v4_proposed.py; read unchanged dependencies only as context.",
+    "closures":  {
+                     "R1":  "OPEN",
+                     "R2":  "CLOSED for stage 1a aux configuration only",
+                     "R5":  "OPEN",
+                     "R6":  "CLOSED for stage 1a with unchanged main Binance trade capture"
+                 },
+    "deferred":  [
+                     "R3",
+                     "R4",
+                     "R7",
+                     "R8",
+                     "R9"
+                 ],
+    "required_changes":  [
+                             {
+                                 "id":  "118-R1",
+                                 "file":  "recorder_v4/production/install_aux_7.sh",
+                                 "priority":  "P1",
+                                 "path":  "stage=prod is set before the backup chain. cp -p or crontab -l can fail after creating a partial or empty .before file; die invokes restore, which treats existence as backup validity and installs that file over the still-good watchdog, sync script or crontab. This is an unsafe failure path affecting main capture protection/upload scheduling.",
+                                 "change":  "Publish each backup only after successful completion and validation; track completed mutations and restore only those from valid backups. Back up and restore overwritten continuity tools too before claiming restored.ok."
+                             },
+                             {
+                                 "id":  "118-R5",
+                                 "file":  "recorder_v4/production/bin_continuity.py",
+                                 "priority":  "P1",
+                                 "path":  "catch_up starts at until whenever done_through is absent, ignoring last_attempt: an initial NOT_READY hour is skipped when until advances. Reports and REST evidence are overwritten before state is committed; interruption after report publication but before the checkpoint causes reevaluation and overwriting on restart. Direct state.json write_text can also truncate the checkpoint and unresolved ranges.",
+                                 "change":  "Persist an initial next-hour cursor before evaluation and retain it through NOT_READY. Commit state atomically; publish immutable hour/REST evidence and recover an existing completed report after interruption instead of overwriting it, preserving unresolved ranges."
+                             }
+                         ],
+    "framing":  [
+                    "The stage split is accepted only while the unchanged main recorder continues Binance trade capture. Redundancy does not eliminate shared disk/resource failure risk.",
+                    "R2 closes only for the aux configuration in stage 1a. The numeric budget bounds explicit waits, not synchronous registry/manifest I/O; PM stop_all still uses per-feed defaults before the remaining-budget helper.",
+                    "R6 queues aux before main; --no-block still has a subprocess timeout of 10 seconds. The 240-second headroom arithmetic excludes query/command/scheduling latency and assumes, rather than enforces, the stated growth rates. These do not add a stage 1a blocker.",
+                    "deploy_7.sh and rollback_7.sh exit before operational mutations, although not literally on their first line."
+                ],
+    "validation":  "No tests run, no web lookups, no repository edits. User-reported passing tests: 118 package, 9 continuity, 3 watchdog; not independently verified.",
+    "operator":  "Fix the installer recovery and continuity persistence paths before starting stage 1a, and keep main Binance trade capture enabled."
+}

@@ -1,0 +1,14 @@
+model: gpt-6-astra
+Model: **gpt-6-astra**. Stage 1a verdict: **REVISE**.
+
+R1 remains **OPEN**; R5 **CLOSES**. R2 and R6 remain closed for stage 1a.
+
+Required change — `install_aux_7.sh`: after successful backup, failure of the third `crontab -l` is masked by the succeeding `echo`; installation can silently delete existing cron entries. Build and validate the replacement from `$L/crontab.before` before installing it.
+
+Framing corrections: the harness does not cover that third-read failure; directory fsync is attempted but errors are suppressed, so durability is best effort.
+
+Wrote [required_changes.json](C:/Users/walte/AppData/Local/Temp/qms118r2_review/required_changes.json). No tests, web lookups, or repository edits performed.
+
+Fix the crontab replacement path before starting stage 1a, and keep main Binance trade capture enabled.
+tokens used
+21.504

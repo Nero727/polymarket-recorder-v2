@@ -1,0 +1,23 @@
+﻿{
+    "qms":  "118r3",
+    "model":  "gpt-6-astra",
+    "verdict":  "APPROVE",
+    "scope":  "Stage 1a R1 only; static review of git diff 37280d5 cee9b76 -- recorder_v4 (install_aux_7.sh and test_install_aux_7.sh), with context from those files at cee9b76.",
+    "closures":  {
+                     "R1":  "CLOSED for stage 1a: candidate built only from validated backup; construction errors checked; retained lines and single continuity line checked; installation and readback failures invoke recorded rollback.",
+                     "R2":  "Remains CLOSED for stage 1a",
+                     "R5":  "Remains CLOSED for stage 1a",
+                     "R6":  "Remains CLOSED for stage 1a"
+                 },
+    "required_changes":  [
+
+                         ],
+    "framing":  [
+                    "Rollback is attempted, not guaranteed: restore failures produce RESTORE INCOMPLETE and withhold restored.ok.",
+                    "Scenario F contains five checks; its everything else undone assertion checks only the watchdog and unit absence, not every restored target. The harness has 30 check invocations, not 31.",
+                    "Process substitution avoids treating grep status 1 for empty retained output as a pipeline failure, but also does not propagate grep errors. Candidate construction separately checks its grep status; no remaining R1 blocker identified.",
+                    "Directory fsync remains best effort as previously agreed; not re-reviewed."
+                ],
+    "validation":  "No tests run, no web lookups, no repository edits. User reports 30 harness checks passing; execution not independently verified.",
+    "operator":  "Proceed with stage 1a and keep main Binance trade capture enabled."
+}

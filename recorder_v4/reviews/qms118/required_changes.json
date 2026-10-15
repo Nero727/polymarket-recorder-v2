@@ -1,0 +1,94 @@
+﻿{
+  "qms": "118",
+  "model": "gpt-6-astra",
+  "verdict": "REVISE",
+  "scope": "Code review of git diff main 36519ec -- recorder_v4; generated recorder_v4_proposed.py excluded from code inspection; reviewed generator instead.",
+  "required_changes": [
+    {
+      "id": "118-R1",
+      "file": "recorder_v4/production/install_aux_7.sh",
+      "priority": "P1",
+      "path": "The copy loop installs only files listed inside SHA256SUMS, not SHA256SUMS itself; the next check necessarily fails on a fresh /home/ubuntu/rv4_7 and leaves an installation that the run-once guards prevent retrying.",
+      "change": "Explicitly install and hash-check SHA256SUMS in the destination before validating all 18 entries; make partial-install recovery explicit and fail on systemd-analyze verify errors before starting aux."
+    },
+    {
+      "id": "118-R2",
+      "file": "recorder_v4/package/make_v4.py",
+      "priority": "P1",
+      "path": "The 90-second deadline begins after PM/spot shutdown and is not passed to metadata, ledger, poller or registry steps; WsFeed.stop also performs socket close and potentially two joins, while remaining() still grants 0.5 seconds after expiry. Slow stops can exhaust TimeoutStopSec=180 before raw drain/finalization.",
+      "change": "Start one shutdown deadline before all producer stops; bound socket close, all joins and stop steps against it, stop allocating waits at expiry, and reserve a bounded sink-drain/finalization interval below the unit deadline. Enforce the 10-second total per-feed limit."
+    },
+    {
+      "id": "118-R3",
+      "file": "recorder_v4/production/deploy_7.sh; recorder_v4/production/bin_continuity.py",
+      "priority": "P1",
+      "path": "Gate A chooses any last two overlap-bearing reports, without freshness, consecutive complete-hour coverage or current aux invocation binding. Overlap clips to observed ID ranges and can have an empty comparison, so partial, stale or disjoint capture can pass before main trades are disabled. Aux chunk manifest integrity is not checked.",
+      "change": "Require two recent consecutive complete overlap hours from the current verified aux invocation/build, prove a nonempty full comparison interval with boundary coverage, reject missing/partial reports, and verify every finalized aux chunk against its manifest before handoff."
+    },
+    {
+      "id": "118-R4",
+      "file": "recorder_v4/production/rv4prod_watch.py; recorder_v4/production/continuity_hourly.sh; recorder_v4/production/deploy_7.sh",
+      "priority": "P1",
+      "path": "After --no-binance-trades, aux can stop or silently stall with no bounded external detection/recovery. Hourly cron only logs results; delays are bounded only in Gate A, with no ongoing Gate B latency enforcement or recovery deadline.",
+      "change": "Provide numeric external stall/detection and recovery deadlines, actionable continuity and latency failures throughout Gates A/B, numeric rollback thresholds, and outage reconciliation or an independent capture copy; retain renewed resource/latency gates with compaction before later stages.",
+      "prior": [
+        "S1-R4a",
+        "S1-R4b"
+      ]
+    },
+    {
+      "id": "118-R5",
+      "file": "recorder_v4/production/bin_continuity.py; recorder_v4/production/continuity_hourly.sh",
+      "priority": "P1",
+      "path": "An empty aux hour returns OK; missing prefixes/tails are not bounded, and state advances past unresolved gaps. Cron skips existing reports and missed hours, so failures can disappear from subsequent OK reports. Cross-hour gaps have no prior event timestamp for backfill; full REST pages advance T+1 and skip aggregates sharing the final millisecond.",
+      "change": "Persist per-symbol boundary IDs AND event times plus unresolved ranges; flag absent/truncated coverage, process missed hours chronologically, retry unresolved gaps without losing evidence, recover boundary intervals, and paginate full REST pages by aggregate ID without skipping equal timestamps. Keep aggregate recovery explicitly distinct from original raw trades.",
+      "prior": [
+        "S1-R4a"
+      ]
+    },
+    {
+      "id": "118-R6",
+      "file": "recorder_v4/production/rv4prod_watch.py",
+      "priority": "P1",
+      "path": "The new aux stop blocks before the main disk guard for up to 200 seconds and an uncaught TimeoutExpired bypasses the main guard entirely; free_b is not refreshed afterward. A failed aux LoadState query bypasses aux enforcement. The 4 GB threshold alone provides neither a bounded-growth reserve nor continuity after an explicit aux stop.",
+      "change": "Make emergency main protection independent of aux-stop latency/failure, handle failed state queries conservatively, refresh free space, establish polling/stop/growth headroom, and reconcile trades or retain another capture copy on every aux disk stop.",
+      "prior": [
+        "S1-R2",
+        "S1-R4a"
+      ]
+    },
+    {
+      "id": "118-R7",
+      "file": "recorder_v4/production/deploy_7.sh",
+      "priority": "P1",
+      "path": "The pre-exception requirement ActiveState=inactive rejects the normal systemd failed/exit-code state from exit 3, so the intended 6f transition exception can stop the deployment with main capture down before its evidence checks run.",
+      "change": "Allow a quiescent failed state only inside the narrowly validated exit-3 transition exception, require exited status/empty cgroup and all accounting checks, and retain fail-closed behavior for every other failure."
+    },
+    {
+      "id": "118-R8",
+      "file": "recorder_v4/production/deploy_7.sh",
+      "priority": "P1",
+      "path": "Old-session verification enumerates only manifests and silently skips missing gzip files as already pruned without remote proof; orphan gzip files and missing pairs can escape verification. Verification failure is logged but the script ultimately returns success.",
+      "change": "Verify the complete chunk inventory in both directions; require retained upload evidence or remote verification for missing local pairs, serialize against pruning as needed, and return a failing deployment status on any unverified chunk while preserving the incident record and running capture."
+    },
+    {
+      "id": "118-R9",
+      "file": "recorder_v4/production/rollback_7.sh; recorder_v4/production/deploy_7.sh",
+      "priority": "P1",
+      "path": "Rollback checks only the backup manifest hash before stopping main; missing/corrupt backup files fail only after shutdown. Deployment validates its incoming unit merely by finding --no-binance-trades and installs it after stopping main, so an invalid or unintended unit can leave capture down.",
+      "change": "Before stopping main, verify rollback payload bytes against the pinned manifest using backed-up files plus unchanged installed files, validate/pin the exact rollback and deployment units and paths, and preflight unit syntax. After rollback, verify runtime source identity and actual renewed trade capture, not only the binance_trades argument."
+    }
+  ],
+  "prior_required_changes": {
+    "S1-R4a": "OPEN: detection/recovery deadlines, empty/boundary continuity, persistent reconciliation remain deficient.",
+    "S1-R4b": "OPEN: Gate A contains numeric limits but evidence selection is unsafe and ongoing Gate B thresholds/enforcement are absent.",
+    "S1-R2": "OPEN: runtime 4 GB guard added, but blocking/failure paths, bounded headroom and trade continuity remain deficient."
+  },
+  "other_assessments": {
+    "aux": "No additional concrete stand-in incompatibility identified in inspected inherited generator paths; does not certify all unmodified base code.",
+    "sync": "Namespace loop retains per-namespace destinations, MD5 lists and pair checks; no new cross-namespace deletion defect identified.",
+    "transition": "Evidence predicates are narrow in intent, but the state check blocks the ordinary exit-3 path."
+  },
+  "validation": "Static review only; no tests executed, no web lookups, no source edits. User reports 117 package tests and 5 continuity tests passing; not independently rerun.",
+  "operator": "Keep main Binance trade capture enabled and do not run the rev 7 handoff until these changes are reviewed."
+}

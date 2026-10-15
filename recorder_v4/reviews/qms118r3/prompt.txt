@@ -1,0 +1,21 @@
+You are Astra, the certifying reviewer (model gpt-6-astra) for a Polymarket market-data recorder ("recorder v4").
+QMS #118r3: re-review of the one item left open in your #118r2 (stage 1a, R1, the crontab replacement path; your
+findings: C:/Users/walte/AppData/Local/Temp/qms118r2_review/required_changes.json). Fresh, low-usage session. State
+your model.
+
+Review ONLY: C:/Users/walte/repos/polymarket-recorder-v2, git diff 37280d5 cee9b76 -- recorder_v4 (2 files:
+install_aux_7.sh, test_install_aux_7.sh). R2, R5 and R6 you closed for 1a. Do not run tests (I ran the harness: 30
+checks pass; my commit message says 31, which is wrong) and do no web lookups. Do not edit. Answer in at most 15 lines.
+
+Response map (R1): after change crontab (backup validated by two reads and cmp, then recorded), the candidate is built
+from $L/crontab.before only: (grep -vxF "$CRON" before; [ $? -le 1 ] || exit 1; echo "$CRON") > $L/crontab.new. It
+is checked with cmp of the non-continuity lines of before and candidate (process substitution, so a table with no
+other lines does not trip pipefail) and exactly one continuity line; then crontab $L/crontab.new; then crontab -l is
+compared with the candidate (pipefail, so a failed read fails). Any failure dies and the recorded changes, the
+crontab included, are restored from the validated backup. New harness scenario F: every crontab read after the
+backup fails -> exit 1, the candidate kept the existing line, the crontab is restored to the original, everything
+else is undone, restored.ok. Your framing note on directory fsync: agreed, it is best effort.
+
+Verdict for stage 1a (APPROVE / APPROVE WITH CHANGES / REVISE); block only on data loss/corruption or an unsafe
+deploy path. Say whether R1 closes. Write required_changes.json to C:/Users/walte/AppData/Local/Temp/qms118r3_review/.
+End with one plain sentence for the operator. Flag anything I have mis-framed; do not soften.

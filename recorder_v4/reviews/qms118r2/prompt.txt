@@ -1,0 +1,34 @@
+You are Astra, the certifying reviewer (model gpt-6-astra) for a Polymarket market-data recorder ("recorder v4").
+QMS #118r2: re-review of the two items left open in your #118r1 (stage 1a; your findings:
+C:/Users/walte/AppData/Local/Temp/qms118r1_review/required_changes.json). Fresh, low-usage session. State your model.
+
+Review ONLY: C:/Users/walte/repos/polymarket-recorder-v2, git diff eaa7768 37280d5 -- recorder_v4 (4 files, +276/-51:
+install_aux_7.sh, bin_continuity.py, test_bin_continuity.py, new test_install_aux_7.sh). R2 and R6 you closed for 1a;
+do not re-open them unless this diff breaks them. Do not run tests (I ran them: 12 continuity tests pass; the installer
+harness passes 26 checks) and do no web lookups. Do not edit. Answer in at most 20 lines.
+
+Response map:
+- R1 install_aux_7.sh: change(name) = backup(name) then append name to $L/mutated, and only then the caller changes
+  the target. backup copies to $L/<name>.tmp, compares byte for byte with the target (cmp), and only then renames it
+  to <name>.before; a target that does not exist gives <name>.absent; the crontab the same way (crontab -l twice,
+  cmp). restore() walks $L/mutated newest first: .before -> copied back (cp -p to <target>.restore, mv -f); .absent ->
+  the file this run added is moved into $L/<name>.added_by_run; neither -> restore incomplete (no restored.ok). The
+  aux unit is disabled only if recorded and present. Covered names: watchdog, sync script, bin_continuity.py,
+  continuity_hourly.sh, aux unit, crontab. A failed backup dies before its name is recorded, so the still-good target
+  is never replaced by a partial file. The harness (stub sudo/systemctl/crontab) checks: failed aux start -> all
+  undone; partial backup copy of the sync script -> only the watchdog undone and no sync.before; failed crontab backup
+  at the last step -> all earlier changes undone; a rerun moves the restored records aside and completes; an unknown
+  leftover record directory stops with nothing changed.
+- R5 bin_continuity.py: state "next" (the cursor) is written before any evaluation (from done_through+1, else
+  --until) and is kept through NOT_READY, so an initial not-ready hour is retried, never skipped. state.json is
+  replaced atomically (temporary file, fsync, os.replace, directory fsync). Reports and REST evidence are published
+  with a hard link (FileExistsError if present), never rewritten; REST evidence is one file per attempt
+  (rest_<H>_<stamp>_<pid>). If continuity_<H>.json exists at the cursor (published before an interruption), the hour
+  is recovered from it: its incomplete backfill ranges are added to state.open (no duplicates) and the cursor advances,
+  with no re-evaluation. New tests: initial NOT_READY keeps the cursor; an hour published before an interruption is
+  recovered with its bytes unchanged and its open range kept; durable_write never overwrites.
+
+Give the verdict for stage 1a (APPROVE / APPROVE WITH CHANGES / REVISE). Block only on data loss/corruption or an
+unsafe deploy path in 1a; one line per required change naming the file and the concrete path. Say whether R1 and R5
+close. Write required_changes.json to C:/Users/walte/AppData/Local/Temp/qms118r2_review/. End with one plain sentence
+for the operator. Flag anything I have mis-framed; do not soften.

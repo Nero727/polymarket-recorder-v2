@@ -1,0 +1,17 @@
+model: gpt-6-astra
+Model: **gpt-6-astra**. Stage 1a verdict: **REVISE**.
+
+The stage split is acceptable while unchanged main Binance trade capture continues. R2 and R6 close **for stage 1a only**; R1 and R5 remain open. R3/R4/R7/R8/R9 remain deferred.
+
+- **R1 — install_aux_7.sh:** `stage=prod → backup failure → restore()` can replace good production files with partial/empty `.before` files because existence is treated as validity. Publish validated backups, track completed mutations, and restore only those; include overwritten continuity tools.
+- **R5 — bin_continuity.py:** Initial `NOT_READY` is skipped when `--until` advances without `done_through`; interruption between evidence publication and checkpointing permits evidence overwrite, while direct state writes risk truncating unresolved ranges. Persist the initial cursor, commit state atomically, and recover immutable reports without rewriting evidence.
+
+Framing corrections: shutdown budgets bound explicit waits, not synchronous filesystem operations. The watchdog queues aux **before** main and can wait 10 seconds for that command; its 240-second arithmetic excludes command/scheduling latency and assumes growth rates. Redundant capture does not eliminate shared-resource failures.
+
+No tests or web lookups performed; no repository edits.
+
+Findings written to [required_changes.json](C:/Users/walte/AppData/Local/Temp/qms118r1_review/required_changes.json).
+
+Fix the installer recovery and continuity persistence paths before starting stage 1a, and keep main Binance trade capture enabled.
+tokens used
+43.039

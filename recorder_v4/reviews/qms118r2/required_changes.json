@@ -1,0 +1,27 @@
+﻿{
+  "qms": "118r2",
+  "model": "gpt-6-astra",
+  "verdict": "REVISE",
+  "scope": "Stage 1a; static review of git diff eaa7768 37280d5 -- recorder_v4, with unchanged hourly wrapper read for execution context.",
+  "closures": {
+    "R1": "OPEN: backup publication and recorded rollback corrected, but crontab replacement can silently discard existing entries",
+    "R5": "CLOSED for stage 1a",
+    "R2": "Remains CLOSED for stage 1a",
+    "R6": "Remains CLOSED for stage 1a"
+  },
+  "required_changes": [
+    {
+      "id": "118-R1",
+      "file": "recorder_v4/production/install_aux_7.sh",
+      "priority": "P1",
+      "path": "After change crontab successfully backs up two reads, the installation performs a third crontab -l inside (crontab -l | grep -vxF ...; echo ...). If that third read fails or emits partial output, echo succeeds and determines the subshell status despite pipefail. crontab - then installs only the continuity line or a partial table, and the installer can report success without restoring existing scheduling entries.",
+      "change": "Construct the replacement from the validated $L/crontab.before snapshot, explicitly check filtering/build errors while accepting grep status 1 for no retained lines, then install the complete candidate only after successful construction. Cover failure of the post-backup live read if retaining that read."
+    }
+  ],
+  "framing": [
+    "The harness forces every crontab -l to fail in scenario D; it does not cover a failure of the third read after successful backup.",
+    "durable_write attempts directory fsync but suppresses all OSError failures; directory durability is best effort, not an unconditional guarantee. This does not reopen the stage 1a R5 blocker."
+  ],
+  "validation": "No tests run, no web lookups, no repository edits. User reports 12 continuity tests and 26 installer harness checks passing; not independently verified.",
+  "operator": "Fix the crontab replacement path before starting stage 1a, and keep main Binance trade capture enabled."
+}
