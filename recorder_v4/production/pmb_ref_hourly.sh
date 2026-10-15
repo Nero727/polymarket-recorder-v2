@@ -10,4 +10,6 @@ LOG=/home/ubuntu/rv4_quality/pmb_ref.log
 sudo -n systemd-run --quiet --scope -p MemoryMax=250M -p MemorySwapMax=0 -p CPUQuota=50% \
   sudo -n -u rv4capture nice -n 19 ionice -c3 /usr/bin/python3 -I /usr/local/lib/rv4prod/pmb_ref.py compact \
   /srv/rv4prod/raw --aux-ns second --main-ns dev --max-chunks 20 --max-minutes 45 >> "$LOG" 2>&1
-echo "$(date -u +%FT%TZ) pmb_ref exit $?" >> "$LOG"
+rc=$?                                           # (captured first: a $(date) in the echo would reset $?)
+echo "$(date -u +%FT%TZ) pmb_ref exit $rc" >> "$LOG"
+exit $rc
