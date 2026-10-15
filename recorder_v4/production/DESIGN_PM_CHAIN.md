@@ -1,9 +1,11 @@
-# Polymarket trade completeness against the chain — recorder v4 (part 2), revision 2 (QMS #122 R1–R5, #122r1 R2–R4)
+# Polymarket trades missed by the capture, against the chain — recorder v4 (part 2), revision 3 (QMS #122, #122r1, #122r2)
 
-**Purpose.** Every hour, for one sampled 15-minute window, measure whether the recorder's Polymarket capture delivered
-a notification for every `OrdersMatched` settlement of the window's two tokens by the V2 exchange in the window's core.
-This is **sampled core-window OrdersMatched coverage**, not a census of every Polymarket trade, window or hour. The
-method follows the study's certified completeness check (QMS #96–#98): two independent enumerations, linkage by
+**Purpose.** Every hour, for one sampled 15-minute window, find the V2 exchange `OrdersMatched` settlements of the
+window's two tokens (in the window's core) for which the recorder's Polymarket capture holds **no notification at all**:
+certain misses, giving a lower bound on the miss rate. It does **not** certify completeness: a notification naming the
+same transaction and token is not proven to describe a counted settlement (QMS #122r2), so buckets with notifications
+stay undecided. This is sampled core-window OrdersMatched data, not a census of every Polymarket trade, window or hour.
+The method follows the study's certified completeness check (QMS #96–#98): two independent enumerations, linkage by
 (transaction, token) only, factual labels. It runs on the box while the window's raw chunks are still local.
 
 ## Units
@@ -21,16 +23,12 @@ method follows the study's certified completeness check (QMS #96–#98): two ind
   (the number of receptions is kept); across streams the union is formed by the same full-field identity, each
   notification keeping its provenance (main, backup, both). Never by (tx, token) alone. Notification counts are
   observations only; coverage is never decided from them where it is not certain (next item).
-- **Linkage and coverage (R3, R4)** only by (transaction hash, token). A bucket has c chain groups (all `OrdersMatched`
-  of the V2 exchange for that token in that transaction) and n deduplicated notifications. Coverage is decided only
-  where it is logically certain:
+- **Linkage (R3, R4)** only by (transaction hash, token). A bucket has c chain groups (all `OrdersMatched` of the V2
+  exchange for that token in that transaction) and n deduplicated notifications:
   - n = 0 → MISSING_CERTAIN: no notification of this token in this transaction exists as of W, so none of its c
-    groups was notified (receipt confirmation below);
-  - c = 1 and n ≥ 1 → COVERED: the transaction holds exactly one V2 settlement of this token, so every notification
-    naming this transaction and token is about it; n > 1 is reported as an observation (variants or duplicates), it
-    does not change coverage;
-  - c ≥ 2 and n ≥ 1 → UNDECIDED: which groups the n notifications describe cannot be established without side, size
-    or price, which the method does not use for presence; n < c, n = c, n > c are reported as counts only.
+    groups was notified (receipt corroboration below); c groups are counted as certain misses;
+  - n ≥ 1 → NOTIFIED_UNDECIDED, for every c: the notifications are not proven to describe the counted groups (another
+    same-token execution in the transaction could be their origin), so no coverage is claimed; c and n are reported.
   Reverse: notifications whose bucket has no chain group → WS_ONLY. Main, backup and union are linked separately.
 - **Core:** groups whose block time lies in [wts+10, wts+890). Boundary groups are reported, not counted.
 
@@ -56,14 +54,15 @@ method follows the study's certified completeness check (QMS #96–#98): two ind
   NOT_READY. Absences are therefore stated "as of W".
 
 ## Outcomes (R4) and retention (R5)
-Per source (main, backup, union), over the core buckets:
-- COMPLETE: both enumerations equal, tokens valid, inputs available, ≥ 1 core group, and every core bucket COVERED.
-- MISSING: the same preconditions and ≥ 1 core bucket MISSING_CERTAIN whose receipt shows status 1 and the group's
-  log; stated with the number of such buckets and groups (other buckets may be UNDECIDED).
+Per source (main, backup, union), over the core buckets; preconditions for MISSING and NO_CERTAIN_MISS: both
+enumerations equal, tokens valid, inputs available, ≥ 1 core group, every MISSING_CERTAIN receipt resolved.
+- MISSING: ≥ 1 core bucket MISSING_CERTAIN whose receipt shows status 1 and the group's log; stated with the numbers of
+  such buckets and groups (a lower bound on misses: undecided buckets may hide more).
+- NO_CERTAIN_MISS: every core bucket NOTIFIED_UNDECIDED. This is not a completeness certificate; the report says so.
 - INCONCLUSIVE (reasons listed): enumerations differ or incomplete, receipts unresolved after retries, no core group
-  (empty denominator), no valid tokens, inputs unavailable, or any core bucket UNDECIDED with no MISSING_CERTAIN
-  bucket. The report always gives the numbers of COVERED, MISSING_CERTAIN and UNDECIDED buckets and groups, so the
-  decided share of the core is visible.
+  (empty denominator), no valid tokens, inputs unavailable.
+- Always reported: core groups, MISSING_CERTAIN buckets and groups, NOTIFIED_UNDECIDED buckets with their c and n,
+  WS_ONLY; the statistic is certain misses / core groups (a lower bound on the miss rate).
 - NOT_READY (retry next run): chain range not finalized, capture not final up to W, transient RPC failure. Retries stop
   20 h after the window's end (before the 24 h prune of local chunks); the window is then INCONCLUSIVE
   (`inputs_expired`). Any required chunk missing locally = INCONCLUSIVE (`inputs_unavailable`), never success or loss.
@@ -77,9 +76,9 @@ Per source (main, backup, union), over the core buckets:
 - Window selection: hourly at :40, one of the four windows that ended in the previous hour, by the rank of
   sha256(window_ts) (deterministic, label-blind); `--all` checks all four.
 - Cron (ubuntu) in a scope (MemoryMax 250M, CPUQuota 50 %, nice 19); results copied to Drive "Recorder v4
-  quality/pm_chain"; read-only on the raw tree; exit 0 only for COMPLETE (main or union).
+  quality/pm_chain"; read-only on the raw tree; exit 0 only for NO_CERTAIN_MISS of the union.
 - Cost: 2 × ~6 log chunks + ~25 header calls + receipts per window; about 1,000 RPC calls a day.
 
-## Question for Astra (#122r2)
-Do R2, R3 and R4 close? Approve this revision for building, or name what would still make a missing trade
-invisible or a present one counted missing.
+## Question for Astra (#122r3)
+Your #122r2 fallback is adopted: no coverage is claimed where notifications exist (c = 1 included); the check
+reports certain misses only. Approve this revision for building?
