@@ -1,7 +1,4 @@
-"""Acceptance fixtures for segments.py (QMS #112 R1-R3): valid-to-invalid-to-snapshot, valid-to-valid snapshot
-resets with and without depth change, epoch end and reconnect gap, missing context, quarantine, exposure closing to
-the nominal window, view-edge ordinals that are not losses, an undeclared gap inside the view, a declared loss, a bad
-message, and a tampered chunk.  Offline.
+"""Acceptance fixtures for segments.py (QMS #112 R1-R3; QMS #113 B1-B7 and (b), (c), (e)).  Offline.
 
 Run: python -m pytest -q test_segments.py
 """
@@ -20,41 +17,58 @@ sys.path.insert(0, str(PKG))
 import raw_replay as rr  # noqa: E402
 import segments as sg  # noqa: E402
 
-W = 1791983700                       # a window start (multiple of 900)
+W = 1791983700                       # a window start (multiple of 900), 2026-10-14 13:15 UTC
 SLUG = f"btc-updown-15m-{W}"
 FEED = "PM:" + SLUG
+CID = "0xc"
 A, B = "111", "222"
 BASE = W - 1000                      # monotonic zero: m = (t - BASE) s, so wall -> monotonic is exact
 NS = 10 ** 9
+CONTEXT = ("spot", "ref", "meta", "outcome", "book")
+REGISTRY = {"markets": {CID: {"condition_id": CID, "window_ts": W, "slug": SLUG, "span_min": 15,
+                              "assets": [{"token_id": A, "leg": "UP"}, {"token_id": B, "leg": "DN"}]}}}
+
+
+def mono(t: float) -> int:
+    return int(round((t - BASE) * NS))
 
 
 class View:
-    """Builds a synthetic raw v4 session directory: envelopes with global ordinals, chunked per stream."""
+    """A synthetic raw v4 session directory: envelopes with global ordinals, one chunk per stream (hour 13)."""
 
     def __init__(self, first_o: int = 1) -> None:
         self.o = first_o - 1
         self.envs: list[dict] = []
 
-    def add(self, st: str, t: float, k: str, p, f: str = FEED, e: int = 1, skip: int = 0) -> int:
+    def add(self, st: str, t: float, k: str, p, f: str = FEED, e: int = 1, skip: int = 0) -> dict:
         self.o += 1 + skip
-        self.envs.append({"v": "raw1", "b": "x", "s": "S", "st": st, "f": f, "e": e, "o": self.o, "t": t,
-                          "m": int(round((t - BASE) * NS)), "k": k, "pt": "text" if isinstance(p, str) else "json",
-                          "n": 0, "p": p if isinstance(p, str) else json.dumps(p)})
-        return self.o
+        env = {"v": "raw1", "b": "x", "s": "S", "st": st, "f": f, "e": e, "o": self.o, "t": t, "m": mono(t), "k": k,
+               "pt": "text" if isinstance(p, str) else "json", "n": 0, "p": p if isinstance(p, str) else json.dumps(p)}
+        self.envs.append(env)
+        return env
 
-    def ctrl(self, t: float, rec: dict | None = None, skip: int = 0) -> int:
+    def ctrl(self, t: float, rec: dict | None = None, skip: int = 0) -> dict:
         return self.add("ctrl", t, "status", rec or {"event": "heartbeat"}, f="recorder", e=0, skip=skip)
 
-    def pm(self, t: float, events, e: int = 1, skip: int = 0) -> int:
+    def pm(self, t: float, events, e: int = 1, skip: int = 0) -> dict:
         return self.add("pm", t, "msg", json.dumps(events), e=e, skip=skip)
 
-    def pm_kind(self, t: float, k: str, e: int = 1) -> int:
+    def pm_kind(self, t: float, k: str, e: int = 1) -> dict:
         return self.add("pm", t, k, "", e=e)
 
-    def write(self, sd: Path) -> Path:
+    def book(self, t: float, k: str, p: dict) -> dict:
+        return self.add("book", t, k, p, f="BOOK", e=0)
+
+    def other(self, st: str, t: float) -> dict:
+        if st == "book":
+            return self.book(t, "poll", {"event": "test_noop"})
+        return self.add(st, t, "msg", "x", f=st.upper(), e=0)
+
+    def write(self, sd: Path, drop: tuple = ()) -> Path:
         sd.mkdir(parents=True)
-        (sd / "session_manifest.json").write_text(json.dumps({"raw_session": "S"}))
-        for st in sorted({x["st"] for x in self.envs}):
+        (sd / "session_manifest.json").write_text(json.dumps({"raw_session": "S", "build": "x",
+                                                              "pm_backup_pilot": False}))
+        for st in sorted({x["st"] for x in self.envs} - set(drop)):
             rows = [x for x in self.envs if x["st"] == st]
             raw = "".join(json.dumps(x, separators=(",", ":")) + "\n" for x in rows).encode()
             gz = f"{st}_S_2026101413_001.jsonl.gz"
@@ -63,18 +77,19 @@ class View:
                    "raw_sha256": hashlib.sha256(raw).hexdigest(), "raw_lines": len(rows), "stream": st,
                    "first_ordinal": rows[0]["o"], "last_ordinal": rows[-1]["o"],
                    "first_recv_wall": min(x["t"] for x in rows), "last_recv_wall": max(x["t"] for x in rows),
-                   "status": "complete", "part_kept": False}
+                   "status": "complete", "part_kept": False, "hour": "2026101413", "part": 1, "session": "S",
+                   "build": "x", "envelope": "raw1"}
             (sd / gz.replace(".jsonl.gz", ".manifest.json")).write_text(json.dumps(man))
         return sd
 
 
 def book(asset, bids, asks):
-    return {"event_type": "book", "asset_id": asset, "market": "0xc",
+    return {"event_type": "book", "asset_id": asset, "market": CID,
             "bids": [{"price": p, "size": s} for p, s in bids], "asks": [{"price": p, "size": s} for p, s in asks]}
 
 
 def change(asset, side, price, size, best_bid, best_ask):
-    return {"event_type": "price_change", "market": "0xc",
+    return {"event_type": "price_change", "market": CID,
             "price_changes": [{"asset_id": asset, "side": side, "price": price, "size": size,
                                "best_bid": best_bid, "best_ask": best_ask}]}
 
@@ -82,27 +97,25 @@ def change(asset, side, price, size, best_bid, best_ask):
 BOOK = ([("0.48", "10"), ("0.47", "20")], [("0.52", "10"), ("0.53", "20")])
 
 
-def registry(path: Path) -> str:
-    path.write_text(json.dumps({"markets": {"0xc": {"window_ts": W, "slug": SLUG, "span_min": 15,
-                                                   "assets": [{"token_id": A, "leg": "UP"},
-                                                              {"token_id": B, "leg": "DN"}]}}}))
-    return str(path)
-
-
-def tail(v: View) -> View:
-    """Other markets' pm traffic and a ctrl record after the window, so the view covers it as in production."""
-    v.add("pm", W + 990, "msg", "PONG", f="PM:next")
-    v.ctrl(W + 1000)
+def begin() -> View:
+    """Context before the window: every stream has a record before the prefetch point."""
+    v = View()
+    v.ctrl(W - 200)
+    for st in CONTEXT:
+        v.other(st, W - 199)
+    v.add("pm", W - 199, "msg", "PONG", f="PM:prev")
     return v
 
 
-def main_view() -> View:
-    v = View()
-    v.ctrl(W - 200)
-    v.add("pm", W - 199, "msg", "PONG", f="PM:prev")
+def opening(v: View) -> View:
     v.pm_kind(W - 120, "open")
     v.pm(W - 119, [book(A, *BOOK), book(B, *BOOK)])                   # subscription snapshots: provisional
     v.pm(W - 100, [book(A, *BOOK), book(B, *BOOK)])                   # trusted: both valid
+    return v
+
+
+def main_content(v: View) -> View:
+    opening(v)
     v.pm(W + 10, change(A, "BUY", "0.49", "5", "0.49", "0.52"))      # applied, venue agrees
     v.pm(W + 20, book(A, [("0.49", "5")] + BOOK[0], BOOK[1]))         # rebase, same depth
     v.pm(W + 30, book(A, [("0.49", "6")] + BOOK[0], BOOK[1]))         # rebase, one level changed
@@ -114,152 +127,418 @@ def main_view() -> View:
     v.pm(W + 301, [book(A, *BOOK), book(B, *BOOK)], e=2)              # provisional
     v.pm(W + 310, book(A, *BOOK), e=2)                                # A valid; B stays provisional
     v.pm_kind(W + 915, "close", e=2)
-    return tail(v)
+    return v
 
 
-def run(tmp_path: Path, v: View, evidence: dict | None = None, name: str = "out", day: int | None = None) -> dict:
-    sd = v.write(tmp_path / "view" / "session_S")
-    ev = None
-    if evidence is not None:
-        ev = tmp_path / "g10.json"
-        ev.write_text(json.dumps(evidence))
-    return sg.run(str(PKG), str(sd), registry(tmp_path / "reg.json"), str(tmp_path / name), str(ev) if ev else None,
-                  day)
+def add_ledger(v: View, reconnects=(), window_end: bool = True) -> None:
+    """A closed poll ledger for both assets: series, registration, two periodic slots, reconnects, window end."""
+    pid = iter(range(100, 1000))
+    for a in (A, B):
+        t0 = W - 119
+        v.book(t0, "poll", {"event": "series_start", "cid": CID, "asset": a, "slug": SLUG, "window_ts": W,
+                            "end_ts": W + 900.0, "period_s": 600.0, "t0_m": mono(t0)})
+        polls = [("registration", None, W - 118, {}), ("periodic", 0, t0, {}), ("periodic", 1, t0 + 600, {})]
+        polls += [("reconnect", None, W + 301, {"feed": f, "epoch": e}) for f, e in reconnects]
+        if window_end:
+            polls.append(("window_end", None, W + 901, {}))
+        for reason, slot, t, extra in polls:
+            p = next(pid)
+            base = {"poll_id": p, "cid": CID, "asset": a}
+            v.book(t, "poll", {**base, "event": "created", "reason": reason, "slot": slot, "due_m": mono(t), **extra})
+            v.book(t + 0.1, "http", {**base, "attempt": 1, "status": 200})
+            v.book(t + 0.2, "poll", {**base, "event": "terminal", "attempts": 1, "state": "completed"})
+        if window_end:
+            v.book(W + 925, "poll", {"event": "series_end", "cid": CID, "asset": a, "end_m": mono(W + 921),
+                                     "reason": "unregistered"})
 
 
-def asset_row(res: dict, asset: str) -> dict:
+def finish(v: View, reconnects=(), ledger: bool = True, window_end: bool = True) -> View:
+    """The window's poll ledger, then context after the window for every stream."""
+    if ledger:
+        add_ledger(v, reconnects, window_end)
+    v.add("pm", W + 990, "msg", "PONG", f="PM:next")
+    for st in CONTEXT:
+        v.other(st, W + 995)
+    v.ctrl(W + 1000)
+    return v
+
+
+def main_view() -> View:
+    return finish(main_content(begin()), reconnects=[(FEED, 2)])
+
+
+def g10_doc(sd: Path, full=True, frac=1.0, mismatches=(), per_poll=None, tamper=False, result=True) -> dict:
+    sm = json.loads((sd / "session_manifest.json").read_text())
+    b = sg.g10_binding(sd, sm, PKG)
+    if tamper:
+        b["files"][0]["gz_sha256"] = "0" * 64
+    ev = {"result": result, "floors": {"identity_valid": 0.95, "comparable_primary": 0.9},
+          "windows": {CID: {"full": full, "assets": {a: {"slots": 60, "valid_fraction": frac,
+                                                         "comparable_fraction": frac} for a in (A, B)}}},
+          "mismatches": list(mismatches), "per_poll": per_poll or {}, "identity_failures": []}
+    return {"binding": b, "evidence": ev}
+
+
+def run(tmp_path: Path, v: View, g10: str | None = "bound", registry: dict | None = None, day: int | None = None,
+        drop: tuple = (), name: str = "out", **g10kw) -> dict:
+    sd = v.write(tmp_path / "view" / "session_S", drop=drop)
+    paths = []
+    if g10 == "bound":
+        p = tmp_path / "g10.json"
+        p.write_text(json.dumps(g10_doc(sd, **g10kw)))
+        paths = [str(p)]
+    reg = tmp_path / "reg.json"
+    reg.write_text(json.dumps(REGISTRY if registry is None else registry))
+    return sg.run(str(PKG), str(sd), str(reg), str(tmp_path / name), paths, day)
+
+
+def window(res: dict) -> dict:
     [w] = [w for w in res["windows"] if w["window_ts"] == W]
-    return w["assets"][asset]
+    return w
+
+
+def leg(res: dict, asset: str) -> dict:
+    [x] = [x for x in window(res)["legs"] if x["asset"] == asset]
+    return x
 
 
 def segs(tmp_path: Path, name: str = "out") -> list[dict]:
     return [json.loads(x) for x in gzip.open(tmp_path / f"{name}.segments.jsonl.gz", "rt")]
 
 
-def test_segments_and_exposure_close_to_the_nominal_window(tmp_path):
+def closes(x: dict) -> bool:
+    return x["valid_ns"] + x["quarantined_ns"] + x["excluded_ns"] + x["unknown_ns"] == x["mapped_elapsed_ns"]
+
+
+# ---------------------------------------------------------------- R2 / R3 core
+def test_qualified_window_exposure_closes(tmp_path):
     res = run(tmp_path, main_view())
-    assert res["losses_applied"] == []                                # ordinals 1.. are contiguous
-    assert res["counts"]["invariant_violations"] == 0
-    assert [w["inside_view"] for w in res["windows"] if w["window_ts"] == W] == [True]
-    a, b = asset_row(res, A), asset_row(res, B)
-    assert a["nominal_ns"] == 900 * NS
-    assert a["admitted_ns"] == 880 * NS                               # [0,40) + [50,300) + [310,900)
-    assert a["excluded_ns"] == int(19.5 * NS)                         # [40,50) + [300.5,310)
-    assert a["unknown_ns"] == NS // 2                                 # the reconnect gap
+    assert res["status"] == "OK" and res["losses_applied"] == [] and res["counts"]["invariant_violations"] == 0
+    assert res["inventory"]["complete"] and window(res)["qualified"], window(res)["unqualified_reasons"]
+    a, b = leg(res, A), leg(res, B)
+    assert a["nominal_ns"] == 900 * NS and a["mapped_elapsed_ns"] == 900 * NS
+    assert a["admitted_ns"] == a["valid_ns"] == 880 * NS                # [0,40) + [50,300) + [310,900)
     assert a["excluded_s_by_reason"] == {"before_first_valid": 9.5, "venue_best_disagrees": 10.0}
+    assert a["unknown_s_by_reason"] == {"no_connection": 0.5}         # the reconnect gap
     assert b["admitted_ns"] == 300 * NS and b["excluded_ns"] == int(599.5 * NS) and b["unknown_ns"] == NS // 2
-    for x in (a, b):
-        assert x["admitted_ns"] + x["quarantined_ns"] + x["excluded_ns"] + x["unknown_ns"] == x["nominal_ns"]
+    assert closes(a) and closes(b)
     assert (a["rebases"], a["rebases_depth_changed"]) == (2, 1)
 
 
-def test_segment_boundaries_reasons_and_provenance(tmp_path):
+def test_segment_boundaries_reasons_provenance_and_stretches(tmp_path):
     run(tmp_path, main_view())
     sa = sorted((s for s in segs(tmp_path) if s["asset"] == A), key=lambda s: s["start"]["o"])
     got = [(s["epoch"], s["start"]["t"] - W, s["end"]["t"] - W, s["start_reason"], s["end_reason"],
-            s.get("rebase_levels_differing")) for s in sa]
-    assert got == [(1, -100, 20, "snapshot", "rebase", 0),
-                   (1, 20, 30, "rebase", "rebase", 1),
-                   (1, 30, 40, "rebase", "venue_best_disagrees", None),
-                   (1, 50, 300, "snapshot", "epoch_end", None),
-                   (2, 310, 915, "snapshot", "epoch_end", None)]
-    s0 = sa[0]
-    assert s0["session"] == "S" and s0["feed"] == FEED and s0["start"]["i"] == 0 and s0["end"]["i"] == 0
-    assert s0["change_events"] == 1
-    assert sa[3]["end"]["i"] == -1                                    # ended by the reconnect record itself
+            s.get("rebase_levels_differing"), s["stretch"].rsplit("|", 1)[1]) for s in sa]
+    assert got == [(1, -100, 20, "snapshot", "rebase", 0, "0"),        # joined across the depth-confirming rebase
+                   (1, 20, 30, "rebase", "rebase", 1, "0"),
+                   (1, 30, 40, "rebase", "venue_best_disagrees", None, "1"),
+                   (1, 50, 300, "snapshot", "epoch_end", None, "2"),
+                   (2, 310, 915, "snapshot", "epoch_end", None, "0")]
+    assert sa[0]["session"] == "S" and sa[0]["feed"] == FEED and (sa[0]["start"]["i"], sa[0]["end"]["i"]) == (0, 0)
+    assert sa[0]["change_events"] == 1 and sa[3]["end"]["i"] == -1    # ended by the reconnect record itself
     sb = [s for s in segs(tmp_path) if s["asset"] == B]
     assert [(s["start"]["i"], s["end_reason"]) for s in sb] == [(1, "epoch_end")]
 
 
 def test_quarantine_takes_the_whole_asset_epoch_out_of_admitted(tmp_path):
-    ev = {"mismatches": [{"poll_id": 7, "stream": "pm", "asset": A}],
-          "per_poll": {"7": {"pm": {"class": "mismatch", "feed": FEED, "epoch": 2}}}}
-    res = run(tmp_path, main_view(), ev)
-    a = asset_row(res, A)
-    assert a["quarantined_ns"] == 590 * NS and a["admitted_ns"] == 290 * NS
-    assert a["quarantined_epochs"] == [2]
-    assert a["admitted_ns"] + a["quarantined_ns"] + a["excluded_ns"] + a["unknown_ns"] == a["nominal_ns"]
-    assert asset_row(res, B)["quarantined_ns"] == 0                   # the other asset is not quarantined
+    ev = dict(mismatches=[{"poll_id": 7, "stream": "pm", "asset": A}],
+              per_poll={"7": {"pm": {"class": "mismatch", "feed": FEED, "epoch": 2}}})
+    res = run(tmp_path, main_view(), **ev)
+    a = leg(res, A)
+    assert window(res)["qualified"] and a["quarantined_ns"] == 590 * NS and a["admitted_ns"] == 290 * NS
+    assert a["quarantined_epochs"] == [2] and closes(a) and leg(res, B)["quarantined_ns"] == 0
     assert res["quarantine"] == [[FEED, 2, A]]
 
 
-def test_missing_context_is_unknown_not_excluded(tmp_path):
-    v = View()
-    v.ctrl(W - 60)                                                    # the view starts after the prefetch point
-    v.pm_kind(W - 50, "open")
-    v.pm(W - 49, [book(A, *BOOK), book(B, *BOOK)])
-    v.pm(W - 40, [book(A, *BOOK), book(B, *BOOK)])
-    res = run(tmp_path, tail(v), day=W - W % 86400)                  # day mode: all 96 windows are expected
-    assert len(res["windows"]) == 96
-    [w] = [w for w in res["windows"] if w["window_ts"] == W]
-    assert w["inside_view"] is False
-    assert w["assets"][A]["unknown_ns"] == 900 * NS and w["assets"][A]["admitted_ns"] == 0
-    assert res["totals"]["windows_missing_market"] == 95 and res["totals"]["admitted_s"] == 0.0
+# ---------------------------------------------------------------- B1 markets and identities
+def test_missing_markets_keep_both_legs_as_unknown(tmp_path):
+    res = run(tmp_path, main_view(), registry={"markets": {}}, day=W - W % 86400)
+    t = res["totals"]
+    assert (t["windows"], t["legs"], t["nominal_s"], t["unknown_s"], t["admitted_s"]) == (96, 192, 172800.0,
+                                                                                           172800.0, 0.0)
+    assert window(res)["market_status"] == "missing_market" and not window(res)["qualified"]
 
 
-def test_view_edge_ordinals_are_not_losses_and_match_the_pinned_rule(tmp_path):
+@pytest.mark.parametrize("markets, status", [
+    ({CID: REGISTRY["markets"][CID], "0xd": {**REGISTRY["markets"][CID], "condition_id": "0xd"}},
+     "registry_conflict: 2 markets"),
+    ({CID: {**REGISTRY["markets"][CID], "assets": [{"token_id": A, "leg": "UP"}]}}, "invalid_asset_pair"),
+    ({CID: {**REGISTRY["markets"][CID], "assets": [{"token_id": A, "leg": "UP"}, {"token_id": A, "leg": "DN"}]}},
+     "invalid_asset_pair"),
+])
+def test_conflicting_or_malformed_markets_are_unknown(tmp_path, markets, status):
+    res = run(tmp_path, main_view(), registry={"markets": markets})
+    w = window(res)
+    assert w["market_status"] == status and not w["qualified"]
+    assert [x["asset"] for x in w["legs"]] == [None, None]
+    assert all(x["unknown_ns"] == 900 * NS and x["admitted_ns"] == 0 for x in w["legs"])
+
+
+# ---------------------------------------------------------------- B2 loss onset
+@pytest.mark.parametrize("declared", [True, False])
+def test_a_loss_is_not_admitted_between_its_onset_bound_and_its_detection(tmp_path, declared):
+    v = opening(begin())
+    v.pm(W + 50, book(A, *BOOK))
+    v.pm(W + 90, change(A, "BUY", "0.49", "5", "0.49", "0.52"))      # the connection's last message before the loss
+    first = v.o + 1
+    v.pm(W + 100, change(A, "BUY", "0.49", "7", "0.49", "0.52"), skip=2)   # two ordinals lost; detected here
+    if declared:
+        v.ctrl(W + 101, {"event": "overflow_invalid_interval", "stream": "pm", "first_o": first, "last_o": first + 1,
+                         "count": 2, "first_t": W + 99, "last_t": W + 100})
+    v.pm(W + 200, [book(A, *BOOK), book(B, *BOOK)])                   # trusted again after the loss
+    res = run(tmp_path, finish(v))
+    why = (f"loss: overflow_invalid_interval from ordinal {first} / t {W + 99}" if declared
+           else f"loss: undeclared_ordinal_gap from ordinal {first} / t None")
+    for x in (leg(res, A), leg(res, B)):
+        assert x["unknown_s_by_reason"] == {"loss_onset_uncertain": 10.0}     # [90, 100): never admitted
+        assert x["excluded_s_by_reason"][why] == 100.0                        # [100, 200)
+        assert x["admitted_ns"] == (90 + 700) * NS and closes(x)
+    s = [s for s in segs(tmp_path) if s["end_reason"] == why]
+    assert {(x["end"]["t"] - W, x["end"]["i"], x["loss_onset_lower"]["t"] - W) for x in s} == {(100, -1, 90)}
+
+
+# ---------------------------------------------------------------- B3 overlapping epochs
+def test_a_new_open_ends_an_epoch_without_a_close_record(tmp_path):
+    v = opening(begin())
+    v.add("pm", W + 100, "open", "", e=2)                             # epoch 1 never closed
+    v.pm(W + 101, [book(A, *BOOK), book(B, *BOOK)], e=2)              # provisional
+    v.pm(W + 200, [book(A, *BOOK), book(B, *BOOK)], e=2)              # valid from here
+    res = run(tmp_path, finish(v, reconnects=[(FEED, 2)]))
+    a = leg(res, A)
+    assert window(res)["qualified"], window(res)["unqualified_reasons"]
+    assert a["admitted_ns"] == 800 * NS and a["excluded_s_by_reason"] == {"before_first_valid": 100.0}
+    assert res["superseded_epochs"] == [{"feed": FEED, "epoch": 1, "by_epoch": 2, "o": res["superseded_epochs"][0]["o"],
+                                         "t": W + 100}]
+    assert {s["end_reason"] for s in segs(tmp_path) if s["epoch"] == 1} == {"superseded_by_epoch_2"}
+
+
+def test_messages_after_an_epochs_end_disqualify_the_window(tmp_path):
+    v = opening(begin())
+    v.add("pm", W + 100, "open", "", e=2)
+    v.pm(W + 101, [book(A, *BOOK), book(B, *BOOK)], e=2)
+    v.pm(W + 200, [book(A, *BOOK), book(B, *BOOK)], e=2)
+    v.pm(W + 300, change(A, "BUY", "0.49", "5", "0.49", "0.52"), e=1)   # the old connection still talks
+    res = run(tmp_path, finish(v, reconnects=[(FEED, 2)]))
+    assert any("after an epoch's end" in r for r in window(res)["unqualified_reasons"])
+    assert leg(res, A)["admitted_ns"] == 0 and leg(res, A)["valid_unqualified_ns"] == 800 * NS
+
+
+# ---------------------------------------------------------------- B4 inventory and per-window ledger
+def test_a_missing_stream_disqualifies_the_view(tmp_path):
+    res = run(tmp_path, main_view(), drop=("spot",))
+    assert res["inventory"]["missing_streams"] == ["spot"] and not res["inventory"]["complete"]
+    assert "inventory incomplete" in window(res)["unqualified_reasons"]
+    assert leg(res, A)["admitted_ns"] == 0                            # the ordinal range ignores it; the inventory does not
+
+
+def test_an_orphan_chunk_disqualifies_its_hour(tmp_path):
+    v = main_view()
+    sd = v.write(tmp_path / "view" / "session_S")
+    (sd / "spot_S_2026101413_002.jsonl.gz").write_bytes(gzip.compress(b""))
+    reg = tmp_path / "reg.json"
+    reg.write_text(json.dumps(REGISTRY))
+    res = sg.run(str(PKG), str(sd), str(reg), str(tmp_path / "out"), [], None)
+    assert res["inventory"]["orphans"] == ["spot_S_2026101413_002.jsonl.gz"]
+    assert "missing or unresolved chunks in hours 2026101413" in window(res)["unqualified_reasons"]
+
+
+def test_an_envelope_of_another_session_stops_the_run(tmp_path):
+    v = main_view()
+    v.envs[5]["s"] = "T"
+    with pytest.raises(SystemExit, match="not an envelope of this session"):
+        run(tmp_path, v, g10=None)
+
+
+def test_a_duplicate_global_ordinal_stops_the_run(tmp_path):
+    v = main_view()
+    pm_last = [x for x in v.envs if x["st"] == "pm"][-1]
+    spot_last = [x for x in v.envs if x["st"] == "spot"][-1]
+    spot_last["o"] = pm_last["o"]                                     # still increasing within spot
+    with pytest.raises(SystemExit, match="appears more than once"):
+        run(tmp_path, v, g10=None)
+
+
+def test_an_open_poll_ledger_disqualifies_the_window(tmp_path):
+    res = run(tmp_path, finish(main_content(begin()), reconnects=[(FEED, 2)], window_end=False))
+    reasons = window(res)["unqualified_reasons"]
+    assert any("no recorded scheduling end" in r for r in reasons) and any("no window_end trigger" in r for r in reasons)
+    assert leg(res, A)["admitted_ns"] == 0 and leg(res, A)["valid_unqualified_ns"] == 880 * NS
+
+
+def test_a_missing_reconnect_trigger_disqualifies_the_window(tmp_path):
+    res = run(tmp_path, finish(main_content(begin()), reconnects=()))
+    assert any("no reconnect trigger" in r for r in window(res)["unqualified_reasons"])
+
+
+# ---------------------------------------------------------------- B5 G10 binding and scope
+def test_absent_g10_is_not_zero_mismatches(tmp_path):
+    res = run(tmp_path, main_view(), g10=None)
+    assert window(res)["unqualified_reasons"] == ["no G10 evidence"]
+    assert leg(res, A)["admitted_ns"] == 0 and leg(res, A)["valid_unqualified_ns"] == 880 * NS
+
+
+def test_g10_of_another_view_is_unbound_but_its_mismatches_still_quarantine(tmp_path):
+    ev = dict(mismatches=[{"poll_id": 7, "stream": "pm", "asset": A}],
+              per_poll={"7": {"pm": {"class": "mismatch", "feed": FEED, "epoch": 2}}}, tamper=True)
+    res = run(tmp_path, main_view(), **ev)
+    assert any("not bound to this view" in r for r in window(res)["unqualified_reasons"])
+    assert leg(res, A)["quarantined_ns"] == 590 * NS and res["inputs"]["g10"][0]["bound"] is False
+
+
+def test_g10_window_scope_survives_unrelated_boundary_problems(tmp_path):
+    res = run(tmp_path, main_view(), result=False)                    # e.g. edge windows without a poll_summary
+    assert window(res)["qualified"]
+
+
+def test_g10_coverage_below_the_floors_disqualifies(tmp_path):
+    res = run(tmp_path, main_view(), frac=0.5)
+    assert any("below the floors" in r for r in window(res)["unqualified_reasons"])
+
+
+# ---------------------------------------------------------------- B6 clock
+def test_a_clock_step_disqualifies_and_nominal_is_kept_apart_from_elapsed(tmp_path):
+    v = main_content(begin())
+    for t in (W + 600, W + 601):
+        env = v.add("pm", t, "msg", "PONG", f="PM:other")
+        env["m"] -= 2 * NS                                            # wall time jumps 2 s ahead of monotonic
+    res = run(tmp_path, finish(v, reconnects=[(FEED, 2)]))
+    assert res["clock"]["step_count"] >= 1
+    assert "clock step or reversal" in window(res)["unqualified_reasons"]
+    a = leg(res, A)
+    assert a["nominal_ns"] == 900 * NS and a["mapped_elapsed_ns"] is not None and closes(a)
+
+
+# ---------------------------------------------------------------- B7 failures
+def test_an_invariant_violation_fails_the_run(tmp_path, monkeypatch):
+    orig = sg.Segmenter._check_invariant
+
+    def broken(self):
+        orig(self)
+        self.counts["invariant_violations"] += 1
+
+    monkeypatch.setattr(sg.Segmenter, "_check_invariant", broken)
+    res = run(tmp_path, main_view())
+    assert res["status"] == "FAILED" and not any(w["qualified"] for w in res["windows"])
+    assert leg(res, A)["admitted_ns"] == 0
+    reg = tmp_path / "reg.json"
+    assert sg.main([str(PKG), str(tmp_path / "view" / "session_S"), str(reg), str(tmp_path / "again"),
+                    "--g10-evidence", str(tmp_path / "g10.json")]) == 2
+
+
+# ---------------------------------------------------------------- (b) the clipped loss rule
+def loss_view(tmp_path: Path, recs: list, first_o: int = 1, gap: int = 2) -> tuple[Path, int]:
+    v = View(first_o)
+    v.ctrl(W - 200)
+    v.add("spot", W - 199, "msg", "x", f="SPOT", e=0)
+    v.add("pm", W - 198, "msg", "PONG", f="PM:x")
+    g = v.o + 1
+    v.add("pm", W - 100, "msg", "PONG", f="PM:x", skip=gap)
+    for r in recs:
+        v.ctrl(W - 90, {k: (val(g) if callable(val) else val) for k, val in r.items()})
+    v.add("spot", W - 80, "msg", "x", f="SPOT", e=0)
+    v.add("pm", W - 70, "msg", "PONG", f="PM:x")
+    v.ctrl(W - 60)
+    return v.write(tmp_path / "v" / "session_S"), g
+
+
+def rec(stream, lo=lambda g: g, hi=lambda g: g + 1, count=2, bounded=True):
+    r = {"event": "overflow_invalid_interval", "stream": stream, "count": count, "first_t": W - 101, "last_t": W - 100}
+    if bounded:
+        r.update({"first_o": lo, "last_o": hi})
+    return r
+
+
+@pytest.mark.parametrize("name, recs", [
+    ("non-pm declared, counts close: explained", [rec("spot")]),
+    ("non-pm declared, counts do not close: undeclared", [rec("spot", count=1)]),
+    ("time-only pm record: declared, gap undeclared", [rec("pm", bounded=False)]),
+    ("overlapping pm declarations", [rec("pm"), rec("pm", hi=lambda g: g + 3, count=1)]),
+    ("duplicate pm record", [rec("pm"), rec("pm")]),
+    ("mixed pm and non-pm", [rec("pm", hi=lambda g: g), rec("spot", lo=lambda g: g + 1, count=1)]),
+])
+def test_the_clipped_loss_rule_equals_the_pinned_rule_on_views_from_ordinal_1(tmp_path, name, recs):
+    sd, g = loss_view(tmp_path, recs)
+    sm = json.loads((sd / "session_manifest.json").read_text())
+    scan = sg.scan_view(sd, sm, [])
+    assert sg.view_losses(rr, scan) == rr.loss_intervals(sd, "pm"), name
+
+
+def test_a_record_crossing_the_view_edge_cannot_reconcile_counts(tmp_path):
+    sd, g = loss_view(tmp_path, [rec("spot", lo=lambda g: 5, count=2)], first_o=1001)
+    sm = json.loads((sd / "session_manifest.json").read_text())
+    scan = sg.scan_view(sd, sm, [])
+    mine = sg.view_losses(rr, scan)
+    assert [(x["first_o"], x["last_o"], x["why"]) for x in mine] == [(g, g + 1, "undeclared_ordinal_gap")]
+    lo, hi = scan["range"]["o_lo"], scan["range"]["o_hi"]
+    assert mine == [x for x in rr.loss_intervals(sd, "pm") if x["first_o"] >= lo and x["last_o"] <= hi]
+
+
+def test_view_edge_ordinals_are_not_losses(tmp_path):
     v = main_view()
     for x in v.envs:                                                  # the view starts mid-session (ordinal 1001)
         x["o"] += 1000
     res = run(tmp_path, v)
-    assert res["losses_applied"] == []
-    pinned = rr.loss_intervals(tmp_path / "view" / "session_S", "pm")
-    assert [x["why"] for x in pinned] == ["undeclared_ordinal_gap"]   # the pinned rule counts 1..1000 as a gap
-    assert asset_row(res, A)["admitted_ns"] == 880 * NS
+    assert res["losses_applied"] == [] and leg(res, A)["admitted_ns"] == 880 * NS
+    assert [x["why"] for x in rr.loss_intervals(tmp_path / "view" / "session_S", "pm")] == ["undeclared_ordinal_gap"]
 
 
-def test_an_undeclared_gap_inside_the_view_invalidates_every_book(tmp_path):
-    v = main_view()
-    v.envs = [x for x in v.envs if x["t"] < W + 60]
-    v.o = v.envs[-1]["o"]
-    v.pm(W + 100, change(A, "BUY", "0.49", "7", "0.49", "0.52"), skip=3)   # ordinals lost before this message
-    v.pm(W + 200, [book(A, *BOOK), book(B, *BOOK)])                   # trusted again after the gap
-    res = run(tmp_path, tail(v))
-    gap = [x for x in res["losses_applied"] if x["why"] == "undeclared_ordinal_gap"]
-    assert len(gap) == 1 and gap[0]["last_o"] - gap[0]["first_o"] == 2
-    pinned = [x for x in rr.loss_intervals(tmp_path / "view" / "session_S", "pm")]
-    assert pinned == res["losses_applied"]                            # the view starts at ordinal 1: identical
-    ends = {s["asset"]: [] for s in segs(tmp_path)}
-    for s in segs(tmp_path):
-        ends[s["asset"]].append((s["end"]["t"] - W, s["end"]["i"], s["end_reason"]))
-    why = "loss: undeclared_ordinal_gap from ordinal %d / t None" % gap[0]["first_o"]
-    assert (100, -1, why) in ends[A] and (100, -1, why) in ends[B]
-    assert asset_row(res, A)["excluded_s_by_reason"][why] == 100.0
-    assert asset_row(res, B)["excluded_s_by_reason"][why] == 100.0
+# ---------------------------------------------------------------- (e) further fixtures
+def test_events_of_one_envelope_have_exact_event_index_boundaries(tmp_path):
+    v = opening(begin())
+    v.pm(W + 10, [change(A, "BUY", "0.49", "5", "0.49", "0.52"), book(A, [("0.49", "5")] + BOOK[0], BOOK[1])])
+    v.pm(W + 20, [book(A, [("0.49", "6")] + BOOK[0], BOOK[1]), change(A, "BUY", "0.50", "1", "0.49", "0.52")])
+    run(tmp_path, finish(v))
+    sa = sorted((s for s in segs(tmp_path) if s["asset"] == A), key=lambda s: (s["start"]["o"], s["start"]["i"]))
+    got = [(s["start"]["t"] - W, s["start"]["i"], s["end"]["t"] - W, s["end"]["i"], s["end_reason"]) for s in sa]
+    assert got == [(-100, 0, 10, 1, "rebase"), (10, 1, 20, 0, "rebase"), (20, 0, 20, 1, "venue_best_disagrees")]
 
 
-def test_a_declared_loss_explains_its_gap(tmp_path):
-    v = main_view()
-    v.envs = [x for x in v.envs if x["t"] < W + 60]
-    v.o = v.envs[-1]["o"]
-    first = v.o + 1
-    v.pm(W + 100, change(A, "BUY", "0.49", "7", "0.49", "0.52"), skip=2)
-    v.ctrl(W + 101, {"event": "overflow_invalid_interval", "stream": "pm", "first_o": first, "last_o": first + 1,
-                     "count": 2, "first_t": W + 99, "last_t": W + 100})
-    res = run(tmp_path, tail(v))
-    assert [x["why"] for x in res["losses_applied"]] == ["overflow_invalid_interval"]
-    assert rr.loss_intervals(tmp_path / "view" / "session_S", "pm") == res["losses_applied"]
+def test_a_snapshot_inside_a_loss_interval_does_not_start_a_segment(tmp_path):
+    v = opening(begin())
+    x = v.o + 1
+    v.pm(W + 60, book(A, *BOOK))                                      # written, but inside the declared interval
+    v.pm(W + 61, change(A, "BUY", "0.49", "5", "0.49", "0.52"), skip=1)
+    v.ctrl(W + 62, {"event": "overflow_invalid_interval", "stream": "pm", "first_o": x, "last_o": x + 2,
+                    "count": 1, "first_t": W + 60, "last_t": W + 61})
+    v.pm(W + 80, [book(A, *BOOK), book(B, *BOOK)])                    # after the interval: trusted
+    res = run(tmp_path, finish(v))
+    starts = sorted((s["start"]["t"] - W, s["start_reason"]) for s in segs(tmp_path) if s["asset"] == A)
+    assert starts == [(-100, "snapshot"), (80, "snapshot")]
+    assert res["replay_summary"]["stats"]["snapshot_inside_loss_interval"] == 1
+
+
+def test_a_transient_missing_update_with_agreeing_endpoints_is_invisible(tmp_path):
+    """A change to 0.48 x 15 that never arrived, undone by a later change, leaves both snapshots in agreement: the
+    tool reports a depth-confirming rebase; it cannot and does not claim the intervening states were complete."""
+    v = opening(begin())
+    v.pm(W + 10, change(A, "BUY", "0.48", "10", "0.48", "0.52"))     # the one that restores 0.48 x 10
+    v.pm(W + 20, book(A, *BOOK))
+    run(tmp_path, finish(v))
+    s0 = sorted((s for s in segs(tmp_path) if s["asset"] == A), key=lambda s: s["start"]["o"])[0]
+    assert (s0["end_reason"], s0["rebase_levels_differing"]) == ("rebase", 0)
 
 
 def test_a_bad_message_invalidates_only_its_epoch(tmp_path):
-    v = main_view()
-    v.envs = [x for x in v.envs if x["t"] < W + 60]
-    v.o = v.envs[-1]["o"]
+    v = opening(begin())
+    v.pm(W + 50, book(A, *BOOK))
     v.pm_kind(W + 70, "msg")                                          # an empty payload is control text: harmless
     v.add("pm", W + 80, "msg", "{not json")
-    run(tmp_path, tail(v))
-    last = {s["asset"]: s for s in segs(tmp_path)}
-    assert last[A]["end_reason"].startswith("invalidated: unparseable_message at ordinal")
-    assert last[B]["end_reason"].startswith("invalidated: unparseable_message at ordinal")
-    assert last[A]["end"]["t"] == W + 80 and last[A]["end"]["i"] == -1
+    v.add("pm", W + 85, "msg", "PONG", f="PM:other")
+    run(tmp_path, finish(v))
+    last = {s["asset"]: s for s in segs(tmp_path) if s["feed"] == FEED}
+    for a in (A, B):
+        assert last[a]["end_reason"].startswith("invalidated: unparseable_message at ordinal")
+        assert (last[a]["end"]["t"], last[a]["end"]["i"]) == (W + 80, -1)
 
 
 def test_a_tampered_chunk_stops_the_run(tmp_path):
-    v = main_view()
-    sd = v.write(tmp_path / "view" / "session_S")
+    sd = main_view().write(tmp_path / "view" / "session_S")
     gz = sd / "pm_S_2026101413_001.jsonl.gz"
     data = bytearray(gz.read_bytes())
     data[-12] ^= 1
     gz.write_bytes(bytes(data))
+    reg = tmp_path / "reg.json"
+    reg.write_text(json.dumps(REGISTRY))
     with pytest.raises(SystemExit, match="STOP"):
-        sg.run(str(PKG), str(sd), registry(tmp_path / "reg.json"), str(tmp_path / "out"))
+        sg.run(str(PKG), str(sd), str(reg), str(tmp_path / "out"))

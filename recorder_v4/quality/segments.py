@@ -1,4 +1,4 @@
-"""segments.py -- recorder v4 research-quality pipeline, part 1 (QMS #112: contracts R1, R2, R3).
+"""segments.py -- recorder v4 research-quality pipeline, part 1 (QMS #112 R1-R3; revised for QMS #113 B1-B7).
 
 Validated book segments and per-asset-window exposure from a view of one raw v4 session.  The pinned replay rules
 (raw_replay.BookReplay) are used unchanged; this tool only observes them.
@@ -11,53 +11,81 @@ Segment (R2)
   Positions: (o, i) = the state after event i of envelope o; i = -1 is before the envelope's first event, i = None
   after its last.  Both ends carry receive wall time t and monotonic ns m.  A segment ends
     - when the book becomes invalid: the replay's exclusion reason, 'snapshot_untrusted' (a snapshot inside a loss
-      interval), 'snapshot_invalid' (crossed or malformed snapshot), 'loss: <why> from ordinal ...' (a declared loss
-      or an undeclared ordinal gap; every book) or 'invalidated: <bad message> ...' (its epoch's books);
+      interval), 'snapshot_invalid' (crossed or malformed snapshot), 'loss: <why> ...' (a declared loss or an
+      undeclared ordinal gap; every book) or 'invalidated: <bad message> ...' (its epoch's books);
     - at a snapshot rebase (a valid book receives a new snapshot): 'rebase', and the next segment starts there.
       rebase_levels_differing counts the price levels whose size the new snapshot changed against the rebuilt book
-      (0: the snapshot confirmed the full rebuilt depth);
-    - at the recorded end of its epoch (close / reconnect record): 'epoch_end';
+      (0: the snapshot agreed at full depth; this does not prove the intervening states);
+    - at the recorded end of its epoch (close / reconnect record): 'epoch_end'; or at the next recorded open of the
+      same feed when the old epoch has no end record: 'superseded_by_epoch_<n>' (B3);
     - at the end of the view: 'end_of_view' (censored).
+  A loss ends a segment at the PM envelope that detects it.  Its onset is bounded below by the segment's connection's
+  last captured message before the loss (B2): a connection's callbacks stamp t/m and take the ordinal one message at
+  a time, so a lost message of that connection was received after it.  [onset bound, detection) is unknown, not
+  admitted (loss_onset_lower).
+  Derived stretches (`stretch`): adjacent segments of one asset-epoch joined only across rebases whose snapshot
+  agreed at full depth; every primitive boundary is kept.
 
-Exposure (R2, R3)
-  Every expected asset-window's nominal [w, w+900) is mapped to monotonic time and split, without overlap, into
-    admitted     inside a segment of an asset-epoch that is not quarantined,
+Exposure (R2, R3; B1, B5, B6)
+  Every expected window has two legs (UP, DN).  A leg's nominal cohort is the fixed 900 s; when the window is inside
+  the view its [w, w+900) is mapped to monotonic ns (mapped_elapsed_ns) and split, without overlap, into
+    valid        inside a segment of an asset-epoch that is not quarantined,
     quarantined  inside a segment of a quarantined asset-epoch (R3: the whole asset-epoch; kept apart from validity),
-    excluded     an epoch of the market's feed is open but the asset's book is not valid (seconds by reason),
-    unknown      no epoch open (missing capture), or the window is not fully inside the view, or no market.
-  The four parts sum to the window's nominal length in monotonic time.
+    excluded     an epoch of the market's feed is open but the asset's book is not valid (by reason),
+    unknown      no epoch open, or a loss onset bracket (by reason).
+  The four parts sum to mapped_elapsed_ns exactly.  A leg that cannot be mapped (missing market or identities,
+  window not inside the view) is unknown for its whole nominal 900 s.
+  Research admission is separate (B5): admitted = valid only for a QUALIFIED window, i.e. market identities valid,
+  inside the view, no clock step, complete inventory for its hours, its own poll ledger closed (R1), covered by G10
+  evidence bound to this view's input files (full window, floors met), no epoch overlap, and a run without failure.
+  Unqualified windows report their valid time as valid_unqualified with the reasons.
 
-View (R1)
-  All finalised chunk files of one session directory (the caller places whole hour chunks around the day as context).
-  Pass 1 checks every chunk against its manifest (gz and raw sha256, line count, first and last ordinal, ordinals
-  increasing) and records each stream's ordinal runs.  Global ordinal gaps count as losses only inside the range
-  every stream covers; the ordinals the view leaves out at its edges are not losses.  The loss rule is the pinned
-  raw_replay.loss_intervals rule restricted to that range (test: identical on a view where both apply).
+View (R1, B4)
+  All chunk files of one session directory (the caller places whole hour chunks around the day as context).
+  Pass 1 binds and checks the inventory: every manifest matches the session (session, build, envelope, file name);
+  every chunk matches its manifest (gz and raw sha256, line count, first and last ordinal, strictly increasing
+  ordinals, every line carrying this session's envelope prefix); no global ordinal appears twice; every required
+  stream has every hour of the view with contiguous parts; orphan and unresolved (.failed / .recovered / .part)
+  artifacts are listed and disqualify the hours they belong to.  Global ordinal gaps count as losses only inside the
+  ordinal range every stream covers (the clipped loss rule in view_losses).
   Pass 2 replays the pm chunks in ordinal order.
 
-Usage:  python segments.py PACKAGE_DIR VIEW_SESSION_DIR REGISTRY_JSON OUT_PREFIX [--g10-evidence FILE]
-Writes OUT_PREFIX.json (inputs, losses, epochs, exposure) and OUT_PREFIX.segments.jsonl.gz (one segment per line).
+Run status (B7): an invariant violation, an impossible interval, overlapping pieces or an exposure that does not
+close makes the run FAILED (exit code 2); no window of a failed run is qualified.
+
+Usage:  python segments.py PACKAGE_DIR VIEW_SESSION_DIR REGISTRY_JSON OUT_PREFIX [--g10-evidence FILE ...] [--day D]
+Writes OUT_PREFIX.json (inputs, inventory, losses, epochs, clock, exposure, status) and
+OUT_PREFIX.segments.jsonl.gz (one segment per line; deterministic bytes).
 """
 from __future__ import annotations
 
 import argparse
 import bisect
+import datetime as dt
 import glob
 import gzip
 import hashlib
 import json
 import os
+import re
 import sys
 import zlib
+from collections import Counter, defaultdict
 from decimal import Decimal
 from pathlib import Path
 from typing import Iterable, Iterator, Optional
 
+RULE_VERSION = "segments/2 (QMS #113 revision)"
 WINDOW_S = 900
+NOMINAL_NS = WINDOW_S * 10 ** 9
 PREFETCH_S = 180          # a window's connection opens about 2 minutes before its start
 LINGER_S = 30             # and closes 8-17 s after its end
 OFFSET_SAMPLE_NS = 1_000_000_000
 INVARIANT_EVERY = 20_000
+CLOCK_STEP_S = 0.002      # flag |change of (t - m)| above 2 ms plus 500 ppm of the elapsed time between samples
+CLOCK_SLEW = 0.0005
+LEGS = ("UP", "DN")
+CHUNK_RE = re.compile(r"^(?P<st>[a-z]+)_(?P<s>.+)_(?P<h>\d{10})_(?P<p>\d{3})\.jsonl\.gz$")
 
 
 # ---------------------------------------------------------------- interval arithmetic (half-open, integer ns)
@@ -102,19 +130,55 @@ def secs(ns: int) -> float:
     return round(ns / 1e9, 6)
 
 
-# ---------------------------------------------------------------- pass 1: view check, ordinal runs, ctrl records (R1)
-def read_manifests(sd: Path) -> list[dict]:
-    out = []
-    for mp in sorted(glob.glob(str(sd / "*.manifest.json"))):
-        name = os.path.basename(mp)
-        if name == "session_manifest.json" or ".failed." in name or ".recovered." in name:
+def sha(p: Path) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for blk in iter(lambda: f.read(1 << 20), b""):
+            h.update(blk)
+    return h.hexdigest()
+
+
+def hour_start(h: str) -> int:
+    return int(dt.datetime.strptime(h, "%Y%m%d%H").replace(tzinfo=dt.timezone.utc).timestamp())
+
+
+# ---------------------------------------------------------------- pass 1: inventory and chunk checks (R1, B4)
+def read_manifests(sd: Path, sm: dict) -> tuple[list[dict], dict]:
+    """Bound manifests of ordinary chunks, plus the inventory of everything else in the directory."""
+    session, build = sm.get("raw_session"), sm.get("build")
+    names = sorted(os.listdir(sd))
+    unresolved = [n for n in names if ".failed." in n or ".recovered." in n or n.endswith(".part")]
+    mans, gz_named = [], set()
+    for n in names:
+        if not n.endswith(".manifest.json") or n == "session_manifest.json" or n in unresolved:
             continue
+        mp = sd / n
         m = json.load(open(mp, encoding="utf-8"))
+        cm = CHUNK_RE.match(str(m.get("gz")))
+        bad = []
+        if not cm or n != m["gz"].replace(".jsonl.gz", ".manifest.json"):
+            bad.append("file name")
+        else:
+            if cm["st"] != m.get("stream") or cm["s"] != session or cm["h"] != str(m.get("hour")) \
+                    or int(cm["p"]) != int(m.get("part", -1)):
+                bad.append("name fields")
+        if m.get("session") != session:
+            bad.append("session")
+        if m.get("build") != build:
+            bad.append("build")
+        if m.get("envelope") != "raw1":
+            bad.append("envelope")
+        if bad:
+            raise SystemExit(f"STOP: {n} is not bound to session {session} / build {build}: {bad}")
+        if not (sd / m["gz"]).is_file():
+            raise SystemExit(f"STOP: {n} names {m['gz']}, which is missing")
         m["_path"] = str(sd / m["gz"])
-        m["_manifest"] = name
-        m["_manifest_sha256"] = hashlib.sha256(Path(mp).read_bytes()).hexdigest()
-        out.append(m)
-    return out
+        m["_manifest"] = n
+        m["_manifest_sha256"] = sha(mp)
+        mans.append(m)
+        gz_named.add(m["gz"])
+    orphans = [n for n in names if n.endswith(".jsonl.gz") and n not in gz_named and n not in unresolved]
+    return mans, {"unresolved": unresolved, "orphans": orphans}
 
 
 def _ordinal(line: bytes) -> int:
@@ -123,21 +187,23 @@ def _ordinal(line: bytes) -> int:
     return int(line[j:k])
 
 
-def scan_chunk(m: dict, keep_ctrl: bool) -> tuple[list[list[int]], list[dict]]:
-    """Hash the gz and the raw text, count lines, check ordinals; returns ordinal runs and (ctrl) status envelopes."""
+def scan_chunk(m: dict, prefix: bytes, keep: str) -> tuple[list[list[int]], list[dict]]:
+    """Hash the gz and the raw text, count lines, check ordinals and the envelope prefix; returns ordinal runs and the
+    kept envelopes (ctrl: status records; book: all)."""
     h_gz, h_raw = hashlib.sha256(), hashlib.sha256()
     dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
     runs: list[list[int]] = []
-    ctrl: list[dict] = []
+    kept: list[dict] = []
     rest, n, last, first = b"", 0, -1, None
 
     def lines_of(data: bytes) -> None:
         nonlocal rest, n, last, first
         h_raw.update(data)
-        buf = rest + data
-        parts = buf.split(b"\n")
+        parts = (rest + data).split(b"\n")
         rest = parts.pop()
         for ln in parts:
+            if not ln.startswith(prefix):
+                raise SystemExit(f"STOP: {m['gz']}: a line is not an envelope of this session/build/stream")
             o = _ordinal(ln)
             if o <= last:
                 raise SystemExit(f"STOP: {m['gz']}: ordinal {o} after {last}")
@@ -149,10 +215,10 @@ def scan_chunk(m: dict, keep_ctrl: bool) -> tuple[list[list[int]], list[dict]]:
                 runs.append([o, o])
             last = o
             n += 1
-            if keep_ctrl:
+            if keep:
                 e = json.loads(ln)
-                if e["k"] == "status":
-                    ctrl.append(e)
+                if keep == "book" or e["k"] == "status":
+                    kept.append(e)
 
     try:
         with open(m["_path"], "rb") as f:
@@ -182,42 +248,85 @@ def scan_chunk(m: dict, keep_ctrl: bool) -> tuple[list[list[int]], list[dict]]:
         bad.append(f"status {m.get('status')}")
     if bad:
         raise SystemExit(f"STOP: {m['gz']} does not match its manifest: {bad}")
-    return runs, ctrl
+    return runs, kept
 
 
-def scan_view(mans: list[dict]) -> dict:
-    by: dict[str, list[dict]] = {}
+def required_streams(rc, sm: dict) -> list[str]:
+    return [s for s in rc.STREAMS if s != "pmb" or sm.get("pm_backup_pilot")]
+
+
+def scan_view(sd: Path, sm: dict, required: list[str]) -> dict:
+    mans, inv = read_manifests(sd, sm)
+    by: dict[str, list[dict]] = defaultdict(list)
     for m in mans:
-        by.setdefault(m["stream"], []).append(m)
+        by[m["stream"]].append(m)
     runs: list[list[int]] = []
-    ctrl: list[dict] = []
-    files = []
+    ctrl, book, files = [], [], []
     for s, ms in sorted(by.items()):
         ms.sort(key=lambda x: x["first_ordinal"])
         for a, b in zip(ms, ms[1:]):
             if b["first_ordinal"] <= a["last_ordinal"]:
                 raise SystemExit(f"STOP: {s}: chunk ordinal ranges overlap ({a['gz']}, {b['gz']})")
+        prefix = ('{"v":"raw1","b":"%s","s":"%s","st":"%s",' % (sm["build"], sm["raw_session"], s)).encode()
         for m in ms:
-            r, c = scan_chunk(m, keep_ctrl=(s == "ctrl"))
+            r, k = scan_chunk(m, prefix, "ctrl" if s == "ctrl" else ("book" if s == "book" else ""))
             runs.extend(r)
-            ctrl.extend(c)
+            (ctrl if s == "ctrl" else book).extend(k)
             files.append({"gz": m["gz"], "gz_sha256": m["gz_sha256"], "raw_sha256": m["raw_sha256"],
                           "manifest": m["_manifest"], "manifest_sha256": m["_manifest_sha256"], "stream": s,
                           "first_ordinal": m["first_ordinal"], "last_ordinal": m["last_ordinal"],
                           "lines": m["raw_lines"]})
-    rng = {"o_lo": max(min(x["first_ordinal"] for x in v) for v in by.values()),
-           "o_hi": min(max(x["last_ordinal"] for x in v) for v in by.values()),
-           "t_lo": max(min(x["first_recv_wall"] for x in v) for v in by.values()),
-           "t_hi": min(max(x["last_recv_wall"] for x in v) for v in by.values()),
-           "streams": sorted(by)}
     runs.sort()
-    return {"files": files, "range": rng, "runs": runs, "ctrl": ctrl, "by_stream": by}
+    prev_hi = -1
+    for a, b in runs:                               # no ordinal may appear in two streams (B4)
+        if a <= prev_hi:
+            raise SystemExit(f"STOP: global ordinal {a} appears more than once")
+        prev_hi = b
+    hours = sorted({m["hour"] for m in mans})
+    all_hours = []
+    if hours:
+        h = hour_start(hours[0])
+        while h <= hour_start(hours[-1]):
+            all_hours.append(dt.datetime.fromtimestamp(h, dt.timezone.utc).strftime("%Y%m%d%H"))
+            h += 3600
+    missing_streams = [s for s in required if s not in by]
+    missing_hours: dict = {}
+    for s in required:
+        have = defaultdict(list)
+        for m in by.get(s, []):
+            have[m["hour"]].append(int(m["part"]))
+        gaps = [h for h in all_hours if h not in have]
+        gaps += [h for h, ps in have.items() if sorted(ps) != list(range(1, len(ps) + 1))]
+        if gaps:
+            missing_hours[s] = sorted(set(gaps))
+    bad_hours = set()
+    for n in inv["unresolved"] + inv["orphans"]:
+        mh = re.search(r"_(\d{10})_\d{3}", n)
+        bad_hours.add(mh.group(1) if mh else "*")
+    for hs in missing_hours.values():
+        bad_hours.update(hs)
+    present = [v for s, v in by.items()]
+    rng = {"o_lo": max(min(x["first_ordinal"] for x in v) for v in present),
+           "o_hi": min(max(x["last_ordinal"] for x in v) for v in present),
+           "t_lo": max(min(x["first_recv_wall"] for x in v) for v in present),
+           "t_hi": min(max(x["last_recv_wall"] for x in v) for v in present),
+           "streams": sorted(by), "hours": all_hours}
+    inventory = {**inv, "required_streams": required, "missing_streams": missing_streams,
+                 "missing_hours": missing_hours, "bad_hours": sorted(bad_hours),
+                 "complete": not (missing_streams or missing_hours or inv["unresolved"] or inv["orphans"])}
+    return {"files": files, "range": rng, "runs": runs, "ctrl": ctrl, "book": book, "by_stream": by,
+            "inventory": inventory}
 
 
 def view_losses(rr, scan: dict, stream: str = "pm") -> list[dict]:
-    """raw_replay.loss_intervals restricted to the covered ordinal range [o_lo, o_hi] (R1): the same declared loss
-    records and the same explanation rule for undeclared global gaps, with gaps and their count taken inside the
-    range only."""
+    """raw_replay.loss_intervals, clipped to the covered ordinal range [o_lo, o_hi] (R1; QMS #113 (b)):
+      - every declared pm loss record in the view is applied, as in the pinned rule;
+      - undeclared gaps are the global ordinal gaps inside [o_lo, o_hi];
+      - counts reconcile only when every declared loss record lies wholly inside the range and carries ordinal bounds,
+        and the declared counts equal the missing count inside the range; then a declared interval of any stream
+        explains the gaps it contains, otherwise only pm intervals do (the conservative branch of the pinned rule).
+    On a view that starts at ordinal 1, with no record crossing the range and no time-only record, this is the pinned
+    function's result."""
     lo, hi = scan["range"]["o_lo"], scan["range"]["o_hi"]
     recs = []
     for e in scan["ctrl"]:
@@ -240,9 +349,11 @@ def view_losses(rr, scan: dict, stream: str = "pm") -> list[dict]:
     if prev < hi:
         gaps.append((prev + 1, hi))
         missing += hi - prev
+    inside = all(rec.get("first_o") is not None and rec.get("last_o") is not None
+                 and lo <= rec["first_o"] and rec["last_o"] <= hi for _, rec in recs)
+    counts_close = inside and missing == sum(int(rec.get("count") or 0) for _, rec in recs)
     all_bounded = [(rec["first_o"], rec["last_o"]) for _, rec in recs if rec.get("first_o") is not None]
     pm_bounded = [(x["first_o"], x["last_o"]) for x in declared if x.get("first_o") is not None]
-    counts_close = missing == sum(int(rec.get("count") or 0) for _, rec in recs)
     covered = all_bounded if counts_close else pm_bounded
     out = list(declared)
     for a, b in gaps:
@@ -293,6 +404,9 @@ class Segmenter:
         self.segments: list[dict] = []
         self.epochs: dict[tuple, dict] = {}        # (feed, epoch) -> start/end in t and m
         self.ended: set = set()
+        self.conn_last_msg: dict[tuple, tuple] = {}  # (feed, epoch) -> (o, t, m) of its last msg envelope
+        self.after_end: Counter = Counter()        # feed -> msg envelopes of an epoch after its end
+        self.superseded: list[dict] = []
         self._inv_seen = 0
         self._excl_seen = 0
         self._last: Optional[dict] = None
@@ -325,16 +439,22 @@ class Segmenter:
         self._started_seen = set(self.r._started)
         for inv in new:
             if "feed" in inv:                       # a bad message invalidates only its own epoch
-                keys = [k for k in self.open if (k[0], k[1]) == (inv["feed"], inv["epoch"])]
-                why = "invalidated: " + str(inv["why"])
-            else:
-                keys = list(self.open)
-                i = next(started, None)
-                x = self._losses[i] if i is not None and i < len(self._losses) else None
-                why = (f"loss: {x.get('why')} from ordinal {x.get('first_o')} / t {x.get('first_t')}" if x
-                       else "loss: " + str(inv["why"]))
-            for key in keys:
-                self._close(key, env, -1, why)
+                for key in [k for k in self.open if (k[0], k[1]) == (inv["feed"], inv["epoch"])]:
+                    self._close(key, env, -1, "invalidated: " + str(inv["why"]))
+                continue
+            i = next(started, None)
+            x = self._losses[i] if i is not None and i < len(self._losses) else None
+            why = (f"loss: {x.get('why')} from ordinal {x.get('first_o')} / t {x.get('first_t')}" if x
+                   else "loss: " + str(inv["why"]))
+            for key in list(self.open):
+                seg = self.open[key]
+                o, t, m = self.conn_last_msg.get((key[0], key[1]), (seg["start"]["o"], seg["start"]["t"],
+                                                                    seg["start"]["m"]))
+                if x is not None and x.get("first_o") is None and x.get("first_t") is not None:
+                    m = min(m, int(round(env["m"] - (env["t"] - float(x["first_t"])) * 1e9)))   # time-only loss
+                m = max(m, seg["start"]["m"])
+                self._close(key, env, -1, why, loss_onset_lower={
+                    "o": o, "t": t, "m": m, "rule": "last captured msg of this connection before the loss"})
 
     def _new_exclusion(self, env: dict, tok: str) -> Optional[str]:
         for x in self.r.exclusions[self._excl_seen:]:
@@ -382,28 +502,39 @@ class Segmenter:
                 self.counts["invariant_examples"].append({"o": self._last["o"] if self._last else None,
                                                           "keys": sorted(map(list, diff))[:4]})
 
+    def _end_epoch(self, key: tuple, env: dict, how: str, why: str) -> None:
+        for sk in [x for x in self.open if (x[0], x[1]) == key]:
+            self._close(sk, env, -1, why)
+        ep = self.epochs.get(key)
+        if ep is not None and ep["end_m"] is None:
+            ep["end_t"], ep["end_m"], ep["end_how"] = env["t"], env["m"], how
+        self.ended.add(key)
+
     def feed(self, env: dict) -> None:
         key = (env["f"], env["e"])
         k = env["k"]
         self.counts["envelopes"] += 1
-        if k in ("open", "msg") and key not in self.ended:
-            ep = self.epochs.setdefault(key, {"start_t": env["t"], "start_m": env["m"], "start_how": k,
-                                              "first_o": env["o"], "end_t": None, "end_m": None, "end_how": None})
-            ep["last_t"], ep["last_m"] = env["t"], env["m"]
+        if k == "msg" and key in self.ended:
+            self.after_end[env["f"]] += 1
+        if k in ("open", "msg") and key not in self.ended and key not in self.epochs:
+            for other in [x for x in self.epochs if x[0] == env["f"] and x not in self.ended]:
+                self._end_epoch(other, env, "inferred_at_next_open", f"superseded_by_epoch_{env['e']}")   # B3
+                self.superseded.append({"feed": env["f"], "epoch": other[1], "by_epoch": env["e"], "o": env["o"],
+                                        "t": env["t"]})
+            self.epochs[key] = {"start_t": env["t"], "start_m": env["m"], "start_how": k, "first_o": env["o"],
+                                "end_t": None, "end_m": None, "end_how": None}
         if key in self.epochs:
-            self.epochs[key]["last_o"] = env["o"]
+            ep = self.epochs[key]
+            ep["last_o"], ep["last_t"], ep["last_m"] = env["o"], env["t"], env["m"]
         if k in ("close", "reconnect"):
-            for sk in [x for x in self.open if (x[0], x[1]) == key]:
-                self._close(sk, env, -1, "epoch_end")
-            ep = self.epochs.get(key)
-            if ep is not None and ep["end_m"] is None:
-                ep["end_t"], ep["end_m"], ep["end_how"] = env["t"], env["m"], k
-            self.ended.add(key)
+            self._end_epoch(key, env, k, "epoch_end")
         if k == "msg" and (not self.offsets or env["m"] - self.offsets[-1][0] >= OFFSET_SAMPLE_NS):
             self.offsets.append((env["m"], env["t"]))
         self.r.apply_envelope(env)
         self._sweep_invalidations(env)              # an invalidation in an envelope without book events
         self._excl_seen = len(self.r.exclusions)
+        if k == "msg":
+            self.conn_last_msg[key] = (env["o"], env["t"], env["m"])
         self._last = env
         self._n += 1
         if self._n % INVARIANT_EVERY == 0:
@@ -418,171 +549,442 @@ class Segmenter:
         for ep in self.epochs.values():             # no close record yet: open until the view ends (censored)
             if ep["end_m"] is None:
                 ep["end_t"], ep["end_m"], ep["end_how"] = self._last["t"], self._last["m"], "end_of_view"
+        by = defaultdict(list)                      # derived stretches (QMS #113 (c))
+        for s in self.segments:
+            by[(s["feed"], s["epoch"], s["asset"])].append(s)
+        for key, v in by.items():
+            v.sort(key=lambda s: (s["start"]["m"], s["start"]["o"], -1 if s["start"]["i"] is None else s["start"]["i"]))
+            n, prev = 0, None
+            for s in v:
+                joined = (prev is not None and prev["end_reason"] == "rebase" and prev.get("rebase_levels_differing") == 0
+                          and s["start_reason"] == "rebase" and prev["end"]["o"] == s["start"]["o"]
+                          and prev["end"]["i"] == s["start"]["i"])
+                if prev is not None and not joined:
+                    n += 1
+                s["stretch"] = f"{key[0]}|{key[1]}|{key[2]}|{n}"
+                prev = s
 
 
-# ---------------------------------------------------------------- exposure (R2, R3)
-def wall_to_mono(offsets: list[tuple[int, float]], b: float) -> Optional[int]:
-    """Monotonic ns of wall time b from the nearest (m, t) sample (the local wall-to-monotonic offset)."""
-    if not offsets:
-        return None
-    ts = [t for _, t in offsets]
-    i = bisect.bisect_left(ts, b)
-    j = min((j for j in (i - 1, i) if 0 <= j < len(offsets)), key=lambda j: abs(offsets[j][1] - b))
-    m, t = offsets[j]
-    return int(round(m + (b - t) * 1e9))
+# ---------------------------------------------------------------- clock mapping (B6)
+class Clock:
+    """Wall -> monotonic mapping from (m, t) samples of pm messages, with discontinuity detection.  The sampled offset
+    spread is a diagnostic, not a bound on unsampled clock movement or on clock accuracy."""
+
+    def __init__(self, offsets: list[tuple[int, float]]) -> None:
+        self.s = sorted(offsets)
+        self.steps = []
+        for (m0, t0), (m1, t1) in zip(self.s, self.s[1:]):
+            dm = (m1 - m0) / 1e9
+            dd = (t1 - m1 / 1e9) - (t0 - m0 / 1e9)
+            if t1 < t0 or abs(dd) > CLOCK_STEP_S + CLOCK_SLEW * dm:
+                self.steps.append({"t_before": t0, "t_after": t1, "m_before": m0, "m_after": m1,
+                                   "offset_change_s": round(dd, 6), "reversal": t1 < t0})
+        self.by_t = sorted((t, m) for m, t in self.s)
+        self.ts = [t for t, _ in self.by_t]
+
+    def to_mono(self, b: float) -> Optional[int]:
+        if not self.by_t or b < self.ts[0] - 60 or b > self.ts[-1] + 60:
+            return None
+        i = bisect.bisect_left(self.ts, b)
+        j = min((j for j in (i - 1, i) if 0 <= j < len(self.by_t)), key=lambda j: abs(self.by_t[j][0] - b))
+        t, m = self.by_t[j]
+        return int(round(m + (b - t) * 1e9))
+
+    def step_in(self, lo: float, hi: float) -> bool:
+        return any(min(x["t_before"], x["t_after"]) <= hi and max(x["t_before"], x["t_after"]) >= lo
+                   for x in self.steps)
+
+    def summary(self) -> dict:
+        d = [t - m / 1e9 for m, t in self.s]
+        return {"samples": len(self.s), "steps": self.steps[:20], "step_count": len(self.steps),
+                "sampled_offset_spread_us": round((max(d) - min(d)) * 1e6, 3) if d else None,
+                "rule": f"step if |change of (t - m)| > {CLOCK_STEP_S} s + {CLOCK_SLEW} x elapsed, or t reverses"}
 
 
-def offset_spread_us(offsets: list[tuple[int, float]]) -> float:
-    d = [t - m / 1e9 for m, t in offsets]
-    return round((max(d) - min(d)) * 1e6, 3) if d else 0.0
-
-
-def asset_epoch_pieces(seg: Segmenter, feed: str, asset: str) -> list[tuple]:
-    """(start_m, end_m, kind, tag) covering every epoch of the feed for this asset.  'valid' pieces are the segments
-    (tag = epoch); 'invalid' pieces are labelled by the end reason of the segment before them, or
-    'before_first_valid' (no trusted snapshot yet in the epoch)."""
-    out = []
-    for (f, e), ep in sorted(seg.epochs.items(), key=lambda x: x[1]["start_m"]):
-        if f != feed:
+# ---------------------------------------------------------------- registry (B1)
+def expected_windows(registry: dict, rng: dict, day: Optional[int] = None) -> list[dict]:
+    """Every 900-s window of the UTC day (unix start `day`), else every window whose nominal start lies in the view's
+    time range.  Each window has two legs; a missing, conflicting or malformed market leaves them without identity."""
+    by_w: dict[int, list] = defaultdict(list)
+    owners: dict[str, set] = defaultdict(set)
+    for cid, m in (registry.get("markets") or {}).items():
+        if m.get("window_ts") is None or m.get("span_min", 15) != 15:
             continue
-        segs = sorted((s for s in seg.segments if s["feed"] == f and s["epoch"] == e and s["asset"] == asset),
+        by_w[int(m["window_ts"])].append((cid, m))
+        for a in m.get("assets") or []:
+            owners[str(a.get("token_id") if isinstance(a, dict) else a)].add(cid)
+    span = (range(day, day + 86400, WINDOW_S) if day is not None
+            else range(-(-int(rng["t_lo"]) // WINDOW_S) * WINDOW_S, int(rng["t_hi"]), WINDOW_S))
+    out = []
+    for w in span:
+        ms = by_w.get(w, [])
+        row = {"window_ts": w, "slug": None, "cid": None, "market_status": "ok",
+               "legs": [{"leg": g, "asset": None} for g in LEGS]}
+        if not ms:
+            row["market_status"] = "missing_market"
+        elif len(ms) > 1:
+            row["market_status"] = "registry_conflict: %d markets" % len(ms)
+        else:
+            cid, m = ms[0]
+            assets = m.get("assets") or []
+            legs = {a.get("leg"): str(a.get("token_id")) for a in assets if isinstance(a, dict)}
+            toks = [str(a.get("token_id")) if isinstance(a, dict) else str(a) for a in assets]
+            problems = []
+            if len(assets) != 2 or set(legs) != set(LEGS) or len(set(toks)) != 2 or "None" in toks:
+                problems.append("invalid_asset_pair")
+            if m.get("slug") != f"btc-updown-15m-{w}" or m.get("condition_id", cid) != cid:
+                problems.append("identity_mismatch")
+            if any(owners[t] != {cid} for t in toks):
+                problems.append("token_in_two_markets")
+            row.update({"slug": m.get("slug"), "cid": cid})
+            if problems:
+                row["market_status"] = "; ".join(problems)
+            else:
+                row["legs"] = [{"leg": g, "asset": legs[g]} for g in LEGS]
+        out.append(row)
+    return out
+
+
+# ---------------------------------------------------------------- per-window poll ledger closure (R1, B4)
+def ledger_index(bv, book_envs: list[dict]) -> dict:
+    B = bv._load_book_stream(None, {"book": book_envs})
+    reasons = defaultdict(set)
+    created, terminal_only = defaultdict(list), defaultdict(list)
+    owners = defaultdict(list)
+    for pid, p in B["polls"].items():
+        c, t = p["created"], p["terminal"]
+        if c:
+            created[(c["cid"], c["asset"])].append((pid, p))
+            reasons[(c["cid"], c["asset"])].add((c["reason"], c.get("feed"), c.get("epoch")))
+            if c.get("slot") is not None:
+                owners[(c["cid"], c["asset"], c["slot"])].append(pid)
+        elif t:
+            terminal_only[(t.get("cid"), t.get("asset"))].append(pid)
+    for c in B["coalesced"]:
+        reasons[(c["cid"], c["asset"])].add((c["reason"], c.get("feed"), c.get("epoch")))
+        if c.get("slot") is not None:
+            owners[(c["cid"], c["asset"], c["slot"])].append(c.get("into"))
+    for c in B["refused"]:
+        if c.get("slot") is not None:
+            owners[(c["cid"], c["asset"], c["slot"])].append(None)
+    for d in B["dropped"]:
+        reasons[(d["cid"], d["asset"])].add((d["reason"], d.get("feed"), d.get("epoch")))
+    return {"B": B, "reasons": reasons, "created": created, "terminal_only": terminal_only, "owners": owners}
+
+
+def window_ledger(L: dict, cid: str, asset: str, w0: int, end_ts: float, reconnects: list) -> list[str]:
+    """This window-asset's own poll ledger: series from before the start to a recorded scheduling end after the end,
+    registration / window-end / reconnect triggers, every created poll terminal with consistent attempts, and every
+    periodic slot owned exactly once."""
+    B, out = L["B"], []
+    s = B["series"].get((cid, asset))
+    if s is None:
+        return ["no poll series"]
+    if s["_t"] > w0:
+        out.append("poll series starts after the window start")
+    if s.get("end_m") is None or s.get("end_t") is None or s["end_t"] < end_ts:
+        out.append("no recorded scheduling end after the window end")
+    rs = L["reasons"][(cid, asset)]
+    for need in ("registration", "window_end"):
+        if not any(r[0] == need for r in rs):
+            out.append(f"no {need} trigger")
+    for f, ep in reconnects:
+        if not any(r[0] == "reconnect" and r[1] == f and r[2] == ep for r in rs):
+            out.append(f"no reconnect trigger for {f} epoch {ep}")
+    for pid, p in L["created"][(cid, asset)]:
+        t = p["terminal"]
+        nums = sorted(r.get("attempt") for r in B["http"].get(pid, []))
+        if t is None:
+            out.append(f"poll {pid} has no terminal record")
+        elif nums != list(range(1, len(nums) + 1)) or t.get("attempts") != len(nums):
+            out.append(f"poll {pid}: attempts {nums} do not match its ledger")
+    if L["terminal_only"][(cid, asset)]:
+        out.append(f"{len(L['terminal_only'][(cid, asset)])} terminal records without a created record")
+    if s.get("end_m") is not None:
+        per = int(float(s["period_s"]) * 1e9)
+        n = (s["end_m"] - s["t0_m"]) // per + 1 if s["end_m"] >= s["t0_m"] else 0
+        miss = [k for k in range(int(n)) if not L["owners"].get((cid, asset, k))]
+        dup = [k for k in range(int(n)) if len(L["owners"].get((cid, asset, k), [])) > 1]
+        extra = [k for (c, a, k) in L["owners"] if (c, a) == (cid, asset) and not 0 <= k < n]
+        if miss or dup or extra:
+            out.append(f"periodic slots: {len(miss)} missing, {len(dup)} duplicate, {len(extra)} extra")
+    return out
+
+
+# ---------------------------------------------------------------- G10 evidence (R3, B5)
+def g10_binding(sd: Path, sm: dict, package: Path) -> dict:
+    """The identity of a view for G10 evidence: the session, every chunk (gz and manifest hashes) and the rules."""
+    files = []
+    for n in sorted(os.listdir(sd)):
+        if n.endswith(".manifest.json") and n != "session_manifest.json" and ".failed." not in n \
+                and ".recovered." not in n:
+            m = json.load(open(sd / n, encoding="utf-8"))
+            files.append({"gz": m["gz"], "gz_sha256": sha(sd / m["gz"]), "manifest_sha256": sha(sd / n)})
+    return {"session": sm.get("raw_session"), "build": sm.get("build"), "files": files,
+            "book_verify_sha256": sha(package / "book_verify.py"), "sha256sums": sha(package / "SHA256SUMS")}
+
+
+def load_g10(paths: list[str], scan: dict, sm: dict, package: Path) -> list[dict]:
+    have = {f["gz"]: (f["gz_sha256"], f["manifest_sha256"]) for f in scan["files"]}
+    out = []
+    for p in paths:
+        doc = json.load(open(p, encoding="utf-8"))
+        b, ev = doc.get("binding"), doc.get("evidence")
+        why = []
+        if not isinstance(b, dict) or not isinstance(ev, dict):
+            why.append("no binding block")
+        else:
+            if (b.get("session"), b.get("build")) != (sm.get("raw_session"), sm.get("build")):
+                why.append("other session")
+            if b.get("book_verify_sha256") != sha(package / "book_verify.py") \
+                    or b.get("sha256sums") != sha(package / "SHA256SUMS"):
+                why.append("other rule version")
+            if not b.get("files") or any(have.get(f["gz"]) != (f["gz_sha256"], f["manifest_sha256"])
+                                         for f in b["files"]):
+                why.append("its input files are not this view's files")
+        out.append({"path": str(p), "sha256": sha(Path(p)), "bound": not why, "why": why,
+                    "evidence": ev if isinstance(ev, dict) else doc})
+    return out
+
+
+def g10_quarantine(g10: list[dict]) -> set:
+    """(feed, epoch, asset) of every comparable unexplained REST mismatch in ANY evidence given, bound or not (R3)."""
+    q = set()
+    for g in g10:
+        ev = g["evidence"]
+        for m in ev.get("mismatches", []):
+            pp = (ev.get("per_poll") or {}).get(str(m["poll_id"]), {}).get(m["stream"], {})
+            if pp.get("feed") is None or pp.get("epoch") is None:
+                raise SystemExit(f"STOP: mismatch poll {m['poll_id']} has no feed/epoch in {g['path']}")
+            q.add((pp["feed"], int(pp["epoch"]), str(m["asset"])))
+    return q
+
+
+def g10_window(g10: list[dict], cid: str, assets: list[str], L: dict) -> list[str]:
+    """Empty when some BOUND evidence covers the window fully with both assets above the G10 floors and no identity
+    failure of its polls."""
+    if not g10:
+        return ["no G10 evidence"]
+    bound = [g for g in g10 if g["bound"]]
+    if not bound:
+        return ["G10 evidence not bound to this view: " + "; ".join(sorted({w for g in g10 for w in g["why"]}))]
+    last = []
+    for g in bound:
+        ev = g["evidence"]
+        w = (ev.get("windows") or {}).get(cid)
+        floors = ev.get("floors") or {}
+        probs = []
+        if w is None or not w.get("full"):
+            probs.append("G10 does not cover the window fully")
+        else:
+            for a in assets:
+                x = (w.get("assets") or {}).get(a)
+                if not x or not x.get("slots") or (x.get("valid_fraction") or 0) < floors.get("identity_valid", 1) \
+                        or (x.get("comparable_fraction") or 0) < floors.get("comparable_primary", 1):
+                    probs.append(f"G10 coverage below the floors for ..{a[-6:]}")
+        bad_ids = {f.get("poll_id") for f in ev.get("identity_failures") or []}
+        polls = {pid for a in assets for pid, _ in L["created"][(cid, a)]}
+        if bad_ids & polls or (bad_ids and None in bad_ids):
+            probs.append("G10 identity failure")
+        if not probs:
+            return []
+        last = probs
+    return last
+
+
+# ---------------------------------------------------------------- exposure (R2, R3; B1, B2, B5, B6)
+def asset_epoch_pieces(epochs: list[tuple], segs: list[dict], asset: str) -> list[tuple]:
+    """(start_m, end_m, kind, tag): 'valid' pieces (tag = epoch) are the segments up to their loss-onset bound;
+    'uncertain' pieces are loss onset brackets; 'invalid' pieces are labelled by the end reason of the segment before
+    them, or 'before_first_valid'."""
+    out = []
+    for (f, e), ep in epochs:
+        mine = sorted((s for s in segs if s["epoch"] == e and s["asset"] == asset),
                       key=lambda s: (s["start"]["m"], s["start"]["o"]))
         cur, why = ep["start_m"], "before_first_valid"
-        for s in segs:
+        for s in mine:
             if s["start"]["m"] > cur:
                 out.append((cur, s["start"]["m"], "invalid", why))
-            out.append((s["start"]["m"], s["end"]["m"], "valid", e))
+            eff = s["loss_onset_lower"]["m"] if "loss_onset_lower" in s else s["end"]["m"]
+            out.append((s["start"]["m"], eff, "valid", e))
+            if eff < s["end"]["m"]:
+                out.append((eff, s["end"]["m"], "uncertain", "loss_onset_uncertain"))
             cur, why = max(cur, s["end"]["m"]), s["end_reason"]
         if ep["end_m"] > cur:
             out.append((cur, ep["end_m"], "invalid", why))
     return out
 
 
-def exposure(seg: Segmenter, windows: list[dict], quarantine: set, rng: dict) -> list[dict]:
+def leg_unknown(why: str) -> dict:
+    return {"nominal_ns": NOMINAL_NS, "mapped_elapsed_ns": None, "valid_ns": 0, "quarantined_ns": 0,
+            "excluded_ns": 0, "unknown_ns": NOMINAL_NS, "excluded_s_by_reason": {}, "unknown_s_by_reason": {why: 900.0},
+            "segments": 0, "rebases": 0, "rebases_depth_changed": 0, "quarantined_epochs": []}
+
+
+def exposure(seg: Segmenter, clock: Clock, windows: list[dict], quarantine: set, scan: dict, L: dict,
+             g10: list[dict], failures: list) -> list[dict]:
+    rng, inv = scan["range"], scan["inventory"]
+    seg_by = defaultdict(list)
+    for s in seg.segments:
+        seg_by[(s["feed"], s["asset"])].append(s)
+    ep_by = defaultdict(list)
+    for (f, e), ep in seg.epochs.items():
+        ep_by[f].append(((f, e), ep))
+    for v in ep_by.values():
+        v.sort(key=lambda x: x[1]["start_m"])
     out = []
     for w in windows:
-        w0, slug = w["window_ts"], w.get("slug")
-        eps = [ep for (f, _), ep in seg.epochs.items() if slug is not None and f == "PM:" + slug]
-        inside = (slug is not None and w0 - PREFETCH_S >= rng["t_lo"] and w0 + WINDOW_S + LINGER_S <= rng["t_hi"]
-                  and all(rng["o_lo"] <= ep["first_o"] and ep["last_o"] <= rng["o_hi"] for ep in eps))
-        m0, m1 = wall_to_mono(seg.offsets, w0), wall_to_mono(seg.offsets, w0 + WINDOW_S)
-        row = {"window_ts": w0, "slug": slug, "cid": w.get("cid"), "inside_view": inside,
-               "missing_market": w.get("missing_market", False), "assets": {}}
-        for a in w["assets"]:
-            if not inside or m0 is None or m1 is None:
-                row["assets"][a] = {"nominal_ns": WINDOW_S * 10 ** 9, "admitted_ns": 0, "quarantined_ns": 0,
-                                    "excluded_ns": 0, "unknown_ns": WINDOW_S * 10 ** 9, "excluded_s_by_reason": {},
-                                    "segments": 0, "rebases": 0, "rebases_depth_changed": 0,
-                                    "quarantined_epochs": []}
+        w0, slug, cid = w["window_ts"], w["slug"], w["cid"]
+        feed = "PM:" + slug if slug else None
+        eps = ep_by.get(feed, [])
+        lo_w, hi_w = w0 - PREFETCH_S, w0 + WINDOW_S + LINGER_S
+        inside = (feed is not None and lo_w >= rng["t_lo"] and hi_w <= rng["t_hi"]
+                  and all(rng["o_lo"] <= ep["first_o"] and ep["last_o"] <= rng["o_hi"] for _, ep in eps))
+        m0, m1 = clock.to_mono(w0), clock.to_mono(w0 + WINDOW_S)
+        reasons = []
+        if w["market_status"] != "ok":
+            reasons.append("market: " + w["market_status"])
+        if not inside:
+            reasons.append("not inside the view")
+        if inside and (m0 is None or m1 is None):
+            reasons.append("no clock mapping")
+        if clock.step_in(lo_w, hi_w):
+            reasons.append("clock step or reversal")
+        if not inv["complete"] and (inv["missing_streams"] or "*" in inv["bad_hours"]):
+            reasons.append("inventory incomplete")
+        hours_hit = [h for h in inv["bad_hours"] if h != "*" and hour_start(h) < hi_w and hour_start(h) + 3600 > lo_w]
+        if hours_hit:
+            reasons.append("missing or unresolved chunks in hours " + ",".join(hours_hit))
+        if seg.after_end.get(feed):
+            reasons.append(f"{seg.after_end[feed]} messages after an epoch's end (overlapping epochs)")
+        row = {"window_ts": w0, "slug": slug, "cid": cid, "market_status": w["market_status"], "inside_view": inside,
+               "mapped": None, "legs": []}
+        mappable = w["market_status"] == "ok" and inside and m0 is not None and m1 is not None
+        if mappable:
+            row["mapped"] = {"m0": m0, "m1": m1, "mapped_elapsed_ns": m1 - m0}
+            reconnects = [(f, e) for (f, e), ep in eps if e > 1 and ep["start_how"] == "open"]
+            for lg in w["legs"]:
+                reasons += [f"ledger ..{lg['asset'][-6:]}: {x}"
+                            for x in window_ledger(L, cid, lg["asset"], w0, w0 + WINDOW_S, reconnects)]
+            reasons += g10_window(g10, cid, [lg["asset"] for lg in w["legs"]], L)
+        for lg in w["legs"]:
+            a = lg["asset"]
+            if not mappable:
+                x = leg_unknown("no market identity" if a is None else
+                                ("not inside the view" if not inside else "no clock mapping"))
+                row["legs"].append({**lg, **x})
                 continue
-            feed = "PM:" + slug
-            pieces = asset_epoch_pieces(seg, feed, a)
-            adm = union((x[0], x[1]) for x in pieces if x[2] == "valid" and (feed, x[3], a) not in quarantine)
-            qua = union((x[0], x[1]) for x in pieces if x[2] == "valid" and (feed, x[3], a) in quarantine)
-            A = clip(adm, m0, m1)
-            Q = minus(clip(qua, m0, m1), A)
-            by_reason: dict[str, int] = {}
+            segs = seg_by.get((feed, a), [])
+            pieces = asset_epoch_pieces(eps, segs, a)
+            if total_ns(union((p[0], p[1]) for p in pieces)) != sum(max(0, p[1] - p[0]) for p in pieces) \
+                    or any(p[1] < p[0] for p in pieces):
+                failures.append(f"{slug} ..{a[-6:]}: overlapping or reversed pieces")
+            V = clip(union((p[0], p[1]) for p in pieces if p[2] == "valid" and (feed, p[3], a) not in quarantine), m0, m1)
+            Q = minus(clip(union((p[0], p[1]) for p in pieces if p[2] == "valid" and (feed, p[3], a) in quarantine),
+                           m0, m1), V)
+            U = minus(minus(clip(union((p[0], p[1]) for p in pieces if p[2] == "uncertain"), m0, m1), V), Q)
+            by_x: dict[str, int] = {}
             E: list[tuple[int, int]] = []
-            for x in pieces:
-                if x[2] != "invalid":
+            for p in pieces:
+                if p[2] != "invalid":
                     continue
-                piece = minus(minus(minus(clip([(x[0], x[1])], m0, m1), A), Q), E)
+                piece = minus(minus(minus(minus(clip([(p[0], p[1])], m0, m1), V), Q), U), E)
                 if piece:
-                    by_reason[x[3]] = by_reason.get(x[3], 0) + total_ns(piece)
+                    by_x[p[3]] = by_x.get(p[3], 0) + total_ns(piece)
                     E = union(E + piece)
-            inwin = [s for s in seg.segments if s["feed"] == feed and s["asset"] == a
-                     and m0 <= s["end"]["m"] < m1 and s["end_reason"] == "rebase"]
-            row["assets"][a] = {"nominal_ns": m1 - m0, "admitted_ns": total_ns(A), "quarantined_ns": total_ns(Q),
-                                "excluded_ns": total_ns(E),
-                                "unknown_ns": (m1 - m0) - total_ns(A) - total_ns(Q) - total_ns(E),
-                                "excluded_s_by_reason": {k: secs(v) for k, v in sorted(by_reason.items())},
-                                "segments": sum(1 for x in pieces if x[2] == "valid" and x[1] > m0 and x[0] < m1),
-                                "rebases": len(inwin),
-                                "rebases_depth_changed": sum(1 for s in inwin if s.get("rebase_levels_differing")),
-                                "quarantined_epochs": sorted({e for (f, e, aa) in quarantine if f == feed and aa == a})}
+            elapsed = m1 - m0
+            unk = elapsed - total_ns(V) - total_ns(Q) - total_ns(U) - total_ns(E)
+            if unk < 0:
+                failures.append(f"{slug} ..{a[-6:]}: exposure does not close")
+            by_u = {k: secs(v) for k, v in (("loss_onset_uncertain", total_ns(U)), ("no_connection", unk)) if v}
+            rb = [s for s in segs if m0 <= s["end"]["m"] < m1 and s["end_reason"] == "rebase"]
+            row["legs"].append({**lg, "nominal_ns": NOMINAL_NS, "mapped_elapsed_ns": elapsed,
+                                "valid_ns": total_ns(V), "quarantined_ns": total_ns(Q), "excluded_ns": total_ns(E),
+                                "unknown_ns": total_ns(U) + unk,
+                                "excluded_s_by_reason": {k: secs(v) for k, v in sorted(by_x.items())},
+                                "unknown_s_by_reason": by_u,
+                                "segments": sum(1 for s in segs if s["end"]["m"] > m0 and s["start"]["m"] < m1),
+                                "rebases": len(rb),
+                                "rebases_depth_changed": sum(1 for s in rb if s.get("rebase_levels_differing")),
+                                "quarantined_epochs": sorted({e for (f, e, aa) in quarantine if f == feed and aa == a})})
+        row["unqualified_reasons"] = reasons
         out.append(row)
     return out
 
 
-def expected_windows(registry: dict, rng: dict, day: Optional[int] = None) -> list[dict]:
-    """Every 900-s window of the UTC day (unix start `day`), else every window whose nominal start lies in the view's
-    time range; with the registry's market where there is one (a window without one is all unknown)."""
-    by_w = {}
-    for cid, m in (registry.get("markets") or {}).items():
-        if m.get("window_ts") is None or m.get("span_min", 15) != 15:
-            continue
-        assets = [str(a["token_id"]) if isinstance(a, dict) else str(a) for a in m.get("assets") or []]
-        by_w[int(m["window_ts"])] = {"window_ts": int(m["window_ts"]), "slug": m.get("slug"), "cid": cid,
-                                     "assets": assets}
-    if day is not None:
-        span = range(day, day + 86400, WINDOW_S)
-    else:
-        span = range(-(-int(rng["t_lo"]) // WINDOW_S) * WINDOW_S, int(rng["t_hi"]), WINDOW_S)
-    return [by_w.get(w) or {"window_ts": w, "slug": None, "cid": None, "assets": [], "missing_market": True}
-            for w in span]
-
-
-def g10_quarantine(evidence: Optional[dict]) -> set:
-    """(feed, epoch, asset) of every comparable unexplained REST mismatch in book_verify's evidence (R3)."""
-    q = set()
-    for m in (evidence or {}).get("mismatches", []):
-        pp = (evidence.get("per_poll") or {}).get(str(m["poll_id"]), {}).get(m["stream"], {})
-        if pp.get("feed") is None or pp.get("epoch") is None:
-            raise SystemExit(f"STOP: mismatch poll {m['poll_id']} has no feed/epoch in the evidence")
-        q.add((pp["feed"], int(pp["epoch"]), str(m["asset"])))
-    return q
-
-
-def sha(p: Path) -> str:
-    return hashlib.sha256(p.read_bytes()).hexdigest()
+def qualify(expo: list[dict], failures: list) -> None:
+    for w in expo:
+        if failures:
+            w["unqualified_reasons"] = w["unqualified_reasons"] + ["run failed"]
+        w["qualified"] = not w["unqualified_reasons"]
+        for lg in w["legs"]:
+            lg["admitted_ns"] = lg["valid_ns"] if w["qualified"] else 0
+            lg["valid_unqualified_ns"] = 0 if w["qualified"] else lg["valid_ns"]
 
 
 def totals(expo: list[dict]) -> dict:
-    t = {"windows": len(expo), "windows_missing_market": sum(1 for w in expo if w["missing_market"]),
-         "windows_not_inside_view": sum(1 for w in expo if not w["inside_view"] and not w["missing_market"]),
-         "asset_windows": 0, "nominal_s": 0.0, "admitted_s": 0.0, "quarantined_s": 0.0, "excluded_s": 0.0,
-         "unknown_s": 0.0, "rebases": 0, "rebases_depth_changed": 0}
-    ns = {"nominal_ns": 0, "admitted_ns": 0, "quarantined_ns": 0, "excluded_ns": 0, "unknown_ns": 0}
+    t = Counter()
+    reasons = Counter()
     for w in expo:
-        for x in w["assets"].values():
-            t["asset_windows"] += 1
-            t["rebases"] += x["rebases"]
-            t["rebases_depth_changed"] += x["rebases_depth_changed"]
-            for k in ns:
-                ns[k] += x[k]
-    for k, v in ns.items():
-        t[k.replace("_ns", "_s")] = secs(v)
-    t["admitted_fraction"] = round(ns["admitted_ns"] / ns["nominal_ns"], 6) if ns["nominal_ns"] else None
-    return t
+        t["windows"] += 1
+        t["qualified_windows"] += w["qualified"]
+        for r in w["unqualified_reasons"]:
+            reasons[r.split(":")[0] if r.startswith(("ledger", "market")) else r] += 1
+        for lg in w["legs"]:
+            t["legs"] += 1
+            t["mapped_legs"] += lg["mapped_elapsed_ns"] is not None
+            for k in ("nominal_ns", "admitted_ns", "valid_unqualified_ns", "quarantined_ns", "excluded_ns",
+                      "unknown_ns", "rebases", "rebases_depth_changed"):
+                t[k] += lg[k]
+            t["mapped_elapsed_ns"] += lg["mapped_elapsed_ns"] or 0
+    out = {k: (secs(v) if k.endswith("_ns") else v) for k, v in t.items()}
+    out = {k.replace("_ns", "_s"): v for k, v in out.items()}
+    out["unknown_s_note"] = "includes the nominal 900 s of every leg that could not be mapped"
+    out["unqualified_reasons"] = dict(reasons.most_common())
+    return out
 
 
-def run(package: str, view: str, registry_path: str, out_prefix: str, g10_path: Optional[str] = None,
+def run(package: str, view: str, registry_path: str, out_prefix: str, g10_paths: Optional[list] = None,
         day: Optional[int] = None) -> dict:
     sys.path.insert(0, package)
+    import book_verify as bv
+    import raw_capture as rc
     import raw_replay as rr
-    sd = Path(view)
-    scan = scan_view(read_manifests(sd))
-    rng = scan["range"]
-    losses = view_losses(rr, scan)
+    pkg, sd = Path(package), Path(view)
     sm = json.load(open(sd / "session_manifest.json", encoding="utf-8"))
+    scan = scan_view(sd, sm, required_streams(rc, sm))
+    losses = view_losses(rr, scan)
     seg = Segmenter(rr, losses, sm.get("raw_session"))
     for env in stream_envelopes(scan["by_stream"].get("pm", [])):
         seg.feed(env)
     seg.finish()
-    evidence = json.load(open(g10_path, encoding="utf-8")) if g10_path else None
-    quarantine = g10_quarantine(evidence)
-    windows = expected_windows(json.load(open(registry_path, encoding="utf-8")), rng, day)
-    expo = exposure(seg, windows, quarantine, rng)
-    pkg = Path(package)
-    inputs = {"package": {n: sha(pkg / n) for n in ("raw_replay.py", "raw_capture.py", "SHA256SUMS")},
-              "tool_sha256": sha(Path(__file__)), "session_manifest_sha256": sha(sd / "session_manifest.json"),
+    clock = Clock(seg.offsets)
+    failures = []
+    if seg.counts["invariant_violations"]:
+        failures.append(f"{seg.counts['invariant_violations']} invariant violations")
+    pos = lambda p: (p["o"], 10 ** 9 if p["i"] is None else p["i"])      # noqa: E731
+    for s in seg.segments:
+        lo_m = s.get("loss_onset_lower", {}).get("m", s["start"]["m"])
+        if not s["start"]["m"] <= lo_m <= s["end"]["m"] or pos(s["end"]) < pos(s["start"]):
+            failures.append(f"impossible segment {s['feed']}/{s['epoch']}/..{s['asset'][-6:]} at o {s['start']['o']}")
+            break
+    g10 = load_g10(g10_paths or [], scan, sm, pkg)
+    quarantine = g10_quarantine(g10)
+    L = ledger_index(bv, scan["book"])
+    windows = expected_windows(json.load(open(registry_path, encoding="utf-8")), scan["range"], day)
+    expo = exposure(seg, clock, windows, quarantine, scan, L, g10, failures)
+    qualify(expo, failures)
+    inputs = {"package": {n: sha(pkg / n) for n in ("raw_replay.py", "raw_capture.py", "book_verify.py", "SHA256SUMS")},
+              "tool_sha256": sha(Path(__file__)), "rule_version": RULE_VERSION,
+              "session_manifest_sha256": sha(sd / "session_manifest.json"),
               "registry_sha256": sha(Path(registry_path)),
-              "g10_evidence_sha256": sha(Path(g10_path)) if g10_path else None, "files": scan["files"]}
+              "g10": [{k: g[k] for k in ("path", "sha256", "bound", "why")} for g in g10], "files": scan["files"]}
     rs = seg.r.summary()
-    res = {"tool": "segments.py", "contracts": "QMS #112 R1-R3", "inputs": inputs,
-           "view": {"session": sm.get("raw_session"), **rng,
-                    "wall_to_mono_offset_spread_us": offset_spread_us(seg.offsets)},
-           "day": day, "losses_applied": losses, "quarantine": sorted(map(list, quarantine)), "counts": seg.counts,
+    res = {"tool": "segments.py", "contracts": "QMS #112 R1-R3, QMS #113 B1-B7", "status": "FAILED" if failures else "OK",
+           "failures": failures, "inputs": inputs, "inventory": scan["inventory"],
+           "view": {"session": sm.get("raw_session"), **scan["range"]}, "clock": clock.summary(), "day": day,
+           "losses_applied": losses, "quarantine": sorted(map(list, quarantine)),
+           "counts": {**seg.counts, "messages_after_epoch_end": dict(seg.after_end)}, "superseded_epochs": seg.superseded,
            "segments_total": len(seg.segments), "totals": totals(expo), "windows": expo,
            "epochs": [{"feed": f, "epoch": e, **v} for (f, e), v in sorted(seg.epochs.items())],
            "replay_summary": {k: rs[k] for k in ("stats", "exclusions", "exclusions_by_reason",
@@ -602,26 +1004,27 @@ def main(argv: Optional[list] = None) -> int:
     ap.add_argument("view")
     ap.add_argument("registry")
     ap.add_argument("out_prefix")
-    ap.add_argument("--g10-evidence")
+    ap.add_argument("--g10-evidence", action="append", default=[], help="bound G10 evidence (g10_bound.py); repeatable")
     ap.add_argument("--day", help="UTC day YYYYMMDD: report its 96 windows (default: the windows in the view)")
     a = ap.parse_args(argv)
     day = None
     if a.day:
-        import datetime as dt
         day = int(dt.datetime.strptime(a.day, "%Y%m%d").replace(tzinfo=dt.timezone.utc).timestamp())
     res = run(a.package, a.view, a.registry, a.out_prefix, a.g10_evidence, day)
-    full = [w for w in res["windows"] if w["inside_view"]]
-    print(f"windows inside the view: {len(full)} of {len(res['windows'])}; segments {res['segments_total']}; "
-          f"losses applied {len(res['losses_applied'])}; quarantined asset-epochs {len(res['quarantine'])}; "
-          f"invariant violations {res['counts']['invariant_violations']} of {res['counts']['invariant_checks']} checks")
-    for w in full:
-        for asset, x in w["assets"].items():
-            print(f"  {w['slug']} ..{asset[-6:]}: admitted {secs(x['admitted_ns']):8.3f}  quarantined "
-                  f"{secs(x['quarantined_ns']):7.3f}  excluded {secs(x['excluded_ns']):7.3f}  unknown "
-                  f"{secs(x['unknown_ns']):6.3f}  (nominal {secs(x['nominal_ns']):.6f})  segments {x['segments']}  "
-                  f"rebases {x['rebases']} (depth changed {x['rebases_depth_changed']})")
+    print(f"status {res['status']} {res['failures'] or ''}; windows {len(res['windows'])}, qualified "
+          f"{res['totals']['qualified_windows']}; segments {res['segments_total']}; losses applied "
+          f"{len(res['losses_applied'])}; quarantined asset-epochs {len(res['quarantine'])}; clock steps "
+          f"{res['clock']['step_count']}; inventory complete {res['inventory']['complete']}")
+    for w in res["windows"]:
+        for lg in w["legs"]:
+            print(f"  {w['window_ts']} {lg['leg']} {'Q' if w['qualified'] else '-'}: admitted {secs(lg['admitted_ns']):8.3f}"
+                  f"  valid-unqualified {secs(lg['valid_unqualified_ns']):8.3f}  quarantined {secs(lg['quarantined_ns']):7.3f}"
+                  f"  excluded {secs(lg['excluded_ns']):7.3f}  unknown {secs(lg['unknown_ns']):7.3f}"
+                  f"  rebases {lg['rebases']} (depth changed {lg['rebases_depth_changed']})")
+        if w["unqualified_reasons"] and w["inside_view"]:
+            print(f"    unqualified: {w['unqualified_reasons'][:4]}")
     print("totals:", json.dumps(res["totals"]))
-    return 0
+    return 0 if res["status"] == "OK" else 2
 
 
 if __name__ == "__main__":
