@@ -1,0 +1,14 @@
+# T0 timestamp inventory, production sample 2026-10-14 13-15 UTC (32 chunks; time_inventory.py)
+('pm', 'PM') {'unparseable_or_text': 824}
+('pm', 'PM', 'best_bid_ask') {'digits_13': 49508, 'n': 49508, 'whole_s': 20, '10ms': 4921, 'tie_with_previous_event_same_connection': 29307}
+('pm', 'PM', 'book') {'digits_13': 15057, 'n': 15057, 'whole_s': 4, '10ms': 1543, 'tie_with_previous_event_same_connection': 15004}
+('pm', 'PM', 'last_trade_price') {'digits_13': 7510, 'n': 7510, 'whole_s': 4, '10ms': 747, 'tie_with_previous_event_same_connection': 2225}
+('pm', 'PM', 'new_market') {'digits_13': 3152, 'n': 3152, 'whole_s': 2, '10ms': 349, 'tie_with_previous_event_same_connection': 442}
+('pm', 'PM', 'price_change') {'digits_13': 4093178, 'n': 4093178, 'whole_s': 2069, '10ms': 406407, 'tie_with_previous_event_same_connection': 1452286}
+('pm', 'PM', 'tick_size_change') {'digits_13': 20, 'n': 20, 'whole_s': 0, '10ms': 0, 'tie_with_previous_event_same_connection': 15}
+('ref', 'POLYBOLT', 'price.crypto') {'ts_n': 7142, 'ts_whole_s': 7142, 'ts_10ms': 7142, 'payload_timestamp_n': 7142, 'payload_timestamp_whole_s': 7142, 'payload_timestamp_10ms': 7142}
+('ref', 'POLYBOLT', 'price.crypto.twap') {'ts_n': 7142, 'ts_whole_s': 7142, 'ts_10ms': 7142, 'payload_timestamp_n': 7142, 'payload_timestamp_whole_s': 7142, 'payload_timestamp_10ms': 7142}
+('spot', 'BIN', 'bookTicker') {'n': 2185189, 'has_E_or_T': 0}
+('spot', 'BIN_TRADE', 'trade') {'E_n': 757249, 'E_whole_s': 521, 'E_10ms': 61572, 'T_n': 757249, 'T_whole_s': 410, 'T_10ms': 64024, 'E_minus_T_negative': 0}
+('spot', 'CB', 'subscriptions') {'no_time': 1}
+('spot', 'CB', 'ticker') {'frac_digits_6': 74825, 'n': 74825}

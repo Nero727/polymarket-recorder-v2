@@ -181,7 +181,7 @@ user channel, outside the recorder.
 ## Order of work
 1. Segments (1) with the 14:15 investigation. *Built 2026-10-15: `segments.py`, `g10_bound.py`,
    `test_segments.py`, `results/segments_sample_20261014_13-15.md`. #113 REVISE (B1–B7) → revision 1; #113r1 REVISE (C1, C2) → revision 2; #113r2 REVISE (C1-R, C2-R) → revision 3; #113r3 APPROVE at 0c6c13a (no required changes).*
-2. Timing (3), which is cheap on existing data. *Pre-registration: `DESIGN_TIMING.md` (QMS #114 design review).*
+2. Timing (3), which is cheap on existing data. *Pre-registration: `DESIGN_TIMING.md`. #114 REVISE (T1–T7) → revision 1 for #114r1.*
 3. Chain cross-check (2), the heaviest.
 4. The bounded fill model (4), which needs 1 and 2.
 

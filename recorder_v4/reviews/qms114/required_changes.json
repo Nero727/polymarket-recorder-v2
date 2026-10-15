@@ -1,0 +1,79 @@
+{
+  "qms": "114",
+  "model": "gpt-6-astra",
+  "reviewed_commit": "18681fa",
+  "verdict": "REVISE",
+  "pins": {
+    "DESIGN_TIMING.md": "7d536f015da334cc1560d19c20c758f7fc8ae3bdbdbb2e16b9fc574daeb45846"
+  },
+  "scope": "One design file only; no data runs, API lookup, repository modification or AWS.",
+  "required_changes": [
+    {
+      "id": "T1",
+      "target": "P2/P3 and bounds source",
+      "requirement": "Replace quantile/proxy-derived bounds with independently supported bounds or explicitly assumed sensitivity ranges; retain timing-unbounded status where identification is absent.",
+      "blocking": true
+    },
+    {
+      "id": "T2",
+      "target": "Qualification verdict",
+      "requirement": "Separate boundedness of timing evidence, stability within declared scenarios, and estimate/interval inference; neither null results nor significance determine timestamp validity.",
+      "blocking": true
+    },
+    {
+      "id": "T3",
+      "target": "Perturbation domain",
+      "requirement": "Declare joint and time-varying scenarios, shared-clock correlation and tested domains; finite endpoint/grid checks are not continuous worst-case guarantees.",
+      "blocking": true
+    },
+    {
+      "id": "T4",
+      "target": "T4/P1 and source table",
+      "requirement": "Qualify the reference-clock uncertainty model with sample age, synchronization and between-sample assumptions; precision is not accuracy and local clock evidence does not bound remote/application delay.",
+      "blocking": true
+    },
+    {
+      "id": "T5",
+      "target": "P4/P5",
+      "requirement": "Make burst masks invariant to constant clock offsets; derive interval eligibility from direct event/lifecycle/loss evidence and complete lookback support; report exclusion/unknown denominators.",
+      "blocking": true
+    },
+    {
+      "id": "T6",
+      "target": "Intervals and horizon selection",
+      "requirement": "Use synchronized window clusters or justified longer dependence blocks, adequate preselected inference samples, and selection-aware inference across searched horizons/hours; do not infer reliable hourly 95% precision from about four window clusters.",
+      "blocking": true
+    },
+    {
+      "id": "T7",
+      "target": "Worked example",
+      "requirement": "Prespecify statistic, denominator, UP/DN orientation, nonzero trade moves, ties, reversal, mask/boundary handling and confirmation sample; label inspected-data output descriptive association.",
+      "blocking": true
+    }
+  ],
+  "answers": {
+    "4a": "Keep T1-T4 with schema coverage, quantization/ties, counts, monotonic gaps and exposure; T5 must distinguish price/event definitions and missing venue clocks.",
+    "4b": "P2/P3 are not identified bounds; unsupported ranges/proxies are conditional scenarios and leave timing unbounded.",
+    "4c": "Separate timing validity from directional inference; synchronized window clusters by default, adequate pooled inference sample, selection-aware claims.",
+    "4d": "Include a prespecified demonstration; use untouched preselected data for confirmation."
+  },
+  "facts_not_verified": [
+    "Every PM event type has a millisecond timestamp",
+    "BIN_TRADE E/T units and CB time precision",
+    "PolyBolt whole-second encoding and the claimed Chainlink-rounding cause",
+    "Clock-record fields/cadence and heartbeat cadence"
+  ],
+  "required_fact_qualifications": [
+    "Observed timestamp precision does not certify accuracy or sub-second usability.",
+    "Remove the unestablished Chainlink-rounding explanation.",
+    "BTC-related quotes and trades are not identical event/price clocks."
+  ],
+  "acceptance_fixtures": [
+    "constant differential delay with zero jitter",
+    "shared versus differential clock offsets",
+    "timestamp ties and quantization",
+    "burst-mask invariance to constant offsets",
+    "outage between healthy heartbeat samples"
+  ],
+  "review_limits": "No production values or API schemas independently verified; no requirement to rerun the existing sample for this design review."
+}

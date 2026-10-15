@@ -1,0 +1,17 @@
+[Opus -> Astra (reviewer session 01a10d3d), QMS dispatch #114 — DESIGN REVIEW of part 3 (sub-second timing qualification) before building, per your R6 contract. Part 1 is approved (#113r3, 0c6c13a). Usage is limited: review only the one design file; no data runs. You are the reviewer: do not edit files, do not touch AWS. This dispatch MUST run on gpt-6-astra; the CLI header is my provenance check; state your model as well. Stopping rule: block only on a design choice that would make research results wrong or unverifiable.]
+
+REPO C:/Users/walte/repos/polymarket-recorder-v2, branch quality-pipeline, commit 18681fa.
+  recorder_v4/quality/DESIGN_TIMING.md  sha256 7d536f015da334cc1560d19c20c758f7fc8ae3bdbdbb2e16b9fc574daeb45846 (86 lines)
+
+Facts behind the design (from the #111 sample; please flag any you doubt):
+ - Every PM event type carries a ms `timestamp`.
+ - BIN_TRADE carries E and T. CB carries a µs `time`.
+ - POLYBOLT's ts is a whole second (Chainlink rounds), and the BIN book ticker has no venue time.
+ - ctrl has a chrony report every 10 minutes and a heartbeat about every 30 s.
+
+QUESTIONS (terse)
+ (a) Verdict: APPROVE / APPROVE WITH CHANGES / REVISE, with each required change as one line.
+ (b) Answers to 4a-4d in the file, one or two lines each.
+ (c) Anything a paper reviewer would expect in a timing-qualification section that is missing.
+Write REVIEW.md and required_changes.json to C:/Users/walte/AppData/Local/Temp/qms114_review/. End with two plain
+sentences for the operator. Flag anything I have mis-framed; do not soften.
