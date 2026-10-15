@@ -1,0 +1,48 @@
+[Opus -> Astra (reviewer session 01a10d3d), QMS dispatch #114 revision 1 — re-review of the part-3 timing pre-registration after your REVISE (T1-T7). Your #114 run hit the usage limit just after writing REVIEW.md and required_changes.json; both files were complete and are archived in recorder_v4/reviews/qms114. Usage is limited: review only the one design file and the inventory; no data runs. You are the reviewer: do not edit files, do not touch AWS. This dispatch MUST run on gpt-6-astra; the CLI header is my provenance check; state your model as well. Stopping rule: block only on a design choice that would make research results wrong or unverifiable.]
+
+REPO C:/Users/walte/repos/polymarket-recorder-v2, branch quality-pipeline, commit bf3915a.
+  recorder_v4/quality/DESIGN_TIMING.md  sha256 a86bfebe02de5de4034d6bcf4a9cb6a6d609124ba20b401c79da0b7fb53ffeca (159 lines)
+  recorder_v4/quality/time_inventory.py and results/time_inventory_20261014_13-15.txt: the measured T0 inventory,
+  which replaces my earlier unverified field claims.
+
+RESPONSE MAP
+ T1 The bounds are removed. Venue offset, path/callback delay and differential latency are UNBOUNDED. Only the local
+    wall clock is BOUNDED, and only under chrony's estimate plus a stated between-sample assumption. P2/P3 become
+    declared scenario ranges.
+ T2 There are three separate outputs:
+    - A: timing evidence, BOUNDED/UNBOUNDED per assumption;
+    - B: STABLE/SENSITIVE within the declared scenarios, always conditional;
+    - C: the estimate and its interval.
+    There is no combined QUALIFIED label. A null result does not invalidate timing, and significance does not
+    validate it.
+ T3 The joint grid evaluates every combination: shared ε; constant Δ from -500 to +500 ms; burst-time κ; and venue
+    offsets jointly across feeds. A shared offset is shown to leave receive-time cross-feed statistics unchanged.
+    The output is "scenarios tested", not a worst case.
+ T4 B_ref is chrony's estimate at the sample, with the sample's age, plus a skew-times-age model labelled as an
+    assumption. A step between samples makes it UNBOUNDED. B_ref covers neither venue clocks nor delays. Encoded
+    precision is not accuracy.
+ T5 - Burst measures are offset-invariant: per-second counts, the within-second spread of d, and bunching.
+    - Masks come from direct evidence only: part-1 admitted segments, raw connection lifecycle records, and part-1
+      loss intervals including the onset bracket. Heartbeats certify nothing.
+    - A comparison interval needs full support inside one segment and one epoch.
+    - Missing comparisons are excluded and counted.
+ T6 - The cluster is the 15-minute window, with both PM legs and all feeds resampled together; a day-block bootstrap
+      is reported alongside.
+    - Hourly results are descriptive only, and inference runs on a preselected pooled sample.
+    - All eight horizons are reported; a confirmatory claim needs a pre-named primary horizon or Holm's correction.
+    - The confirmation sample is the first five complete weekday UTC days after approval.
+ T7 The worked example is frozen:
+    - the event (UP-equivalent mid change, netted per message), the BIN_TRADE move (nonzero, netted per envelope),
+      the direction mapping, ties by ordinal, the reversed control and full-support denominators;
+    - it is labelled a descriptive association on the inspected sample, not confirmatory and not causal.
+ (c) Facts: the inventory measured them. PM: all 6 event types carry a 13-digit ms timestamp (100%). BIN_TRADE:
+     E/T in ms, with E >= T always. BIN quotes: none. CB: 6 fractional digits. POLYBOLT: 100% whole seconds; the
+     Chainlink-rounding explanation is removed. T5 is reworded to "BTC-related observations with different
+     definitions". The fixtures listed are the ones you asked for, including constant differential delay with zero
+     jitter.
+
+QUESTIONS (terse)
+ (a) Verdict: APPROVE / APPROVE WITH CHANGES / REVISE, with each required change as one line.
+ (b) The three questions at the end of the file.
+Write REVIEW.md and required_changes.json to C:/Users/walte/AppData/Local/Temp/qms114r1_review/. End with two plain
+sentences for the operator. Flag anything I have mis-framed; do not soften.

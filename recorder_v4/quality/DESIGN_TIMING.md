@@ -1,4 +1,4 @@
-# Part 3 — sub-second timing: pre-registration, revision 1 (QMS #114 → #114r1)
+# Part 3 — sub-second timing: pre-registration, revision 2 (QMS #114 → #114r1 → #114r2)
 
 Contract R6 (QMS #112): no safe-horizon formula. Instead, per-feed and per-event-type delay diagnostics, and
 horizon-sensitivity tests declared in advance under clock-offset, differential-latency, burst and missingness
@@ -31,12 +31,14 @@ A null interval does not invalidate timing, and a significant one does not valid
 
     | Feed / event | Venue time present | Encoding | Notes |
     |---|---|---|---|
-    | PM, all 6 event types (4.17 M events) | 100% (`timestamp`) | 13-digit ms; about 10% on a 10 ms grid | ties with the previous event of the connection: 35% (price_change), 99.6% (book) |
-    | BIN_TRADE (757 k) | 100% (`E`, `T`) | ms; about 8% on a 10 ms grid | `E ≥ T` in every record |
-    | BIN quotes (2.19 M) | 0% | — | receive time only |
-    | CB ticker (74.8 k) | 100% (`time`) | 6 fractional digits | — |
-    | POLYBOLT (2 × 7,142) | 100% (`ts`, payload `timestamp`) | 100% whole seconds | not usable below 1 s; no cause asserted |
-    | PM text frames | 824 not JSON | — | PING/PONG and similar; no event |
+    | PM, all 6 event types (4.17 M events) | 100% (`timestamp`) | 13 digits, read as ms (unit assumed); about 10% on a 10 ms grid | ties with the previous event of the connection, counted within a chunk: 35% (price_change), 99.6% (book) |
+    | BIN_TRADE (757 k) | 100% (`E`, `T`) | read as ms (assumed); about 8% on a 10 ms grid | `E ≥ T` in every record |
+    | BIN quotes (2.19 M) | no `E`/`T` field (only these were checked) | — | receive time only |
+    | CB ticker (74.8 k) | 100% (`time`) | 6 fractional digits, counted without parsing the timestamp | — |
+    | POLYBOLT (2 × 7,142) | 100% (`ts`, payload `timestamp`) | 100% whole seconds | these venue timestamps do not resolve sub-second event times; no cause asserted |
+    | PM text frames | 824 payloads unparseable as JSON | — | not shown to be event-free |
+
+    These are sampled encoding observations, not API guarantees.
 - **T1 observed delay `d = t − venue_time`.** An observed difference of two clocks, not a latency.
   - Reported: n, quantiles with the count in each tail, share below zero.
   - PM per event type, per event and per message. BIN_TRADE `t − E` and `E − T`. CB `t − time`. PolyBolt `t − ts`
@@ -83,39 +85,93 @@ A null interval does not invalidate timing, and a significant one does not valid
   observed in full within eligible time for every feed it uses, inside one segment and one connection epoch, with no
   join across boundaries.
 - **Missing comparisons** are excluded and counted, never treated as "no move".
+- **Under a scenario** (section B), support is checked on the ORIGINAL observations the shifted comparison needs.
+  - A comparison window that maps to original times crossing a segment end, an epoch boundary or a loss is
+    unsupported. It is excluded and counted; it never contributes a "no move".
 
 ## B. Scenario sensitivity (declared now; scenarios, not bounds)
 
-**Model.** Feed F's event happened at `τ_F = m − L_F(t)` in receive terms, with `L_F` unknown. In venue terms it
-happened at `v_F + O_F`, with `O_F` unknown.
+**Clock basis, declared per statistic before it is run.**
+- A statistic is either receive-time or venue-time, never both.
+- **Receive-time statistics**, including the worked example, use monotonic `m` only. The local wall-clock error ε does
+  not enter them.
+- **Venue-time statistics** use venue timestamps. ε applies only where they are mapped to local wall time (part 1's
+  t − m mapping).
 
-**Joint scenario grid, every combination evaluated:**
+**Transformations (frozen):**
 
-| Parameter | Values | Note |
+| Kind | Reference | Shifted feed | Formula |
+|---|---|---|---|
+| receive-time | X (anchor feed; PM in the worked example) | Y (the comparison feed; BIN_TRADE) | `m'_Y = m_Y − Δ − κ·burst_Y(m_Y)`; `m'_X = m_X` |
+| venue-time | — | each venue-timed feed F | `v'_F = v_F + O_F`; ε shifts every wall-mapped local time alike |
+
+- **Sign of Δ.** Δ > 0 means Y's path is Δ slower than X's, so Y's events happened earlier than they were received.
+- **κ** applies to Y only, in Y's burst seconds.
+- **The common-translation check.** Shifting X and Y by the same constant leaves S unchanged and is reported as a
+  check. It is not generalised to time-varying shifts.
+
+**Burst predicate (frozen; computed once on unshifted data, before any perturbation).**
+- Bins are seconds of monotonic time: `floor(m / 1e9)`.
+- A second of feed Y is a burst when its message count is ≥ 20 and ≥ 3 × the median per-second count of the same feed
+  in the same UTC hour.
+- For a venue-timed Y, a second is also a burst when the within-second spread of `d` (p99 − p50, at least 10 messages)
+  is ≥ 3 × the hour's median spread.
+- These thresholds are fixed now and never calibrated on the confirmation dates.
+- A constant venue offset changes neither condition.
+
+**Joint scenario grid, every combination evaluated (illustrative defaults):**
+
+| Parameter | Values | Applies to |
 |---|---|---|
-| shared local clock error ε | {−B_ref, 0, +B_ref}, by time | matters only when receive and venue time are mixed; receive-time-only cross-feed statistics are invariant to it (shown as a check) |
-| constant differential latency Δ (feed Y relative to X) | {−500, −250, −100, −50, −25, 0, +25, +50, +100, +250, +500} ms | assumed range |
-| burst-time extra latency κ on one feed during flagged bursts | {0, +100, +250} ms | time-varying; assumed |
-| venue clock offset O_F per venue-timed feed in the statistic | {−250, −100, 0, +100, +250} ms, jointly across feeds | assumed range |
+| ε | {−B_ref, 0, +B_ref}, by time | venue-time statistics only |
+| Δ | {−500, −250, −100, −50, −25, 0, +25, +50, +100, +250, +500} ms | receive-time statistics |
+| κ | {0, +100, +250} ms | receive-time statistics |
+| O_F per venue-timed feed | {−250, −100, 0, +100, +250} ms, jointly across feeds | venue-time statistics |
 
-**Output:** the full table of S over the grid; its range; and the scenarios where its sign differs from the
-Δ = κ = O = 0 baseline.
-- **STABLE within the declared scenarios** = the same sign at every tested grid point. Otherwise SENSITIVE.
-- A finite grid gives "scenarios tested", not a worst case. Non-monotone statistics can change between grid points.
-- Every result says "conditional on the declared ranges".
+- A study freezes its own grid (these defaults or a declared replacement) and its clock basis before inference.
+- Stability inside ±500 ms does not cover seconds-long delays. Such stress scenarios (e.g. Δ = ±2 s, ±5 s) are added
+  where a study's horizons reach that far, and no finite grid is called a bound.
 
-## C. Inference
+**Cohort.**
+- The main comparison uses the anchors eligible under EVERY grid scenario (the intersection), with its size and the
+  exclusions per reason reported.
+- Scenario-specific cohorts are optional, with their own denominators, and are labelled "changed cohort".
 
-- **Cluster:** the 15-minute window, with both PM legs and every other feed's data inside the window resampled
-  together. A day-block bootstrap is reported alongside for dependence across windows.
-- **Hourly results** are descriptive only (about four windows an hour).
-- **Inference** runs on a preselected pooled sample.
-- **Horizons:** all eight are reported. A confirmatory claim names one primary horizon in advance, or uses Holm's
-  correction across the eight.
+**Output:**
+- the full table of S over the grid, its range, and the scenarios where its sign differs from the
+  Δ = κ = O = ε = 0 baseline;
+- **STABLE within the declared scenarios** = the same sign at every tested grid point. Otherwise SENSITIVE;
+- a finite grid gives "scenarios tested", not a worst case, because non-monotone statistics can change between grid
+  points;
+- every result says "conditional on the declared ranges";
+- identical pinned configuration and inputs must give an identical scenario table and eligibility counts.
+
+## C. Inference (pre-registered)
+
+- **Horizons:** H = [25, 50, 100, 250, 500, 1000, 2000, 5000] ms, all reported.
+- **Test family:**
+  - the eight two-sided tests of S(h) = 0, with Holm's correction at α = 0.05;
+  - interval: percentile bootstrap over window clusters, 2,000 replicates, seed 20261015.
+- **Estimator:**
+  - each window's numerator and denominator are computed on the original data, with the original neighbours (no
+    comparison crosses a window, segment or epoch boundary);
+  - the bootstrap then resamples whole windows (both PM legs and every feed together) and recomputes the ratio
+    Σ numerator / Σ denominator;
+  - no event streams are spliced, so no artificial neighbours arise.
+- **Day bootstrap:** resamples whole days and is reported alongside. With five days it does NOT establish
+  dependence-robust coverage, and it is labelled so.
+- **Hourly results** are descriptive only.
 - **Data roles:**
   - the inspected sample (2026-10-14 13–15 UTC) is demonstration only;
-  - the confirmation sample is the first five complete weekday UTC days after this design is approved, untouched
-    until the demonstration is frozen.
+  - the confirmation dates are the UTC calendar days 2026-10-19, 20, 21, 22 and 23 (Mon–Fri), named now, before
+    capture;
+  - an incomplete date stays in the accounting with its missing exposure, and no date is replaced;
+  - five days support descriptive estimates and window-cluster inference conditional on independent windows, not a
+    confirmatory claim. Such a claim needs a longer, prospectively chosen sample.
+- **Every run records:** the dates, the literal horizons, the test rule, the bootstrap method, the replicate count
+  and the seed.
+- **Where the confirmation run executes** is the operator's decision. Heavy jobs do not run on the workstation without
+  the operator's OK.
 
 ## Worked example (demonstration; frozen now)
 
@@ -134,7 +190,11 @@ happened at `v_F + O_F`, with `O_F` unknown.
   supported.
   - The second term is the time-reversed control.
   - The denominator and exclusions are reported.
-- **Ties:** a BIN_TRADE move with exactly the same `m` as τ counts in the lookback only if its ordinal is lower.
+- **Ties (symmetric):** an anchor with a same-direction BIN_TRADE move at exactly its (shifted) `m` is ambiguous.
+  - It is excluded and counted in the primary estimate.
+  - As a sensitivity, both allocations (tie → lookback, tie → lookahead) are reported with the same denominator, and
+    neither is called the physical order.
+  - Admission ordinals never order events of different feeds.
 - **Labelled:** "descriptive association on the inspected sample; not confirmatory, not causal price discovery".
 
 ## Deliverables
@@ -150,10 +210,13 @@ happened at `v_F + O_F`, with `O_F` unknown.
   - timestamp ties and quantization (whole-second values flagged);
   - a burst mask unchanged under a constant +200 ms offset;
   - an outage between two healthy heartbeats, made ineligible by its raw lifecycle records;
-  - a clock step, and an hour without a clock record.
+  - a clock step, and an hour without a clock record;
+  - (R1) a shifted comparison crossing a segment end or a loss: unsupported, never a zero-move; identical config and
+    inputs giving an identical scenario table and counts;
+  - (R2) swapping only the admission ordinals of equal-`m` cross-feed events leaves the tie-excluded estimate
+    unchanged;
+  - (R3) an incomplete preselected day kept with missing exposure; resampling creating no comparison across window
+    boundaries; the run record carrying dates, horizons, test rule, bootstrap method, replicates and seed.
 
-## Questions for Astra (QMS #114r1)
-- (a) Do T1–T7 close as written?
-- (b) Are the declared ranges in B reasonable defaults, or should B take no defaults and require each study to declare
-  its own?
-- (c) Is the confirmation sample (five weekdays after approval) adequate, or should it be pinned differently?
+## Questions for Astra (QMS #114r2)
+- (a) Do R1–R3 close as written?

@@ -1,0 +1,99 @@
+{
+  "dispatch": "QMS #114r1",
+  "model": "gpt-6-astra",
+  "verdict": "REVISE",
+  "scope": "DESIGN_TIMING.md and recorded T0 inventory only; no data runs, repository edits or AWS access.",
+  "reviewed_files": [
+    {
+      "path": "recorder_v4/quality/DESIGN_TIMING.md",
+      "sha256": "a86bfebe02de5de4034d6bcf4a9cb6a6d609124ba20b401c79da0b7fb53ffeca"
+    },
+    {
+      "path": "recorder_v4/quality/time_inventory.py",
+      "sha256": "647d498a96feb542172face4ce8703f0d5fa1a74fd7c9c88b4d14ef931f09943"
+    },
+    {
+      "path": "recorder_v4/quality/results/time_inventory_20261014_13-15.txt",
+      "sha256": "f136de6276e3edbaa024094d106d92f4ea5140ceb142fc03f027290d8cfcc7f2"
+    }
+  ],
+  "required_changes": [
+    {
+      "id": "R1",
+      "blocking": true,
+      "contracts": [
+        "T3",
+        "T5"
+      ],
+      "location": "DESIGN_TIMING.md: Masks and B. Scenario sensitivity",
+      "requirement": "Freeze the per-feed time transformation, burst predicate and reference/sign conventions; check full support under every scenario and use a common eligible cohort for the main sensitivity comparison.",
+      "details": [
+        "Specify the clock basis for each statistic, the wall-to-monotonic mapping when venue times are used, which parameters apply, the feed receiving kappa, and the sign/reference of Delta. Define how venue offsets and receive-delay scenarios relate rather than implicitly applying two competing event-time models.",
+        "Define burst bin origin, thresholds, minimum counts and any calibration sample before the confirmation sample is inspected; freeze flags before perturbations.",
+        "For each scenario, test the required original observations against the original segment/epoch/loss masks. Main grid comparisons use the intersection of eligible PM anchors across scenarios; report its size and exclusions. Optional scenario-specific cohorts require separate denominators and an explicit changed-cohort label.",
+        "Keep receive-time-only statistics on monotonic time, independent of local wall-clock epsilon. Test constant common-translation invariance; do not generalize it to arbitrary time-varying transformations."
+      ],
+      "acceptance_fixtures": [
+        "A shifted comparison that crosses a segment end or loss boundary is unsupported and cannot contribute a zero-move observation.",
+        "Burst flags remain unchanged by a constant venue offset.",
+        "The identical pinned configuration and event inputs give the identical scenario table and eligibility counts."
+      ]
+    },
+    {
+      "id": "R2",
+      "blocking": true,
+      "contracts": [
+        "T7"
+      ],
+      "location": "DESIGN_TIMING.md: Worked example / Ties",
+      "requirement": "Treat equal-monotonic-time cross-feed moves symmetrically: exclude/count ambiguous comparisons or report both tie allocations; ordinal admission order must not manufacture a physical lead.",
+      "failing_input": "One same-direction BIN move tied in m with a PM anchor, with otherwise empty lookback/lookahead. Lower BIN ordinal contributes +1; higher BIN ordinal contributes 0 under the current rule.",
+      "acceptance_fixtures": [
+        "Swapping only the admission ordinals of equal-m cross-feed events does not change the tie-excluded estimate.",
+        "If tie-allocation scenarios are used, both directions are reported with the same denominator and neither is labelled the identified physical order."
+      ]
+    },
+    {
+      "id": "R3",
+      "blocking": true,
+      "contracts": [
+        "T6"
+      ],
+      "location": "DESIGN_TIMING.md: C. Inference",
+      "requirement": "Restore the literal eight-horizon list, pin calendar dates and the primary test before inspection, retain incomplete dates as missing exposure, and qualify inference from only five day clusters.",
+      "details": [
+        "Freeze H = [25,50,100,250,500,1000,2000,5000] ms and either one primary horizon or the declared eight-test Holm family, including the test/null and interval procedure.",
+        "Name exact UTC calendar dates before looking at their outcome statistics; do not replace incomplete or unfavorable dates with later complete captures.",
+        "Five days may support descriptive estimates and explicitly conditional window-cluster inference. Do not present a five-cluster day bootstrap as established dependence-robust confirmatory coverage; label the limitation or prospectively choose a longer sample justified by precision/dependence assumptions.",
+        "Compute per-window numerator and denominator contributions using original neighboring context before bootstrapping. Resample window contributions jointly across feeds/legs and whole days for the day bootstrap; do not splice event streams into artificial neighbors."
+      ],
+      "acceptance_fixtures": [
+        "An incomplete preselected day remains in the accounting with missing exposure.",
+        "Resampling does not create comparisons across artificial window boundaries.",
+        "A run records the selected dates, literal horizons, primary/multiple-test rule, bootstrap method, replicate count and seed."
+      ]
+    }
+  ],
+  "non_blocking_corrections": [
+    {
+      "id": "N1",
+      "location": "T0 sample table",
+      "requirement": "Label the 824 payloads as unparseable/text, not established non-events; qualify chunk-local tie counts, E/T-only quote checks, unparsed CB fractional digits and assumed millisecond units."
+    },
+    {
+      "id": "N2",
+      "location": "T0 PolyBolt row",
+      "old": "not usable below 1 s; no cause asserted",
+      "new": "these venue timestamps do not resolve sub-second event times; no cause asserted"
+    }
+  ],
+  "closure": {
+    "T1": "closed in substance",
+    "T2": "closed",
+    "T3": "R1",
+    "T4": "closed in substance, conditional on the stated clock model",
+    "T5": "R1",
+    "T6": "R3",
+    "T7": "R2"
+  }
+}
