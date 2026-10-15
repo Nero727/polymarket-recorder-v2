@@ -13,8 +13,9 @@ sess=$(ls -1dt $RAW/session_* 2>/dev/null | head -1)
 sid=$(basename "$sess"); mkdir -p "$OUT/$sid"
 dest="$OUT/$sid/timing_$hour.json"
 [ -e "$dest" ] && { echo "$(date -u +%FT%TZ) $hour already done"; exit 0; }
-sudo -n systemd-run --quiet --scope --uid=ubuntu -p MemoryMax=300M -p CPUQuota=50% \
-  nice -n 19 ionice -c3 /usr/bin/python3 -I $Q/timing.py "$sess" "$hour" "$dest"
+sudo -n systemd-run --quiet --scope -p MemoryMax=300M -p CPUQuota=50% \
+  sudo -n -u ubuntu nice -n 19 ionice -c3 /usr/bin/python3 -I $Q/timing.py "$sess" "$hour" "$dest"
+# (sudo -u loads ubuntu's groups, incl. rv4capture, which grants read access to the raw tree; --uid would not)
 rc=$?
 echo "$(date -u +%FT%TZ) $sid $hour exit $rc"
 rclone copy "$OUT" "drive:Recorder v4 quality/timing" --immutable --include "*.json" --stats-one-line -q \

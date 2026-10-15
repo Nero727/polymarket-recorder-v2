@@ -333,15 +333,18 @@ def chrony(p: dict, e: dict) -> dict:
 def run(view: str, hour: str, out_json: str) -> dict:
     t0 = time.time()
     sd = Path(view)
-    sm = json.load(open(sd / "session_manifest.json", encoding="utf-8"))
+    try:                                         # on the recorder box the session manifest is readable by its owner only
+        session = json.load(open(sd / "session_manifest.json", encoding="utf-8")).get("raw_session")
+    except (PermissionError, FileNotFoundError):
+        session = sd.name[len("session_"):] if sd.name.startswith("session_") else None
     files, bad = [], []
     H = Hour(hour)
     mans = []
-    for st in STREAMS:
-        for mp in sorted(glob.glob(str(sd / f"{st}_*_{hour}_*.manifest.json"))):
-            if ".failed." in mp or ".recovered." in mp:
-                continue
-            mans.append(json.load(open(mp, encoding="utf-8")))
+    names = os.listdir(sd)                       # raises when the directory is unreadable (glob would return nothing)
+    for n in sorted(names):
+        mm = re.match(r"^([a-z]+)_.+_(\d{10})_\d{3}\.manifest\.json$", n)
+        if mm and mm.group(1) in STREAMS and mm.group(2) == hour and ".failed." not in n and ".recovered." not in n:
+            mans.append(json.load(open(sd / n, encoding="utf-8")))
     for m in sorted(mans, key=lambda x: (x["stream"], x["first_ordinal"])):
         h = hashlib.sha256()
         dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
@@ -363,7 +366,7 @@ def run(view: str, hour: str, out_json: str) -> dict:
             bad.append(m["gz"])
         files.append({"gz": m["gz"], "gz_sha256": m["gz_sha256"], "lines": n})
     res = {"tool": "timing.py", "design": "DESIGN_TIMING.md section A (QMS #114r2)",
-           "tool_sha256": sg.sha(Path(__file__)), "session": sm.get("raw_session"),
+           "tool_sha256": sg.sha(Path(__file__)), "session": session,
            "status": "FAILED" if bad else ("OK" if files else "NO_INPUT"), "failed_files": bad, "files": files,
            **H.result(), "runtime_s": round(time.time() - t0, 1)}
     tmp = Path(out_json + ".tmp")
