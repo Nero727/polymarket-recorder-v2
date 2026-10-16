@@ -97,6 +97,6 @@ Results go to Drive "Recorder v4 quality/restore" as today; a failure is reporte
   never runs 00:00-02:59 UTC (sync, seals, stage 3) and needs >= 6.5 GB free; the monthly restore labels a
   namespace-only result `partial` (restore_test.py `scope_coverage`).
 - **Own additions:** the chain check records each source's `capture` span inside its receive interval (additive,
-  outcomes unchanged) after its first window scored the backup as missing 906/906 while the backup had started 23
+  outcomes unchanged) after its first window scored the backup as missing 906/906 while the backup had started 26
   minutes into that window's receive interval; its coverage labels show it.  The daily chrony extract is a root cron
   file running `health_chrony.sh` (only the time and the chrony CSV of each health line).
