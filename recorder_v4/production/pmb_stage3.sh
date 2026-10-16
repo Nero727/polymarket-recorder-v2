@@ -4,7 +4,8 @@
 #  2. the supervised remote rebuild of one reference pair from Drive alone (the supervisor outside the cap; the worker
 #     as ubuntu with rclone in its own scope, 250 MB, half a core; QMS #125 S3-R1);
 #  3. the prune as the capture user (the files are its), with --delete ONLY when $S/ENABLE_DELETION exists (enabled by
-#     hand after the gates in the design pass; until then a dry run that lists what it would delete);
+#     hand after the gates in the design pass; until then a dry run that lists what it would delete); a chunk is deleted
+#     only when its day's seal (/var/lib/rv4_seal/second, written by the sync) is on Drive md5-equal (QMS #128 R2);
 #  4. results and a copy of the ledger to Drive "Recorder v4 quality/pmb_stage3".
 # cron (ubuntu): 15 2 * * * /home/ubuntu/rv4_quality/pmb_stage3.sh >> /home/ubuntu/rv4_quality/pmb_stage3.log 2>&1
 set -u -o pipefail
@@ -33,7 +34,7 @@ DEL=""; [ -e $S/ENABLE_DELETION ] && DEL="--delete --enable-flag $RUN/enable"
 echo "  deletion $([ -n "$DEL" ] && echo ENABLED || echo 'disabled (dry run)')"
 scope sudo -n -u rv4capture nice -n 19 ionice -c3 /usr/bin/python3 -I $P prune $NS \
   --drive-md5-second "$RUN/second.md5" --drive-md5-dev "$RUN/dev.md5" --rebuild-result "$RUN/rebuild/this_run.json" \
-  --ledger $LEDGER $DEL
+  --ledger $LEDGER --seals /var/lib/rv4_seal/second $DEL
 rc=$?
 echo "  prune exit $rc"
 rclone copy $S/results "$QD/results" --immutable -q || echo "  results upload failed (next run retries)"

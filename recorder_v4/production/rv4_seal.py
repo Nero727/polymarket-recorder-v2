@@ -9,7 +9,8 @@ prune keeps 24 h after finalisation).  For every session with chunks in the day 
 and checks; any failed check makes the session (and the seal) `incomplete`, with its reasons, and nothing relies on
 an incomplete seal:
   - every manifest is readable, complete and its gz is present (sizes as recorded);
-  - no open .part and no .failed / .recovered artefact of the session belongs to an hour of the day;
+  - no open .part, no .failed / .recovered artefact and no other unrecognised file of the session belongs to an hour
+    of the day (QMS #128 R1: such evidence keeps the session in the seal as incomplete, even with no valid chunk);
   - each stream's parts within each hour are 1..k without gaps;
   - the day's ordinals are covered by the manifests: sum(raw_lines) == last - first + 1 (ordinals are global, so
     streams interleave); within a stream the chunks' ordinal ranges do not overlap;
@@ -19,13 +20,13 @@ an incomplete seal:
   - end: when a closed session's last chunk is in the day, last equals its final `ordinal`; otherwise the day's last
     ordinal is checked by the next seal's adjacency (a lost tail ordinal is invisible inside its own day).
 Output: SEAL_DIR/<namespace>/<day>.json written once (temporary file, fsync, hard link); status complete, incomplete
-(with reasons) or empty (no session has a chunk in the day).
+(with reasons) or empty (no file of any session belongs to the day).
 
 Usage: rv4_seal.py RAW_ROOT NAMESPACE SEAL_DIR (--day YYYYMMDD | --catch-up)
-  --catch-up (the nightly sync, before its local cleanup): every UTC day after the newest existing seal through
-  yesterday, oldest first (each day's adjacency reads the previous seal), at most CATCH_UP_DAYS; yesterday only when no
-  seal exists yet.  Exit 0 when every one of those days has its seal file afterwards (complete, incomplete or empty),
-  1 otherwise.
+  --catch-up (the nightly sync, before its local cleanup; QMS #128 R2): every UTC day up to yesterday that still has a
+  file on the box and no seal yet -- holes and older days included -- oldest first, at most CATCH_UP_DAYS per run (the
+  rest follows on the next run; the sync deletes only chunks whose day has a published seal).  Exit 0 when every one
+  of those days has its seal file afterwards (complete, incomplete or empty), 1 otherwise.
 """
 from __future__ import annotations
 
@@ -38,7 +39,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-CATCH_UP_DAYS = 7
+CATCH_UP_DAYS = 14
+DAY_FILE_RE = re.compile(r"^[a-z]+_.+_(?P<hour>\d{10})_\d{3}\.")      # any file of a chunk's hour (artefacts too)
 CHUNK_RE = re.compile(r"^(?P<stream>[a-z]+)_(?P<session>.+)_(?P<hour>\d{10})_(?P<part>\d{3})\.(?P<kind>jsonl\.gz|manifest\.json|jsonl\.part)$")
 
 
@@ -52,13 +54,19 @@ def load(p: Path):
 def seal_session(sd: Path, day: str, prev: dict | None) -> dict:
     sid = sd.name[len("session_"):]
     names = sorted(os.listdir(sd))
-    reasons, chunks = [], []
+    reasons, chunks, evidence = [], [], False
     for n in names:
         if (".failed." in n or ".recovered." in n) and f"_{day}" in n:
             reasons.append(f"failure or recovery artefact {n}")
+            evidence = True
         m = CHUNK_RE.match(n)
         if not m or not m.group("hour").startswith(day):
+            f = DAY_FILE_RE.match(n)
+            if f and f.group("hour").startswith(day) and ".ref." not in n and not (".failed." in n or ".recovered." in n):
+                reasons.append(f"unrecognised file of the day {n}")      # e.g. a publish leftover (.tmp, orphan)
+                evidence = True
             continue
+        evidence = True
         if m.group("kind") == "jsonl.part":
             reasons.append(f"open chunk {n}")
         elif m.group("kind") == "manifest.json":
@@ -74,8 +82,9 @@ def seal_session(sd: Path, day: str, prev: dict | None) -> dict:
         elif m.group("kind") == "jsonl.gz" and (m.group(0)[:-len("jsonl.gz")] + "manifest.json") not in names:
             reasons.append(f"chunk without manifest {n}")
     out = {"session": sid, "chunks": sorted(chunks, key=lambda c: c["first_ordinal"] or 0)}
-    if not chunks:
-        return {**out, "status": "empty"}
+    if not chunks:                                            # QMS #128 R1: evidence never vanishes as "empty"
+        return {**out, "status": "incomplete", "reasons": reasons or ["no valid chunk"]} if evidence else \
+            {**out, "status": "empty"}
     by = {}
     for c in chunks:
         by.setdefault((c["stream"], c["hour"]), []).append(c["part"])
@@ -150,13 +159,19 @@ def seal(raw: str, ns: str, day: str, seal_dir: str) -> dict:
     return {**res, "path": str(p)}
 
 
-def catch_up_days(seal_ns_dir: Path, now: float) -> list:
-    yesterday = datetime.fromtimestamp(now, timezone.utc).date() - timedelta(days=1)
-    names = os.listdir(seal_ns_dir) if seal_ns_dir.is_dir() else []
-    have = sorted(n[:-5] for n in names if re.fullmatch(r"\d{8}\.json", n))
-    start = datetime.strptime(have[-1], "%Y%m%d").date() + timedelta(days=1) if have else yesterday
-    start = max(start, yesterday - timedelta(days=CATCH_UP_DAYS - 1))
-    return [(start + timedelta(days=i)).strftime("%Y%m%d") for i in range((yesterday - start).days + 1)]
+def catch_up_days(raw_ns_dir: Path, seal_ns_dir: Path, now: float) -> list:
+    """Every day up to yesterday with a file of some session on the box and no seal yet, oldest first, at most
+    CATCH_UP_DAYS (QMS #128 R2: holes and older days included, nothing discarded)."""
+    yesterday = (datetime.fromtimestamp(now, timezone.utc).date() - timedelta(days=1)).strftime("%Y%m%d")
+    sealed = set(os.listdir(seal_ns_dir)) if seal_ns_dir.is_dir() else set()
+    days = set()
+    for sd in (raw_ns_dir.iterdir() if raw_ns_dir.is_dir() else []):
+        if sd.name.startswith("session_") and sd.is_dir():
+            for n in os.listdir(sd):
+                f = DAY_FILE_RE.match(n)
+                if f:
+                    days.add(f.group("hour")[:8])
+    return sorted(d for d in days if d <= yesterday and f"{d}.json" not in sealed)[:CATCH_UP_DAYS]
 
 
 if __name__ == "__main__":
@@ -169,7 +184,8 @@ if __name__ == "__main__":
     g.add_argument("--day")
     g.add_argument("--catch-up", action="store_true")
     a = ap.parse_args()
-    days = [a.day] if a.day else catch_up_days(Path(a.seal_dir) / a.ns, time.time())
+    (Path(a.seal_dir) / a.ns).mkdir(parents=True, exist_ok=True)       # the sync uploads this directory
+    days = [a.day] if a.day else catch_up_days(Path(a.raw) / a.ns, Path(a.seal_dir) / a.ns, time.time())
     ok = True
     for d in days:
         try:

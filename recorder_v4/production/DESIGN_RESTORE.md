@@ -67,16 +67,30 @@ Do R1–R6 close? Approve this revision for building?
 ## 5. Implementation notes (built for code review; where the build interprets or departs from sections 1-4)
 - **Scratch budget 400 MB, not 1 GB.** Chunks are at most ~28 MB and a reference pair's witnesses ~80 MB (three, measured
   on the box); free space is ~11 GB against the aux guard's 6 GB.  Admission at RESERVE_B + HEADROOM_B + 400 MB = 6.9 GB,
-  kill below 6.5 GB, so a restore never takes the box below the aux guard.  Deadline TOTAL_MAX_S = 5 h.
+  kill below 6.5 GB (polled every 2 s: a detection margin, not an absolute guarantee).  Deadline TOTAL_MAX_S = 5 h.
 - **Boundaries.** A closed session that began before the first seal (b24e1484) has no previous seal and does not start
-  at ordinal 1: its day start is labelled `closed_session_anchor`, and a day pass with such a label counts only together
-  with that session's closed-session restore (the result lists them in `closed_session_dependencies`).  An open session
-  without the next day's seal is aborted before any chunk download (its end boundary needs that seal); so the 2026-10-15
-  day restore runs after the 2026-10-17 00:35 sync.  A lost tail ordinal of a day cannot be seen inside that day; the
-  next seal's adjacency catches it.
-- **Seal statuses** complete / incomplete / `empty` (a namespace with no session in the day; the day restore accepts it).
-  The sync seals every unsealed past day (catch-up, at most 7) before its local cleanup; if sealing or the seal upload
-  fails, that namespace's cleanup is skipped for the run.
+  at ordinal 1: its day start is labelled `closed_session_anchor`.  QMS #128 R3: such a day is `pass` only when the
+  results directory holds a supervised session-scope pass of that session whose verified ordinals are exactly 1..N with
+  N >= the day's last ordinal (named in `dependency_evidence`); otherwise the result is `pending_dependency` (not a
+  pass, exit 2).  An open session without the next day's seal is aborted before any chunk download (its end boundary
+  needs that seal).  A lost tail ordinal of a day cannot be seen inside that day; the next seal's adjacency catches it.
+- **Day scope per namespace.** `day:<YYYYMMDD>/<ns>` restores one namespace's sealed day (same rules).
+- **Seal statuses** complete / incomplete / `empty`.  QMS #128 R1: `empty` only when no file of any session belongs to
+  the day; any day evidence (an open part, a failed/recovered artefact, an unreadable or incomplete manifest, a gz
+  without manifest, an unrecognised leftover such as a .tmp) keeps its session in the seal as `incomplete` with the
+  reasons, even when no valid chunk remains.  The day restore accepts complete and empty seals only.
+- **Seal gate on every deletion (QMS #128 R2).** Catch-up seals every day up to yesterday that still has a file on the
+  box and no seal yet -- holes and older days included -- oldest first, at most 14 per run (the rest the next run).
+  The sync deletes a chunk pair only when its day's seal is on Drive md5-equal to the local seal (checked per pair in
+  the cleanup loop); a failed seal or seal upload keeps that day's chunks and the sync still completes.  The backup
+  prune (pmb_stage3.py) applies the same gate as its condition (5), also to fallback chunks and the canary, with the
+  seals in /var/lib/rv4_seal/<ns> (readable by the capture user); without --seals it deletes nothing.
+- **2026-10-15 cannot get a complete dev seal.** The 2026-10-16 00:35 sync (before this build) deleted pm parts
+  001-004 of hour 2026101500 of session b24e1484, as it does every night for chunks 24 h after they are final.  Its dev
+  seal will therefore be `incomplete`.  Revised gate (2) of section 4: the closed-session restore of b24e1484 (anchored
+  by its final manifest, covering all its days) plus the restore of `day:20261015/second` (every compacted backup chunk
+  of that day, with its dev witnesses fetched from Drive; the second namespace's 2026-10-15 chunks are all still on the
+  box until the first sync with this build).
 - **Scope of the day check.** Unsealed chunks of the day are looked for in the sealed sessions' Drive directories; a
   session absent from the seal altogether is not discovered by the restore (the seal reads every local session
   directory).

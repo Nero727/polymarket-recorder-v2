@@ -6,14 +6,16 @@ Scopes
                              snapshot holding final_sink_status): state closed, no declared loss or failure, closed
                              accounting, exactly chunks_finalised chunks (less this session's recoveries of other
                              sessions), every stream's restored lines == written, every ordinal 1..ordinal exactly once.
-  day:<YYYYMMDD>             one sealed UTC day of every session of both namespaces, anchored by the complete day seals
+  day:<YYYYMMDD>[/<ns>]      one sealed UTC day of every session of both namespaces (or of one), anchored by the day seals
                              (rv4_seal.py, Drive <ns>/seal/<day>.json): exactly the sealed chunks, each equal to its
                              sealed identity, no other chunk of the day on Drive in a sealed session, per-stream lines as
                              sealed, every ordinal of each session's day range exactly once, and each session's
                              boundaries:
                                start  ordinal 1, or the previous seal's last + 1; a closed session that began before
-                                      the first seal is marked closed_session_anchor -- it counts only together with
-                                      its session-scope restore (listed in closed_session_dependencies);
+                                      the first seal is marked closed_session_anchor, and the day passes only when the
+                                      results directory holds a supervised session-scope pass of that session covering
+                                      ordinals 1..(at least) its last ordinal of the day; otherwise the result is
+                                      pending_dependency (QMS #128 R3);
                                end    the session's final ordinal (it ended in the day), or the next seal's first - 1;
                                       without the next seal the run is aborted before any download.
   chunk:<ns>/<session dir>/<pmb gz>   one backup chunk from its reference pair, against its sealed identity (the
@@ -32,12 +34,13 @@ scratch removed only then; admitted at free >= RESERVE_B + HEADROOM_B + SCRATCH_
 HEADROOM_B, above SCRATCH_MAX_B in scratch, or after TOTAL_MAX_S).  Every download is admitted against SCRATCH_MAX_B with
 its Drive sizes (plus 1 MiB) and carries the same hard --max-transfer; a file leaves the scratch as soon as no remaining
 check needs it.
-Result: pass (the whole expected scope verified), failed (a content check failed; the failures are listed) or aborted
-(not verified: transfer, budget, missing neighbour seal, tool error).  Only pass is a pass.
+Result: pass (the whole expected scope verified), failed (a content check failed; the failures are listed), aborted
+(not verified: transfer, budget, missing neighbour seal, tool error) or pending_dependency (verified, but a required
+closed-session restore has not passed).  Only pass is a pass; only pass exits 0.
 
 Usage:
   restore_test.py supervise SCOPE OUT_DIR [--remote R]   (ubuntu, outside the cap; last output line = the result file)
-  restore_test.py worker SCOPE --scratch D --result F --invocation I [--remote R]   (the capped worker)
+  restore_test.py worker SCOPE --scratch D --result F --invocation I [--remote R] [--results-dir OUT_DIR]
 """
 from __future__ import annotations
 
@@ -71,7 +74,7 @@ STREAMS = {"dev": {"book", "ctrl", "meta", "outcome", "pm", "ref", "spot"}, "sec
 NS_ORDER = {"dev": 0, "second": 1}
 ID_FIELDS = ("stream", "hour", "part", "gz", "gz_bytes", "gz_sha256", "raw_sha256", "raw_lines", "first_ordinal",
              "last_ordinal")
-RESULTS = ("pass", "failed", "aborted")
+RESULTS = ("pass", "failed", "aborted", "pending_dependency")
 
 
 class Fail(Exception):
@@ -86,13 +89,15 @@ def parse_scope(scope: str) -> tuple:
     kind, _, arg = scope.partition(":")
     if kind == "session" and re.fullmatch(r"(dev|second)/[0-9]+_[0-9a-f]+", arg):
         return ("session",) + tuple(arg.split("/"))
-    if kind == "day" and re.fullmatch(r"\d{8}", arg):
-        return ("day", arg)
+    m = re.fullmatch(r"(\d{8})(?:/(dev|second))?", arg) if kind == "day" else None
+    if m:
+        return ("day", m.group(1), m.group(2))
     if kind == "chunk":
         m = re.fullmatch(r"(dev|second)/(session_[0-9]+_[0-9a-f]+)/(pmb_[^/]+\.jsonl\.gz)", arg)
         if m:
             return ("chunk",) + m.groups()
-    raise ValueError(f"scope {scope!r}: expected session:<ns>/<id>, day:<YYYYMMDD> or chunk:<ns>/<session dir>/<pmb gz>")
+    raise ValueError(f"scope {scope!r}: expected session:<ns>/<id>, day:<YYYYMMDD>[/<ns>] or "
+                     "chunk:<ns>/<session dir>/<pmb gz>")
 
 
 def scope_tag(scope: str) -> str:
@@ -419,10 +424,10 @@ class Run:
         self.bitmaps[(ns, sid)] = Bitmap(1, n)
         self.expect_streams[(ns, sid)] = dict(written)
 
-    def plan_day(self, day: str) -> None:
+    def plan_day(self, day: str, only_ns: Optional[str] = None) -> None:
         prev_day, next_day = day_shift(day, -1), day_shift(day, 1)
         seals = {}
-        for ns in ("dev", "second"):                          # all anchors and boundaries before any chunk download
+        for ns in (only_ns,) if only_ns else ("dev", "second"):   # all anchors and boundaries before any download
             lst = self.drive.listing(ns, "seal") or {}
             if f"{day}.json" not in lst:
                 raise Fail(f"no seal of {ns} {day} on Drive (unsealed)")
@@ -599,8 +604,28 @@ class Run:
                 self.fail(f"{ns}/{sid}: lines per stream {got} differ from the anchor {self.expect_streams[(ns, sid)]}")
 
 
+def dependency_pass(results_dir: Optional[Path], dep: str, last: int) -> Optional[str]:
+    """QMS #128 R3: the name of a supervised session-scope pass of `dep` (<ns>/<sid>) whose verified ordinals are
+    exactly 1..N with N >= last, or None."""
+    if results_dir is None or not results_dir.is_dir():
+        return None
+    for p in sorted(results_dir.glob(f"restore_{scope_tag('session:' + dep)}_*.json")):
+        try:
+            r = json.loads(p.read_text())
+        except (OSError, ValueError):
+            continue
+        s = (r.get("sessions") or {}).get(dep) or {}
+        rng = s.get("range") or [0, 0]
+        if (r.get("result") == "pass" and r.get("scope") == f"session:{dep}" and r.get("invocation")
+                and isinstance(r.get("supervised_at"), (int, float)) and not r.get("failures")
+                and rng[0] == 1 and s.get("ordinals_seen") == rng[1] >= last):
+            return p.name
+    return None
+
+
 def worker(scope: str, scratch: Path, result_path: Path, invocation: str, remote: str,
-           lsjson: Callable = rclone_lsjson, copy: Callable = S.rclone_copy) -> dict:
+           lsjson: Callable = rclone_lsjson, copy: Callable = S.rclone_copy,
+           results_dir: Optional[Path] = None) -> dict:
     t0 = time.time()
     res = {"tool": "restore_test.py", "tool_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
            "decoder": "pmb_ref.py", "decoder_sha256": hashlib.sha256(Path(pmb_ref.__file__).read_bytes()).hexdigest(),
@@ -616,6 +641,13 @@ def worker(scope: str, scratch: Path, result_path: Path, invocation: str, remote
         run.execute()
         run.conclude()
         res["result"] = "failed" if res["failures"] else "pass"
+        if res["result"] == "pass" and res["closed_session_dependencies"]:     # QMS #128 R3
+            ev = {d: dependency_pass(results_dir, d, res["boundaries"][d]["last"])
+                  for d in res["closed_session_dependencies"]}
+            res["dependency_evidence"] = ev
+            if not all(ev.values()):
+                res.update(result="pending_dependency",
+                           why=f"no passing session restore yet for {[d for d, e in ev.items() if not e]}")
     except Fail as e:
         res["failures"].append(str(e)[:500])
         res["result"] = "failed"
@@ -637,7 +669,7 @@ def supervise(scope: str, out_dir: str, remote: str, **kw) -> tuple[dict, Path]:
 
     def argv(inv: str, scratch: Path, wres: Path) -> list:
         return ["worker", scope, "--scratch", str(scratch), "--result", str(wres), "--invocation", inv,
-                "--remote", remote]
+                "--remote", remote, "--results-dir", str(out_dir)]
     kw.setdefault("launcher", functools.partial(S.scope_launcher, script=str(Path(__file__).resolve()),
                                                 runtime_s=TOTAL_MAX_S))
     return S.supervise(out_dir, argv, f"restore_{scope_tag(scope)}", "rv4-restore", total_max_s=TOTAL_MAX_S,
@@ -654,9 +686,11 @@ if __name__ == "__main__":
     ap.add_argument("--result")
     ap.add_argument("--invocation")
     ap.add_argument("--remote", default="drive:Recorder v4 raw")
+    ap.add_argument("--results-dir")
     a = ap.parse_args()
     if a.cmd == "worker":
-        r = worker(a.scope, Path(a.scratch), Path(a.result), a.invocation, a.remote)
+        r = worker(a.scope, Path(a.scratch), Path(a.result), a.invocation, a.remote,
+                   results_dir=Path(a.results_dir) if a.results_dir else None)
         sys.exit(0 if r["result"] == "pass" else 2)
     r, path = supervise(a.scope, a.out, a.remote)
     print(json.dumps({k: r.get(k) for k in ("invocation", "result", "why", "chunks_verified")} |

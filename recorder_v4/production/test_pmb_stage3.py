@@ -50,6 +50,12 @@ def world(tmp_path, **drive_kw):
     drive = tmp_path / "drive"
     sec = drive_listing(root, drive, "second", tmp_path / "second.md5", **drive_kw.get("second", {}))
     dev = drive_listing(root, drive, "dev", tmp_path / "dev.md5", **drive_kw.get("dev", {}))
+    seal = tmp_path / "seals" / "20261015.json"                     # the chunk's day seal, published (QMS #128 R2)
+    seal.parent.mkdir(exist_ok=True)
+    seal.write_text('{"status": "complete"}')
+    if not drive_kw.get("unsealed"):
+        with open(sec, "a") as fh:
+            fh.write(f"{md5(seal)}  seal/20261015.json\n")
     return root, src, drive, sec, dev
 
 
@@ -65,7 +71,7 @@ def rebuild_result(tmp_path, result="pass", at=NOW - 600, name="this_run"):
 def do_prune(tmp_path, root, sec, dev, rdir, delete=True, now=NOW):
     out = []
     s = S.prune(str(root / "second"), str(sec), str(dev), str(rdir), str(tmp_path / "ledger.jsonl"),
-                delete=delete, now=now, emit=out.append)
+                delete=delete, now=now, emit=out.append, seals_dir=str(tmp_path / "seals"))
     return s, [json.loads(x) for x in out]
 
 
@@ -107,17 +113,31 @@ def test_the_canary_deletes_only_the_named_chunk_and_touches_nothing_else(tmp_pa
     rel = f"{src.parent.name}/{src.name}"
     out = []
     s = S.prune(str(root / "second"), str(sec), str(dev), str(rebuild_result(tmp_path)), str(tmp_path / "ledger.jsonl"),
-                delete=True, now=NOW, emit=out.append, canary=rel.replace("_001.", "_002."))
+                delete=True, now=NOW, emit=out.append, canary=rel.replace("_001.", "_002."), seals_dir=str(tmp_path / "seals"))
     assert s["canary_found"] is False and s["deleted"] == 0 and src.exists()        # another name: nothing
     import os
     for p in src.parent.glob("*.ref.*"):
         os.utime(p, (NOW - 25 * 3600, NOW - 25 * 3600))              # a normal prune would also remove the pair now
     s = S.prune(str(root / "second"), str(sec), str(dev), str(rebuild_result(tmp_path)), str(tmp_path / "ledger.jsonl"),
-                delete=True, now=NOW, emit=out.append, canary=rel)
+                delete=True, now=NOW, emit=out.append, canary=rel, seals_dir=str(tmp_path / "seals"))
     assert s["canary_found"] is True and s["deleted"] == 1 and not src.exists()
     led = [json.loads(x)["action"] for x in (tmp_path / "ledger.jsonl").read_text().splitlines()]
     assert led == ["intent_delete", "deleted", "intent_delete", "deleted"]
     assert src.with_name(src.name.replace(".jsonl.gz", ".ref.gz")).exists()          # no reference-pair cleanup
+
+
+def test_an_unpublished_or_changed_day_seal_blocks_deletion(tmp_path):
+    root, src, drive, sec, dev = world(tmp_path / "a", unsealed=True)                 # seal not on Drive
+    s, rows = do_prune(tmp_path / "a", root, sec, dev, rebuild_result(tmp_path / "a"))
+    assert s["deleted"] == 0 and src.exists() and rows[-1]["day_sealed"] is False
+    root, src, drive, sec, dev = world(tmp_path / "b")
+    (tmp_path / "b" / "seals" / "20261015.json").write_text("{}")                    # local seal differs from Drive's
+    s, rows = do_prune(tmp_path / "b", root, sec, dev, rebuild_result(tmp_path / "b"))
+    assert s["deleted"] == 0 and src.exists()
+    out = []
+    s = S.prune(str(root / "second"), str(sec), str(dev), str(rebuild_result(tmp_path / "b", name="c")),
+                str(tmp_path / "b" / "ledger.jsonl"), delete=True, now=NOW, emit=out.append)   # no --seals at all
+    assert s["deleted"] == 0 and src.exists()
 
 
 def test_dry_run_deletes_nothing(tmp_path):
@@ -174,7 +194,10 @@ def test_a_fallback_chunk_on_drive_is_removed_after_its_retention(tmp_path):
     late = F.T0 + 37 * 3600
     sec = tmp_path / "second.md5"
     files = S.uploads(str(root / "second"), now=late)
-    sec.write_text("\n".join(f"{md5(root / 'second' / r)}  {r}" for r in files) + "\n")
+    seal = tmp_path / "seals" / "20261015.json"                     # the day seal is published (QMS #128 R2)
+    seal.parent.mkdir()
+    seal.write_text("{}")
+    sec.write_text("\n".join(f"{md5(root / 'second' / r)}  {r}" for r in files) + f"\n{md5(seal)}  seal/20261015.json\n")
     dev = drive_listing(root, tmp_path / "drive", "dev", tmp_path / "dev.md5")
     s, rows = do_prune(tmp_path, root, sec, dev, rebuild_result(tmp_path, at=late), now=late)
     assert src.exists()                                              # not yet 60 h after the chunk

@@ -99,17 +99,36 @@ def test_missing_lines_parts_gz_and_open_chunks_are_incomplete(tmp_path):
     assert any("open chunk" in x for x in R.seal(str(root), "dev", "20261015", str(root / "seal"))["sessions"]["S1"]["reasons"])
 
 
-def test_catch_up_seals_every_unsealed_day_through_yesterday_and_empty_days(tmp_path):
+def test_catch_up_seals_every_unsealed_day_with_files_holes_and_older_days_included(tmp_path):
     import calendar
     now = calendar.timegm((2026, 10, 18, 0, 40, 0))
-    assert R.catch_up_days(tmp_path / "none", now) == ["20261017"]                  # no seal yet: yesterday only
-    (tmp_path / "s" / "dev").mkdir(parents=True)
-    (tmp_path / "s" / "dev" / "20261015.json").write_text("{}")
-    assert R.catch_up_days(tmp_path / "s" / "dev", now) == ["20261016", "20261017"]
-    (tmp_path / "s" / "dev" / "20261015.json").rename(tmp_path / "s" / "dev" / "20261001.json")
-    assert len(R.catch_up_days(tmp_path / "s" / "dev", now)) == R.CATCH_UP_DAYS
+    raw, seals = tmp_path / "raw" / "dev", tmp_path / "s" / "dev"
+    assert R.catch_up_days(raw, seals, now) == []                                   # nothing on the box
+    session(tmp_path / "raw", "dev", "S1", [("pm", h, 1, 1, 1) for h in ("2026101223", "2026101500", "2026101615",
+                                                                          "2026101700", "2026101800")])
+    (raw / "session_S1" / "pm_S1_2026101400_001.failed.manifest.json").write_text("{}")   # an artefact only
+    seals.mkdir(parents=True)
+    (seals / "20261016.json").write_text("{}")
+    assert R.catch_up_days(raw, seals, now) == ["20261012", "20261014", "20261015", "20261017"]   # hole + older
+    assert R.CATCH_UP_DAYS >= 7
     (tmp_path / "raw" / "second").mkdir(parents=True)
     assert R.seal(str(tmp_path / "raw"), "second", "20261015", str(tmp_path / "seal"))["status"] == "empty"
+
+
+def test_day_evidence_without_a_valid_chunk_is_incomplete_never_empty(tmp_path):
+    for name, make in {
+        "orphan_gz": lambda sd: (sd / "pm_S1_2026101513_001.jsonl.gz").write_bytes(b"x"),
+        "open_part": lambda sd: (sd / "pm_S1_2026101513_001.jsonl.part").write_text(""),
+        "failed": lambda sd: (sd / "pm_S1_2026101513_001.failed.manifest.json").write_text("{}"),
+        "bad_manifest": lambda sd: (sd / "pm_S1_2026101513_001.manifest.json").write_text("{"),
+        "tmp_leftover": lambda sd: (sd / "pm_S1_2026101513_001.jsonl.gz.tmp").write_bytes(b"x"),
+    }.items():
+        sd = tmp_path / name / "dev" / "session_S1"
+        sd.mkdir(parents=True)
+        make(sd)
+        r = R.seal(str(tmp_path / name), "dev", "20261015", str(tmp_path / name / "seal"))
+        assert r["status"] == "incomplete" and r["sessions"]["S1"]["status"] == "incomplete", name
+        assert r["sessions"]["S1"]["reasons"], name
 
 
 def test_a_closed_session_is_anchored_by_its_final_manifest(tmp_path):

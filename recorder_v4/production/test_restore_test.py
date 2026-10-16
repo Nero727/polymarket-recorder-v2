@@ -123,11 +123,12 @@ def copier(calls):
     return copy
 
 
-def restore(tmp_path, drive, scope, name="r", calls=None):
+def restore(tmp_path, drive, scope, name="r", calls=None, results_dir=None):
     scratch = tmp_path / f"scratch_{name}"
     scratch.mkdir()
     calls = [] if calls is None else calls
-    r = R.worker(scope, scratch, tmp_path / f"{name}.json", "inv", str(drive), lsjson=lsjson, copy=copier(calls))
+    r = R.worker(scope, scratch, tmp_path / f"{name}.json", "inv", str(drive), lsjson=lsjson, copy=copier(calls),
+                 results_dir=results_dir)
     assert json.loads((tmp_path / f"{name}.json").read_text())["result"] == r["result"]
     return r
 
@@ -135,8 +136,16 @@ def restore(tmp_path, drive, scope, name="r", calls=None):
 def test_a_sealed_day_restores_from_drive_with_the_reference_pair(tmp_path):
     root, drive = world(tmp_path)
     assert not list((drive / "second").glob("session_*/pmb_*.jsonl.gz"))           # only the reference pair is on Drive
-    r = restore(tmp_path, drive, "day:20261015")
+    res_dir = tmp_path / "results"
+    r = restore(tmp_path, drive, "day:20261015", results_dir=res_dir)
+    assert r["result"] == "pending_dependency" and not r["failures"]                # B0 needs its session restore
+    assert r["dependency_evidence"] == {f"dev/{B0}": None}
+    s = restore(tmp_path, drive, f"session:dev/{B0}", name="s")
+    res_dir.mkdir()
+    (res_dir / f"restore_session_dev_{B0}_x.json").write_text(json.dumps({**s, "supervised_at": 1.0}))   # as published
+    r = restore(tmp_path, drive, "day:20261015", name="r2", results_dir=res_dir)
     assert r["result"] == "pass", r["failures"]
+    assert r["dependency_evidence"] == {f"dev/{B0}": f"restore_session_dev_{B0}_x.json"}
     assert r["pmb"] == {"reference_pairs": 1, "full_chunks": 0} and r["witnesses_verified"] == 1
     assert r["sessions"][f"dev/{M1}"] == {"range": [1, 2 * N], "ordinals_seen": 2 * N, "duplicates": 0, "outside": 0,
                                          "streams": {"pm": N, "spot": N}}
@@ -144,7 +153,11 @@ def test_a_sealed_day_restores_from_drive_with_the_reference_pair(tmp_path):
     b = r["boundaries"]
     assert b[f"dev/{M1}"]["end"] == "next seal" and b[f"dev/{C0}"]["end"] == "session end (final ordinal)"
     assert b[f"dev/{B0}"]["start"] == "closed_session_anchor" and r["closed_session_dependencies"] == [f"dev/{B0}"]
-    assert not list((tmp_path / "scratch_r").rglob("*.jsonl.gz"))                    # dropped once checked
+    assert not list((tmp_path / "scratch_r2").rglob("*.jsonl.gz"))                   # dropped once checked
+    (res_dir / f"restore_session_dev_{B0}_x.json").write_text(json.dumps({**s, "result": "failed", "supervised_at": 1}))
+    assert restore(tmp_path, drive, "day:20261015", name="r3", results_dir=res_dir)["result"] == "pending_dependency"
+    r = restore(tmp_path, drive, "day:20261015/second", name="r4")                   # one namespace: no dependency
+    assert r["result"] == "pass" and set(r["sessions"]) == {f"second/{A1}"}
 
 
 def test_a_closed_session_restores_against_its_final_manifest(tmp_path):
@@ -182,10 +195,10 @@ def test_backup_representations_reference_pair_fallback_or_neither(tmp_path):
     stem = f"pmb_{A1}_2026101514_001"
     shutil.copyfile(root / "second" / f"session_{A1}" / f"{stem}.jsonl.gz", sd / f"{stem}.jsonl.gz")
     (sd / f"{stem}.ref.gz").unlink()
-    r = restore(tmp_path, drive, "day:20261015")
+    r = restore(tmp_path, drive, "day:20261015/second")
     assert r["result"] == "pass" and r["pmb"] == {"reference_pairs": 0, "full_chunks": 1}
     (sd / f"{stem}.jsonl.gz").unlink()
-    r = restore(tmp_path, drive, "day:20261015", name="r2")
+    r = restore(tmp_path, drive, "day:20261015/second", name="r2")
     assert r["result"] == "failed" and any("neither its reference pair nor the full chunk" in f for f in r["failures"])
 
 
@@ -228,7 +241,9 @@ def test_budget_and_transfer_problems_abort(tmp_path, monkeypatch):
 
 
 def test_scopes_are_validated_and_the_supervisor_publishes_one_result(tmp_path):
-    for bad in ("day:2026101", "session:dev/../x", "chunk:second/session_1_a/pm_x.jsonl.gz", "everything"):
+    assert R.parse_scope("day:20261015/second") == ("day", "20261015", "second")
+    for bad in ("day:2026101", "day:20261015/other", "session:dev/../x", "chunk:second/session_1_a/pm_x.jsonl.gz",
+                "everything"):
         try:
             R.parse_scope(bad)
             raise AssertionError(bad)

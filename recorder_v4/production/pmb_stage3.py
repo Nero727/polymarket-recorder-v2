@@ -25,13 +25,16 @@ Subcommands (namespace NS_DIR = /srv/rv4prod/raw/second):
                              (rclone, --max-transfer as a second cap), checks every file against the recorded sizes,
                              hashes and the Drive md5 listing, rebuilds with pmb_ref.rebuild and compares with the
                              source raw_sha256 / raw_lines; result pass / failed / aborted / no_candidate.
-  prune NS_DIR --drive-md5-second F --drive-md5-dev F --rebuild-result R --ledger L [--delete --enable-flag E]
+  prune NS_DIR --drive-md5-second F --drive-md5-dev F --rebuild-result R --ledger L --seals D
+        [--delete --enable-flag E]
                              (capture user)  delete a full chunk X only when (1) its local reference pair is complete
                              and names X's gz_sha256 and raw_sha256, (2) Drive holds the reference body, the reference
                              manifest and X's source manifest md5-equal to the local files (in the listings taken by
                              this run under the sync lock), (3) every witness is on Drive with the md5 recorded at
                              compaction, (4) R, THIS run's supervised rebuild result, passed within the last 3 h (an
-                             absent, failed or aborted result vetoes; QMS #125 S3-R1b).  --delete needs an existing
+                             absent, failed or aborted result vetoes; QMS #125 S3-R1b), (5) X's day has a seal:
+                             D/<YYYYMMDD>.json on Drive (seal/<YYYYMMDD>.json in the listing) md5-equal (QMS #128 R2;
+                             also for fallback chunks; without --seals nothing is deleted).  --delete needs an existing
                              enable-flag file.  Order: a ledger
                              intent line (fsynced) BEFORE each unlink, then the unlink, then a done line.  A source
                              manifest without its gz is deleted only if the ledger holds the gz intent and (2) still
@@ -455,7 +458,7 @@ class Ledger:
 
 def prune(ns_dir: str, second_md5_file: str, dev_md5_file: str, rebuild_result: Optional[str], ledger_path: str,
           delete: bool = False, now: Optional[float] = None, emit: Callable[[str], None] = print,
-          canary: Optional[str] = None) -> dict:
+          canary: Optional[str] = None, seals_dir: Optional[str] = None) -> dict:
     """canary (QMS #127r1 R6 step 3): only the full chunk `<session dir>/<pmb gz>` is considered, only by the reference
     pair rule (1)-(4), and nothing else (no fallback, no reference-pair cleanup) is touched."""
     now = time.time() if now is None else now
@@ -469,6 +472,11 @@ def prune(ns_dir: str, second_md5_file: str, dev_md5_file: str, rebuild_result: 
     rebuild_ok = (bool(lr) and lr.get("result") == "pass"
                   and now - float(lr.get("supervised_at", 0)) <= REBUILD_CURRENT_S)
     summary["remote_rebuild"] = {k: (lr or {}).get(k) for k in ("invocation", "result", "pair", "why")}
+
+    def sealed(name: str) -> bool:                             # (5) the chunk's day seal is published (QMS #128 R2)
+        day = (hour_of(name) or "")[:8]
+        p = Path(seals_dir) / f"{day}.json" if seals_dir and day else None
+        return bool(p) and p.is_file() and second.get(f"seal/{day}.json") == md5_file(p)
 
     def on_drive(sd: Path, name: str, md5_list: dict = second) -> bool:
         p = sd / name
@@ -516,7 +524,8 @@ def prune(ns_dir: str, second_md5_file: str, dev_md5_file: str, rebuild_result: 
                 body, man = pmb_ref.ref_paths(m)
                 c2 = on_drive(sd, body.name) and on_drive(sd, man.name) and on_drive(sd, n)
                 c3 = all(dev.get(f"{w['session']}/{w['gz']}") == w["md5"] for w in rm["witnesses"])
-                if c2 and c3 and rebuild_ok:
+                c5 = sealed(gz)
+                if c2 and c3 and rebuild_ok and c5:
                     extra = {"gz_sha256": m["gz_sha256"], "raw_sha256": m["raw_sha256"], "ref_sha256": rm["ref"]["sha256"]}
                     if remove(sd, gz, "reference pair and witnesses verified on Drive", extra):
                         remove(sd, n, "source manifest on Drive; its chunk deleted", {})
@@ -525,9 +534,10 @@ def prune(ns_dir: str, second_md5_file: str, dev_md5_file: str, rebuild_result: 
                         summary["would_delete"] += 1
                 else:
                     emit(json.dumps({"keep": f"{sd.name}/{gz}", "drive_refs": c2, "drive_witnesses": c3,
-                                     "remote_rebuild_ok": rebuild_ok}))
+                                     "remote_rebuild_ok": rebuild_ok, "day_sealed": c5}))
                     summary["kept"] += 1
-            elif canary is None and age >= RETAIN_S + FALLBACK_AFTER_S and on_drive(sd, gz) and on_drive(sd, n):
+            elif (canary is None and age >= RETAIN_S + FALLBACK_AFTER_S and on_drive(sd, gz) and on_drive(sd, n)
+                  and sealed(gz)):
                 if remove(sd, gz, "fallback: the full chunk is on Drive", {"gz_sha256": m.get("gz_sha256")}):
                     remove(sd, n, "fallback: its manifest is on Drive", {})
                     summary["fallback_deleted"] += 1
@@ -569,6 +579,7 @@ if __name__ == "__main__":
     ap.add_argument("--ledger")
     ap.add_argument("--delete", action="store_true")
     ap.add_argument("--enable-flag")
+    ap.add_argument("--seals", help="the namespace's seal directory (QMS #128 R2)")
     ap.add_argument("--canary", help="<session dir>/<pmb gz>: delete only this full chunk (by hand; no enable flag)")
     a = ap.parse_args()
     if a.cmd == "uploads":
@@ -587,6 +598,6 @@ if __name__ == "__main__":
         print(json.dumps({"error": "--delete requires an existing --enable-flag file (or --canary)"}))
         sys.exit(1)
     s = prune(a.ns_dir, a.drive_md5_second, a.drive_md5_dev, a.rebuild_result, a.ledger, delete=a.delete,
-              canary=a.canary)
+              canary=a.canary, seals_dir=a.seals)
     print(json.dumps(s))
     sys.exit(1 if a.canary and not (s["canary_found"] and s["deleted"] + s["would_delete"] == 1) else 0)

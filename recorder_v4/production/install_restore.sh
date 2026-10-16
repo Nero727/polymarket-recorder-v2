@@ -1,9 +1,10 @@
 #!/bin/bash
-# Restore test (DESIGN_RESTORE.md revision 1; QMS #127r1): the nightly sync seals every past UTC day before its local
-# cleanup (rv4_seal.py) and uploads the seals; restore_test.py / restore_test.sh run a supervised restore from Drive by
-# hand; pmb_stage3.py gains the shared supervisor and the --canary prune; pmb_ref.rebuild gains its per-line hook; the
-# hourly chain job writes each day's coverage labels (pm_chain_coverage.py).  No cron line, no service and no deletion
-# setting changes; the main recorder and the aux process are not touched.
+# Restore test (DESIGN_RESTORE.md revision 1; QMS #127r1, #128): the nightly sync seals every unsealed past UTC day
+# before its local cleanup (rv4_seal.py, seals in /var/lib/rv4_seal, uploaded) and deletes a chunk only when its day's
+# seal is on Drive; restore_test.py / restore_test.sh run a supervised restore from Drive by hand; pmb_stage3.py gains the
+# shared supervisor, the --canary prune and the same seal gate (pmb_stage3.sh passes --seals); pmb_ref.rebuild gains its
+# per-line hook; the hourly chain job writes each day's coverage labels (pm_chain_coverage.py).  No cron line, no
+# service and no deletion setting changes; the main recorder and the aux process are not touched.
 # Files pinned by sha256 below.  Each change is backed up (validated) and recorded before it is made; any failure undoes
 # exactly the recorded changes (install_pmb_3 pattern).  The sync lock (shared with pmb_stage3.sh) and the chain check's
 # lock are held throughout, so neither job runs while its files change.  A rerun after a restored failure moves the
@@ -13,13 +14,15 @@ set -u -o pipefail
 umask 022
 I=/home/ubuntu/rv4_restore_incoming; Q=/home/ubuntu/rv4_quality; L=/home/ubuntu/rv4prod_records/install_restore
 G=/home/ubuntu/.config/gdrive/sync_rv4raw.sh; LIB=/usr/local/lib/rv4prod; RAW=/srv/rv4prod/raw
-FILES="sync_rv4raw.sh rv4_seal.py restore_test.py pmb_stage3.py pmb_ref.py restore_test.sh pm_chain_coverage.py pm_chain_hourly.sh"
+FILES="sync_rv4raw.sh rv4_seal.py restore_test.py pmb_stage3.py pmb_ref.py restore_test.sh pm_chain_coverage.py pm_chain_hourly.sh pmb_stage3.sh"
+SEALDIR=/var/lib/rv4_seal
 pin() { case $1 in
-  sync_rv4raw.sh) echo 1b49dcc8578019953a176f57888ffc20cd4f90bf8c828eed3ddbbbc51b87855c;; rv4_seal.py) echo 197cd7ff4d6cdc034599d9d4297d8ed1b00e4d29627bd58038f6c543ab76615f;; restore_test.py) echo b2e7a9c33326ac0d5a27c93d39d7e419bdda9e1df9bded8bb7b0d4e8c77d70bb;;
-  pmb_stage3.py) echo 62c951de1e42d55c1b9f1342100c0bf5b5335d1e016d0ca9519d5177278a56da;; pmb_ref.py) echo 892c36b6262a956a6ffa21ceb5ea4df0c7670f889d0ac431776476290e7be902;; restore_test.sh) echo aeecd6744ef6b3448ce68df6a8e6f926baff7c216274004d45e51c60c1ee7f58;;
-  pm_chain_coverage.py) echo af44b729c4218bcc3cd4bd0b0c24a76eae77fd450152f5097ac8a6de6c34f1aa;; pm_chain_hourly.sh) echo a31050ab87ea538ae219f932005a53c0ad7559557e508ec8f339728eee8a1c7c;; esac; }
+  sync_rv4raw.sh) echo 3c4dd3298b0c45eb3e9d161d398560faf3c0d25dd232ecb6c82deb66e861f352;; rv4_seal.py) echo 642f3d135f468679cdb5f65ea150deb4779d33a78503642bc8a90de04fa8b399;; restore_test.py) echo 2f0a0f9ab0cea85689b6652d6f3be0da94343176013aa336291d4bf21a6abac0;;
+  pmb_stage3.py) echo 8147d3686c5781a5b9326496ad5229bf017f0f103716e3410cee55da1323d0ab;; pmb_ref.py) echo 892c36b6262a956a6ffa21ceb5ea4df0c7670f889d0ac431776476290e7be902;; restore_test.sh) echo aeecd6744ef6b3448ce68df6a8e6f926baff7c216274004d45e51c60c1ee7f58;;
+  pm_chain_coverage.py) echo af44b729c4218bcc3cd4bd0b0c24a76eae77fd450152f5097ac8a6de6c34f1aa;; pm_chain_hourly.sh) echo a31050ab87ea538ae219f932005a53c0ad7559557e508ec8f339728eee8a1c7c;; pmb_stage3.sh) echo 1211806bbe4f4d1f93172de57bba2854e99e3c01d4fe49edeaac40a7f5e492d7;;
+  esac; }
 target() { case $1 in sync_rv4raw.sh) echo $G;; rv4_seal.py|restore_test.py|pmb_stage3.py|pmb_ref.py) echo $LIB/$1;;
-  *) echo $Q/$1;; esac; }
+  sealdir) echo $SEALDIR;; *) echo $Q/$1;; esac; }
 ts=$(date -u +%Y%m%dT%H%M%SZ)
 if [ -e $L ]; then
   [ -e $L/restored.ok ] && [ ! -e $L/done ] || { echo "STOP: $L exists and is not a restored failed run" >&2; exit 1; }
@@ -70,7 +73,10 @@ for f in $FILES; do
     *) install -m 755 $I/$f $t;;
   esac || die "installing $f"
 done
-mkdir -p $Q/seal $Q/restore || die "directories"
+if [ ! -d $SEALDIR ]; then                               # the seals: written by ubuntu, read by the capture user
+  change sealdir; sudo install -d -o ubuntu -g ubuntu -m 755 $SEALDIR || die "the seal directory"
+fi
+mkdir -p $Q/restore || die "directories"
 python3 -I $LIB/pmb_stage3.py uploads $RAW/second > $L/uploads_now.txt || die "the uploads listing fails"
 python3 -I -c "import sys; sys.path.insert(0, sys.argv[1]); import restore_test, rv4_seal, pmb_stage3, pmb_ref" $LIB \
   || die "the library does not import"
