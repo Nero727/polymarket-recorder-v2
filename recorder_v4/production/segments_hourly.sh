@@ -37,6 +37,7 @@ for k in $(seq 20 -1 2); do
   n=$((n+1)); [ $n -ge 2 ] && break
 done
 [ $n -gt 0 ] || echo "$(date -u +%FT%TZ) nothing pending"
-rclone copy $OUT "drive:Recorder v4 quality/segments" --immutable --include "*.json" --include "*.segments.jsonl.gz" \
-  --exclude "segview_*/**" -q || echo "$(date -u +%FT%TZ) upload failed (kept locally; next run retries)"
+rclone copy $OUT "drive:Recorder v4 quality/segments" --immutable --filter "- segview_*/**" --filter "+ *.json" \
+  --filter "+ *.segments.jsonl.gz" --filter "- *" -q \
+  || echo "$(date -u +%FT%TZ) upload failed (kept locally; next run retries)"     # one ordered filter list
 exit 0
