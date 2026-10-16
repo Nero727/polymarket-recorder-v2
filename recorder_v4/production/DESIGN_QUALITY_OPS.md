@@ -1,0 +1,77 @@
+# Remaining accuracy items after the restore stage — design for review (QMS #129)
+
+Astra's #126 list, items still open after the restore test and stage 3: (A) routine book validation (#126.1),
+(B) coverage and provenance per hour (#126.2), (C) chain-recovered settlements as a separate dataset (#126.4-6),
+(D) repeated restores (#126.3, "monthly and after format/restore changes").  Every tool is read-only on the raw tree,
+runs at the lowest priority in a capped scope on the box, writes its own outputs once, and uploads them to Drive
+"Recorder v4 quality/<kind>".  Nothing changes the recorders.
+
+## A. Book validation, routinely (#126.1)
+Tool: the approved part-1 pipeline (quality-pipeline branch: `segments.py`, QMS #112/#113; G10 evidence via
+`g10_bound.py`), unchanged.  It labels per asset-epoch every valid segment, gap, loss bracket, reset/rebase and
+unvalidated interval, and per window the exposure split valid / quarantined / excluded / unknown.
+Where it runs is a resource decision (section A2); the operator has ruled out heavy jobs on the workstation.
+- **A1 Unit:** one UTC hour H of one main session, viewed with one context hour on each side (H-1..H+1, local
+  chunks), run at H+2:50 for H, so every chunk is final and still local (24 h retention).  Output
+  `segments_<session>_<H>.json` (segments, exposure of the windows that start in H, reasons).  G10 evidence per view
+  when A2 allows it; without G10 a window is reported `valid_unqualified` (the approved rule), never qualified.
+- **A2 Resources:** the box (t3.small, 2 vCPU, 1.9 GB) runs at ~30-60 % of its CPU and has ~0.6-0.8 GB available;
+  see A3 and A4.
+- **A3 Measurement (2026-10-16, on the box, scope MemoryMax 400M / CPUQuota 50 %, nice 19, idle I/O):** segments.py
+  (the box copy equals quality-pipeline HEAD, sha256 81dda7c1...) on a 3-hour view of session 1792070252_3cfb1ec8
+  (2026101608..10, symlinks to the local chunks): exit 0, user CPU 481 s, wall 16 min 17 s, peak RSS 220 MB;
+  11 windows reported, 10 valid_unqualified ("no G10 evidence"), 1 not inside the view.  G10 (g10_bound.py) peaked at
+  0.63 GB per 3-hour view on the workstation, more than the box can spare (~0.6 GB available).
+- **A4 Plan (operator's default: no cost, no downtime):** segments hourly on the box as in A1, without G10, in a scope
+  capped at 400 MB and half a core (about 8 min CPU per hour); every window stays valid_unqualified by the approved
+  rule.  G10 is added only if the operator chooses a larger instance; then the same unit gains its G10 view.
+
+## B. Coverage and provenance per hour (#126.2)
+`coverage.py`, hourly (like timing.py) per namespace and session, for the previous complete hour, one streaming pass
+over the hour's chunks (manifests checked as in timing.py; a mismatch makes the hour FAILED).  Output
+`coverage_<ns>_<session>_<H>.json`:
+- **Feeds:** per feed (each PM market connection, PMB, Binance spot/trades, Coinbase, the reference feed) the
+  connection epochs touching the hour (open / close / reconnect records with receive and monotonic time, the
+  subscribed set when recorded), messages per minute, the longest receive silence per epoch, ws/parse/subscribe
+  errors, and the uncovered intervals (no epoch open).  Silence is reported, never interpreted as loss.
+- **Declared losses:** the sink's drop/unwritten counters and loss records of the hour (none expected; any is listed).
+- **Markets:** windows of the hour registered vs expected (the registry census), subscriptions sent per window.
+- **Versions:** build sha, envelope version, args, sources_sha256, python and host from the session manifest; a change
+  inside an hour (a new session) is listed with both sessions.
+- **Clock evidence:** a pointer to the hour's timing evidence (T4 chrony samples, already hourly); the watchdog's
+  `chronyc tracking` lines (in the root-only health log /var/lib/rv4prod_health) are extracted once a day by a new
+  root cron line into an ubuntu-readable file (only those lines and their timestamps) and uploaded to Drive
+  "Recorder v4 quality/health"; the report itself needs no new privileges.
+Coverage is descriptive: it states what was connected and received; it does not certify completeness.
+
+## C. Chain-recovered settlements (#126.4-6)
+`chain_recovered.py` runs after each chain-check window is published, from that window's files only (its result and
+its RPC evidence file; no new chain calls), and writes `chain_recovered_<wts>.jsonl` plus a header record:
+- **Scope:** only the OrdersMatched logs of buckets that are MISSING_CERTAIN for the union (missed by both captures)
+  with a corroborating receipt; per-source misses are listed by reference, not copied.  NO_CERTAIN_MISS, undecided and
+  INCONCLUSIVE windows produce no records.  The header repeats the window's sampled status; nothing is a loss rate.
+- **Identity per record (raw, no rounding):** chain id 137; exchange address and topic0 with the label
+  "CTF exchange V2 OrdersMatched"; tx hash, tx index, log index, block number and block hash (finalized at the check);
+  the raw topics and data words (side flag, token id, makerAmountFilled, takerAmountFilled as integers); the token's
+  market slug and outcome leg from the registry; the evidence file name and sha256 and the provider agreement.
+- **Derived fields, labelled as such:** `taker_side` (the taker order's side flag: 0 = BUY, 1 = SELL, as the exchange
+  records it), `shares` and `usdc` as exact decimal strings (6 decimals), `price` as the exact fraction
+  usdc/shares in lowest terms plus its decimal to 6 places marked rounded; `block_time` is the block header time
+  ("block time, not execution time").  Unknown and left null: fees (not in OrdersMatched), the maker orders, the
+  notification grouping, the time the trade was matched off-chain.
+- **Dedup / aggregation:** one record per (tx hash, log index); never aggregated; a later run never rewrites a file.
+- **Use:** a separate dataset next to the recorded trades; never merged into books, never into last_trade_price
+  streams, never used to repair anything.
+
+## D. Repeated restores (#126.3)
+A monthly cron (the 3rd, 03:30 UTC) runs `restore_test.sh day:<D>` for the newest day D whose seals are complete in
+both namespaces and whose next seals exist; if no such day exists, the namespace-scoped day restores of the newest
+complete seals.  Also by hand after any change of the chunk format, pmb_ref's format or the restore tool.
+Results go to Drive "Recorder v4 quality/restore" as today; a failure is reported in the log and the next status.
+
+## Questions for Astra (#129)
+1. A: is the hourly 3-hour view acceptable as the unit (vs the day view), and is "segments without G10 =
+   valid_unqualified" the right interim when G10 cannot run on the box?
+2. B: anything required for provenance that this omits?
+3. C: is the record schema and the scope (union certain misses only) correct under your #126.4-6 constraints?
+4. D: is the monthly choice of day sound?
