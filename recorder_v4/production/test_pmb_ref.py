@@ -11,6 +11,14 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import pmb_ref as P  # noqa: E402
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def roomy_disk(monkeypatch):
+    """Compaction admits a run only with enough free space on the host; the tests must not depend on the
+    workstation's disk (the low-disk tests set their own free_bytes in the test body, which overrides this)."""
+    monkeypatch.setattr(P, "free_bytes", lambda p: 10 ** 13)
 
 T0 = 1792072800.0                                                  # 14:00 UTC
 M0 = 2_590_000_000_000_000                                         # monotonic ns at T0
