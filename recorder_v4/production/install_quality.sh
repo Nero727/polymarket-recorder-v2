@@ -22,8 +22,8 @@ CRON2="12 * * * * $Q/coverage_hourly.sh >> $Q/coverage_hourly.log 2>&1"
 CRON3="30 3 3 * * $Q/restore_monthly.sh >> $Q/restore.log 2>&1"
 ROOTCRON="20 0 * * * root $LIB/health_chrony.sh >> /var/log/rv4_health_chrony.log 2>&1"
 pin() { case $1 in
-  coverage.py) echo d280a3498f2afb028a1209c8eae03e058e0f603a5fcd4cac35adba1679663961;; coverage_hourly.sh) echo 041be6cc1f50e6e213b615b19e464171d5e71d2172f699bf6bcecd21132a7e22;; chain_recovered.py) echo b07b3d2915a3408cd483f2edd48037b7ed990c73518a14481a72eda6c1eeea20;;
-  segments_unit.py) echo 0e59393e25ff842dca2ad0ec1120732c1a3ac5cc24b304833ac9ecd78eed4991;; segments_hourly.sh) echo d712382c60301f5c5acf998892fb4c5e5da7303382fe590184b4e6dc81f232d0;; restore_monthly.sh) echo 795e3477733f2cb4f9bc5db8a5d23f6a68fd2aacf0e22e57a983ef791883d4e2;;
+  coverage.py) echo da133945db4ac2505d0a50b868f3bf8e545514d347ef1851de6a130509ef1d40;; coverage_hourly.sh) echo 041be6cc1f50e6e213b615b19e464171d5e71d2172f699bf6bcecd21132a7e22;; chain_recovered.py) echo 1b49b7c4413674780d771853afb4ba24ced36d10d798ec441f1e9243beb85b6a;;
+  segments_unit.py) echo ca5689f5887a03598fafbafc9715c195be9223bcd8c69108ccce10c611c48521;; segments_hourly.sh) echo 487de68afb409e768bb117dc5a79fd910b6680f0f16d5f50e6e0d59149e02131;; restore_monthly.sh) echo 795e3477733f2cb4f9bc5db8a5d23f6a68fd2aacf0e22e57a983ef791883d4e2;;
   pm_chain_check.py) echo 1142f19232daa704276ada57a0827cc2e7401237634e6088b5c76fcd83df0550;; pm_chain_coverage.py) echo a656fbb54fa06d2cff8e0dcd781fab0309411c04e416ac106ccf87bd7da7cc63;; pm_chain_hourly.sh) echo bfac078f76061d7fc94b5bc13d9d8a1905c57ebc95239045ae4ef6546089d033;;
   restore_test.sh) echo 43c76e3ab376ef6767344ce715b7f13651b7f70823581b84383f747e95fd9cc5;; restore_test.py) echo 13c4d00c5e388d93ce0372d07c8a18cdb73f5667c60332e7ce10981c27443da2;; health_chrony.sh) echo 275b2d6f2034330d289fe9a14df14d9c74f816b9df193ea653914b9445255616;;
   esac; }

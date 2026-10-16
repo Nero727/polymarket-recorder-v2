@@ -93,10 +93,15 @@ Results go to Drive "Recorder v4 quality/restore" as today; a failure is reporte
   status recovered / no_certain_miss / inconclusive / input_failed is always written.  Tried on 17 real windows: 17
   settlements recovered, all decoded.
 - **R6:** caps per job (segments 400 MB / 50 % / 40 min; coverage 300 MB / 50 % / 20 min; chain_recovered 250 MB);
-  the shared heavy lock serializes validation and restores (validation skips, restores wait up to 2 h); validation
-  never runs 00:00-02:59 UTC (sync, seals, stage 3) and needs >= 6.5 GB free; the monthly restore labels a
+  the shared heavy lock serializes validation and restores (validation skips, restores wait up to 2 h); QMS #130
+  Q130-2: a validation is launched only outside 00:00-02:59 UTC and only if its enforced end (RuntimeMaxSec 2400 s)
+  falls before 00:00 UTC, checked at every launch; validation needs >= 6.5 GB free; the monthly restore labels a
   namespace-only result `partial` (restore_test.py `scope_coverage`).
 - **Own additions:** the chain check records each source's `capture` span inside its receive interval (additive,
   outcomes unchanged) after its first window scored the backup as missing 906/906 while the backup had started 26
   minutes into that window's receive interval; its coverage labels show it.  The daily chrony extract is a root cron
   file running `health_chrony.sh` (only the time and the chrony CSV of each health line).
+- **#130 fixes:** Q130-1 coverage verifies every chunk before reading it (only verified chunks count), makes every
+  timeline of a session-hour with any input problem `unknown` for the whole hour and never seeds from it; it records
+  manifest and seed-file sha256 (R3).  Q130-2 as above.  Q130-3 chain_recovered formats amounts and the 6-place price
+  with exact integer arithmetic (half-even); unreadable evidence gives an `input_failed` header (R5).

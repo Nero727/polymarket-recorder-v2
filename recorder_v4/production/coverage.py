@@ -5,9 +5,12 @@ evidence is reported as unknown, never as zero.
 Inputs (read-only): every session directory of the namespace with a file of hour H (cross-session enumeration).  Per
 session: the hour's chunks of every stream in one streaming pass (gz sha256, raw sha256 and line count checked
 against the manifest); the session manifest; the market registry (dev); the hour's timing evidence when present; the
-previous hour's coverage output (seeding).  A missing or mismatching manifest, a chunk without manifest, a .part of
-the hour, or a failure/recovery artefact of the hour makes the session's hour `input_incomplete`: its counts are then
-reported but marked as lower bounds, and its states after the first problem are `unknown`.
+previous hour's coverage output (seeding).  QMS #130 Q130-1: every chunk is verified BEFORE it is read (gz sha256,
+raw sha256, line count); only verified chunks contribute.  A missing or mismatching chunk or manifest, a chunk without
+manifest, or a failure/recovery artefact of the hour makes the session's hour `input_incomplete`: its counts (from the
+verified chunks only) are lower bounds, every timeline of that session-hour is `unknown` for the whole hour, and
+nothing of it seeds the next hour (seeding uses only a previous session-hour with status ok).  Every input is
+recorded with its gz and manifest sha256, the seed file with its sha256.
 
 Per session and feed (feed = the envelope's `f` within a stream):
   epochs    the epochs seen in the hour with their open / sent / close / reconnect / error records (receive time t),
@@ -121,6 +124,19 @@ def inventory(sd: Path, hour: str) -> tuple[list, list]:
     return chunks, problems
 
 
+def verify(gz: Path, man: dict) -> bool:
+    """The chunk equals its manifest: gz sha256, raw sha256, newline count, no bytes after the last newline."""
+    if sha256_file(gz) != man.get("gz_sha256"):
+        return False
+    hr, n, tail = hashlib.sha256(), 0, b""
+    with gzip.open(gz, "rb") as fh:
+        for b in iter(lambda: fh.read(1 << 20), b""):
+            hr.update(b)
+            n += b.count(b"\n")
+            tail = b[-1:]
+    return hr.hexdigest() == man.get("raw_sha256") and n == man.get("raw_lines") and tail in (b"", b"\n")
+
+
 def scan_session(sd: Path, hour: str, seed: dict) -> dict:
     lo, hi = hour_bounds(hour)
     chunks, problems = inventory(sd, hour)
@@ -128,27 +144,25 @@ def scan_session(sd: Path, hour: str, seed: dict) -> dict:
     heartbeats, census, inputs, builds = [], [], [], set()
     for stream, man, gz in sorted(chunks, key=lambda c: (c[1].get("first_ordinal") or 0)):
         builds.add((man.get("build"), man.get("envelope")))
-        hg, hr, n = hashlib.sha256(), hashlib.sha256(), 0
-        carry = b""
-        try:
-            with open(gz, "rb") as raw:
-                hg.update(raw.read())
-            with gzip.open(gz, "rb") as fh:
-                for b in iter(lambda: fh.read(1 << 20), b""):
-                    hr.update(b)
-                    parts = (carry + b).split(b"\n")
-                    carry = parts.pop()
-                    n += len(parts)
-                    for ln in parts:
-                        line(ln, stream, feeds, heartbeats, census)
+        mp = gz.with_name(gz.name[:-len(".jsonl.gz")] + ".manifest.json")
+        rec = {"file": gz.name, "gz_sha256": man.get("gz_sha256"),
+               "manifest_sha256": sha256_file(mp) if mp.is_file() else None}
+        try:                                  # QMS #130 Q130-1: verify first; only a verified chunk contributes
+            ok = verify(gz, man)
         except (OSError, EOFError, ValueError) as e:
+            ok = False
             problems.append(f"unreadable chunk {gz.name}: {type(e).__name__}")
-            continue
-        ok = hg.hexdigest() == man.get("gz_sha256") and hr.hexdigest() == man.get("raw_sha256") \
-            and n == man.get("raw_lines") and not carry
-        inputs.append({"file": gz.name, "gz_sha256": man.get("gz_sha256"), "verified": ok})
+        inputs.append({**rec, "verified": ok})
         if not ok:
-            problems.append(f"chunk does not match its manifest {gz.name}")
+            problems.append(f"chunk does not match its manifest, excluded {gz.name}")
+            continue
+        with gzip.open(gz, "rb") as fh:
+            carry = b""
+            for b in iter(lambda: fh.read(1 << 20), b""):
+                parts = (carry + b).split(b"\n")
+                carry = parts.pop()
+                for ln in parts:
+                    line(ln, stream, feeds, heartbeats, census)
     tracked = {str(f.get("feed")) for hb in heartbeats for f in hb["feeds"]} | \
         {n for n, f in seed.items() if isinstance(f, dict) and f.get("heartbeat_tracked")
          and (f.get("last_point") or [None, None])[1] == "connected"}      # a feed retired earlier is not carried
@@ -182,6 +196,8 @@ def scan_session(sd: Path, hour: str, seed: dict) -> dict:
                 merged[-1][1] = b
             else:
                 merged.append([a, b, s])
+        if problems:                          # Q130-1: with incomplete input the affected interval cannot be bounded
+            merged = [[lo, hi, "unknown"]]
         totals = {}
         for a, b, s in merged:
             totals[s] = round(totals.get(s, 0.0) + (b - a), 3)
@@ -191,7 +207,7 @@ def scan_session(sd: Path, hour: str, seed: dict) -> dict:
         out_feeds[str(name)] = {"epochs": eps, "heartbeat_tracked": str(name) in tracked,
                                 "timeline": merged if pts or str(name) in tracked else "no state evidence",
                                 "seconds_by_state": totals if pts or str(name) in tracked else None,
-                                "last_point": [pts[-1][0], pts[-1][1]] if pts else None}
+                                "last_point": [pts[-1][0], pts[-1][1]] if pts and not problems else None}
     sink = None
     if len(heartbeats) >= 2:
         a, b = heartbeats[0]["sink"], heartbeats[-1]["sink"]
@@ -200,7 +216,8 @@ def scan_session(sd: Path, hour: str, seed: dict) -> dict:
                 "delta": {k: {s: (b.get(k) or {}).get(s, 0) - (a.get(k) or {}).get(s, 0)
                               for s in set(b.get(k) or {}) | set(a.get(k) or {})} for k in keys}}
     return {"status": "input_incomplete" if problems else "ok", "problems": problems[:50],
-            "counts_are_lower_bounds": bool(problems), "inputs": inputs,
+            "counts_are_lower_bounds": bool(problems),            # verified chunks only: never an overcount
+            "inputs": inputs,
             "builds": sorted([list(x) for x in builds], key=str), "feeds": out_feeds,
             "heartbeats": len(heartbeats), "sink": sink if sink else "unknown (fewer than two heartbeats)",
             "absent_windows": census}
@@ -270,19 +287,21 @@ def run(raw_root: str, ns: str, hour: str, out_dir: str, registry: Optional[str]
                                for n in os.listdir(sd)):
             sessions.append(sd)
     prev_h = time.strftime("%Y%m%d%H", time.gmtime(hour_bounds(hour)[0] - 3600))
+    prev_p = out / f"coverage_{ns}_{prev_h}.json"
     try:
-        prev = json.loads((out / f"coverage_{ns}_{prev_h}.json").read_text())
+        prev = json.loads(prev_p.read_text())
     except (OSError, ValueError):
         prev = {}
     res = {"tool": "coverage.py", "tool_sha256": sha256_file(Path(__file__)), "namespace": ns, "hour": hour,
            "args": {"raw_root": raw_root, "registry": registry, "timing_dir": timing_dir, "seed_max_s": SEED_MAX_S},
            "made_at": time.time(), "note": "descriptive coverage; not a completeness certificate",
-           "seeded_from": f"coverage_{ns}_{prev_h}.json" if prev else None, "sessions": {}}
+           "seeded_from": {"file": prev_p.name, "sha256": sha256_file(prev_p)} if prev else None, "sessions": {}}
     for sd in sessions:
         for n in os.listdir(sd):
             if n.endswith(".jsonl.part") and (FILE_RE.match(n) or {}) and FILE_RE.match(n).group("hour") == hour:
                 return "not_ready", None
-        seed = ((prev.get("sessions") or {}).get(sd.name) or {}).get("feeds") or {}
+        ps = (prev.get("sessions") or {}).get(sd.name) or {}
+        seed = (ps.get("feeds") or {}) if ps.get("status") == "ok" else {}     # Q130-1: never seed from bad input
         s = scan_session(sd, hour, seed)
         mp = sd / "session_manifest.json"
         try:

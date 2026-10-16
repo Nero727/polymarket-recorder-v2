@@ -117,3 +117,23 @@ def test_a_header_is_written_for_every_other_status(tmp_path):
         got = lines(tmp_path / name / "out" / f"chain_recovered_{WTS}.jsonl")
         assert len(got) == 1 and got[0]["status"] == want, name
     assert lines(tmp_path / "inc" / "out" / f"chain_recovered_{WTS}.jsonl")[0]["reasons"] == ["enumerations_differ"]
+
+
+def test_amounts_and_prices_are_exact_for_huge_and_tie_values():
+    big = 2 ** 255 + 123456                                                         # beyond any Decimal context
+    assert CR.units(big) == f"{big // 10 ** 6}.{big % 10 ** 6:06d}".rstrip("0").rstrip(".")
+    assert CR.units(40_000_000) == "40" and CR.units(12_400_000) == "12.4" and CR.units(1) == "0.000001"
+    assert CR.price_6dp(1, 8_000_000) == "0.000000"                                 # 0.000000125 -> down
+    assert CR.price_6dp(5, 10_000_000) == "0.000000" and CR.price_6dp(15, 10_000_000) == "0.000002"   # ties to even
+    assert CR.price_6dp(big, big) == "1.000000"
+
+
+def test_unreadable_evidence_still_writes_an_input_failed_header(tmp_path):
+    d = world(tmp_path)
+    ev = next(d.glob("*_rpc_*.jsonl.gz"))
+    ev.write_bytes(gzip.compress(b"{not json\n"))
+    res = json.loads((d / f"pm_chain_{WTS}.json").read_text())
+    res["rpc_evidence"]["sha256"] = hashlib.sha256(ev.read_bytes()).hexdigest()
+    (d / f"pm_chain_{WTS}.json").write_text(json.dumps(res))
+    assert CR.write(d, tmp_path / "out", WTS) == "input_failed"
+    assert lines(tmp_path / "out" / f"chain_recovered_{WTS}.jsonl")[0]["why"].startswith("evidence unreadable")

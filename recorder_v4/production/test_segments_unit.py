@@ -65,7 +65,8 @@ def world(tmp_path, hours=("2026101513", "2026101514", "2026101515"), windows=No
 
 def run(tmp_path, **kw):
     sd, stub = world(tmp_path, **kw)
-    st = U.unit(sd, H, tmp_path / "out", "PKG", str(stub), str(tmp_path / "reg.json"), now=NOW)
+    st = U.unit(sd, H, tmp_path / "out", "PKG", str(stub), str(tmp_path / "reg.json"), now=NOW,
+                clock=lambda: NOW)                  # a fixed clock: the launch rule must not depend on the hour of the test
     p = tmp_path / "out" / f"session_{SID}" / f"segments_{SID}_{H}.json"
     return st, (json.loads(p.read_text()) if p.exists() else None)
 
@@ -100,3 +101,19 @@ def test_not_ready_before_the_next_hour_is_over_or_with_an_open_part(tmp_path):
     assert U.unit(sd, H, tmp_path / "a" / "out", "PKG", str(stub), None, now=H0 + 2 * 3600) == "not_ready"
     sd, stub = world(tmp_path / "b", part=True)
     assert U.unit(sd, H, tmp_path / "b" / "out", "PKG", str(stub), None, now=NOW) == "not_ready"
+
+
+def test_no_launch_inside_or_across_the_maintenance_window(tmp_path):
+    day = calendar.timegm((2026, 10, 16, 0, 0, 0))
+    assert not U.launch_allowed(day + 3600)                                          # 01:00: inside the window
+    assert not U.launch_allowed(day + 23 * 3600 + 50 * 60)                           # 23:50: would cross midnight
+    assert U.launch_allowed(day + 23 * 3600) and U.launch_allowed(day + 3 * 3600)   # 23:00 ends 23:42; 03:00
+    sd, stub = world(tmp_path)
+    late = lambda: day + 23 * 3600 + 50 * 60
+    assert U.unit(sd, H, tmp_path / "out", "PKG", str(stub), None, now=NOW, clock=late) == "deferred"
+    assert not (tmp_path / "out" / f"session_{SID}").exists()                        # nothing written, retried later
+    try:
+        U.unit(sd, H, tmp_path / "out", "PKG", str(stub), None, now=NOW, prefix=["sudo", "systemd-run"])
+        raise AssertionError("a launcher without the run cap was accepted")
+    except ValueError:
+        pass

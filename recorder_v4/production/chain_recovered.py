@@ -45,7 +45,6 @@ import json
 import re
 import sys
 import time
-from decimal import ROUND_HALF_EVEN, Decimal
 from fractions import Fraction
 from pathlib import Path
 from typing import Optional
@@ -54,7 +53,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pm_chain_check as C  # noqa: E402
 
 OF_V2 = "0xd543adfd945773f1a62f74f0ee55a5e3b9b1a28262980ba90b1a89f2ea84d8ee"   # OrderFilled (new exchange, 7 words)
-UNIT = Decimal(10) ** 6
 NOTE = ("Sampled chain-check window: these records are settlements absent from both captures in its receive interval. "
         "They are not a loss rate for the hour, the day or the market, and are never merged into recorded data.")
 
@@ -111,12 +109,25 @@ def decode(om_w: list, of_lg: Optional[dict]) -> dict:
     else:
         return {**out, "decode_status": "withheld: asset ids or side flag do not match the token"}
     price = Fraction(usdc_u, share_u) if share_u else None
-    return {"taker_side": side, "shares": str(Decimal(share_u) / UNIT), "usdc": str(Decimal(usdc_u) / UNIT),
+    return {"taker_side": side, "shares": units(share_u), "usdc": units(usdc_u),
             "price_fraction": f"{price.numerator}/{price.denominator}" if price is not None else None,
-            "price_6dp": str((Decimal(price.numerator) / Decimal(price.denominator)).quantize(
-                Decimal("0.000001"), rounding=ROUND_HALF_EVEN)) if price is not None else None,
+            "price_6dp": price_6dp(usdc_u, share_u) if share_u else None,
             "price_6dp_rounded": True if price is not None else None, "fee_raw": str(fee),
             "decode_status": "decoded"}
+
+
+def units(n: int) -> str:
+    """Exact decimal string of n base units / 10^6 (integer arithmetic; QMS #130 Q130-3)."""
+    q, r = divmod(n, 10 ** 6)
+    return f"{q}.{r:06d}".rstrip("0").rstrip(".")
+
+
+def price_6dp(usdc_u: int, share_u: int) -> str:
+    """usdc/shares to 6 places, rounded half-even by exact integer division (no float, no Decimal context)."""
+    q, r = divmod(usdc_u * 10 ** 6, share_u)
+    if 2 * r > share_u or (2 * r == share_u and q % 2 == 1):
+        q += 1
+    return f"{q // 10 ** 6}.{q % 10 ** 6:06d}"
 
 
 def recover(chain_dir: Path, wts: int) -> tuple[dict, list]:
@@ -140,7 +151,10 @@ def recover(chain_dir: Path, wts: int) -> tuple[dict, list]:
         return {**head, "status": "no_certain_miss"}, []
     if u.get("outcome") != "MISSING":
         return {**head, "status": "inconclusive", "reasons": u.get("reasons")}, []
-    logs, receipts, headers, urls = load_evidence(evp)
+    try:
+        logs, receipts, headers, urls = load_evidence(evp)
+    except (OSError, EOFError, ValueError, KeyError, TypeError, AttributeError) as e:   # QMS #130 (R5)
+        return {**head, "status": "input_failed", "why": f"evidence unreadable: {type(e).__name__}: {str(e)[:200]}"}, []
     head["provider_urls"] = urls
     fin = (res.get("blocks") or {}).get("finalized") or {}
     legs = {v: k for k, v in (res.get("tokens") or {}).items()}

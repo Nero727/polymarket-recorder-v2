@@ -3,8 +3,9 @@
 # hours of the last 20 h without a result (at most 2 per run, oldest first; the chunks stay local for 24 h).  The unit
 # runs at low priority; segments.py itself runs in a scope capped at 400 MB (no swap), half a core and 40 min
 # (RuntimeMaxSec), so a killed run is recorded as "unvalidated: run failed".  Serialized with the restore test by the
-# shared heavy lock (this job skips while it is held), never in the nightly maintenance window 00:00-02:59 UTC, and
-# admitted only with >= 6.5 GB free.  Results to Drive
+# shared heavy lock (this job skips while it is held) and admitted only with >= 6.5 GB free.  The nightly maintenance
+# window 00:00-02:59 UTC is kept free (QMS #130 Q130-2): this script exits inside it, and segments_unit.py launches a
+# validation only if its enforced end (RuntimeMaxSec=2400) falls before 00:00 UTC, checked at every launch.  Results to Drive
 # "Recorder v4 quality/segments".
 # cron (ubuntu): 50 * * * * /home/ubuntu/rv4_quality/segments_hourly.sh >> /home/ubuntu/rv4_quality/segments_hourly.log 2>&1
 set -u -o pipefail

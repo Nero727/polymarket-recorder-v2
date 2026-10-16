@@ -9,6 +9,9 @@ unchanged), and the windows that START in H are reported:
                incomplete (segments status not OK), context hour missing (the session existed in the neighbouring
                hour but its chunks are not on the box), not inside the view.
 Not ready (the next run retries): an open part in H-1..H+1 of the session, or hour H+1 not over.
+Deferred (QMS #130 Q130-2; nothing written, retried later): segments.py is launched only outside 00:00-02:59 UTC (the
+nightly sync, seals and stage 3) and only when its enforced end -- the launcher's RuntimeMaxSec, which must equal
+RUN_MAX_S -- falls before the next 00:00 UTC; this is checked again at every launch.
 Provenance: every chunk of the view (name, gz_sha256 from its manifest), segments.py's own `inputs` (package and tool
 sha256), this wrapper's sha256, the registry sha256, the limits and the arguments.
 Output: OUT_DIR/<session>/segments_<session>_<H>.json (+ segments.py's segments file), written once.
@@ -33,6 +36,17 @@ from typing import Optional
 
 FILE_RE = re.compile(r"^(?P<stream>[a-z]+)_(?P<session>.+)_(?P<hour>\d{10})_(?P<part>\d{3})\.(?P<rest>.+)$")
 RUN_MAX_S = 2400                                    # segments.py measured 16 min wall for a 3-hour view at half a core
+MAINT_END_HOUR = 3                                  # 00:00-02:59 UTC: the nightly sync, seals, stage 3 (QMS #130 Q130-2)
+
+
+def launch_allowed(now: float) -> bool:
+    """A validation may start only outside the maintenance window and only if its enforced end (RUN_MAX_S, the
+    scope's RuntimeMaxSec) plus a margin lies before the next 00:00 UTC."""
+    t = time.gmtime(now)
+    if t.tm_hour < MAINT_END_HOUR:
+        return False
+    midnight = calendar.timegm((t.tm_year, t.tm_mon, t.tm_mday, 0, 0, 0)) + 86400
+    return now + RUN_MAX_S + 120 <= midnight
 
 
 def sha256_file(p: Path) -> str:
@@ -59,7 +73,8 @@ def write_once(p: Path, res: dict) -> None:
 
 
 def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, registry: Optional[str],
-         run=subprocess.run, now: Optional[float] = None, prefix: Optional[list] = None) -> str:
+         run=subprocess.run, now: Optional[float] = None, prefix: Optional[list] = None,
+         clock: Optional[callable] = None) -> str:
     """prefix: the capped launcher put before segments.py (segments_hourly.sh: a systemd scope with MemoryMax,
     CPUQuota and RuntimeMaxSec), so a killed or failed segments.py still leaves this unit able to record it."""
     now = time.time() if now is None else now
@@ -119,6 +134,10 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
                           for w in windows]
         write_once(dest, res)
         return res["status"]
+    if prefix and f"RuntimeMaxSec={RUN_MAX_S}" not in prefix:
+        raise ValueError(f"the launcher must cap the run with RuntimeMaxSec={RUN_MAX_S}")
+    if not launch_allowed(time.time() if clock is None else clock()):      # rechecked at every launch (Q130-2)
+        return "deferred"
     out_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="segview_", dir=str(out_dir)) as tmp:
         view = Path(tmp) / sd.name
@@ -192,7 +211,7 @@ if __name__ == "__main__":
                 st = unit(sd, a.hour, Path(a.out_dir), a.package, a.segments_py, a.registry,
                           prefix=a.prefix.split())
                 print(f"segments {sd.name} {a.hour}: {st}")
-                rc = max(rc, 3 if st == "not_ready" else 0)
+                rc = max(rc, 3 if st in ("not_ready", "deferred") else 0)
     except Exception as e:  # noqa: BLE001
         print(f"segments {a.hour}: ERROR {type(e).__name__}: {e}")
         rc = 1

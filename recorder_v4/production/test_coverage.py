@@ -102,17 +102,31 @@ def test_a_disagreeing_heartbeat_without_a_record_is_unknown(tmp_path):
 def test_the_previous_hour_seeds_the_start(tmp_path):
     out = tmp_path / "out"
     out.mkdir()
-    prev = {"sessions": {f"session_{SID}": {"feeds": {"BIN": {"heartbeat_tracked": True,
-                                                              "last_point": [F.T0 - 20, "connected"]}}}}}
+    prev = {"sessions": {f"session_{SID}": {"status": "ok", "feeds": {"BIN": {"heartbeat_tracked": True,
+                                                                              "last_point": [F.T0 - 20, "connected"]}}}}}
     (out / "coverage_dev_2026101513.json").write_text(json.dumps(prev))
     st, res = run(tmp_path)
-    assert secs(res, "BIN") == {"connected": 3600.0} and res["seeded_from"] == "coverage_dev_2026101513.json"
+    assert secs(res, "BIN") == {"connected": 3600.0} and res["seeded_from"]["file"] == "coverage_dev_2026101513.json"
+    assert len(res["seeded_from"]["sha256"]) == 64
+
+
+def test_a_bad_previous_hour_never_seeds(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    prev = {"sessions": {f"session_{SID}": {"status": "input_incomplete", "feeds": {
+        "BIN": {"heartbeat_tracked": True, "last_point": [F.T0 - 20, "connected"]}}}}}
+    (out / "coverage_dev_2026101513.json").write_text(json.dumps(prev))
+    st, res = run(tmp_path)
+    assert secs(res, "BIN")["unknown"] == 10.0
 
 
 def test_missing_or_mismatching_input_is_never_zero(tmp_path):
-    st, res = run(tmp_path / "bad", bad=True)
+    st, res = run(tmp_path / "bad", bad=True)                                     # the ctrl chunk does not verify
     s = res["sessions"][f"session_{SID}"]
-    assert st == "input_incomplete" and s["counts_are_lower_bounds"] and any("does not match" in p for p in s["problems"])
+    assert st == "input_incomplete" and s["counts_are_lower_bounds"] and any("excluded" in p for p in s["problems"])
+    assert s["heartbeats"] == 0 and s["sink"].startswith("unknown")                 # nothing of it was counted
+    assert secs(res, PM) == {"unknown": 3600.0} and s["feeds"][PM]["last_point"] is None   # whole hour, no seed
+    assert s["feeds"][PM]["epochs"]["1"]["msgs"] == 900                             # verified chunks still count
     st, res = run(tmp_path / "part", part=True)
     assert st == "not_ready" and res is None and not (tmp_path / "part" / "out").exists()
 
