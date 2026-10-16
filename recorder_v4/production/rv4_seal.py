@@ -10,7 +10,9 @@ and checks; any failed check makes the session (and the seal) `incomplete`, with
 an incomplete seal:
   - every manifest is readable, complete and its gz is present (sizes as recorded);
   - no open .part, no .failed / .recovered artefact and no other unrecognised file of the session belongs to an hour
-    of the day (QMS #128 R1: such evidence keeps the session in the seal as incomplete, even with no valid chunk);
+    of the day (QMS #128 R1, #128r1: every file of the day is evidence, so such a session stays in the seal as
+    incomplete even with no valid chunk); a backup reference file is recognised only by its exact name
+    (pmb_<session>_<hour>_<part>.ref.gz / .ref.manifest.json) and only beside its source chunk manifest;
   - each stream's parts within each hour are 1..k without gaps;
   - the day's ordinals are covered by the manifests: sum(raw_lines) == last - first + 1 (ordinals are global, so
     streams interleave); within a stream the chunks' ordinal ranges do not overlap;
@@ -42,6 +44,7 @@ from pathlib import Path
 CATCH_UP_DAYS = 14
 DAY_FILE_RE = re.compile(r"^[a-z]+_.+_(?P<hour>\d{10})_\d{3}\.")      # any file of a chunk's hour (artefacts too)
 CHUNK_RE = re.compile(r"^(?P<stream>[a-z]+)_(?P<session>.+)_(?P<hour>\d{10})_(?P<part>\d{3})\.(?P<kind>jsonl\.gz|manifest\.json|jsonl\.part)$")
+REF_RE = re.compile(r"^pmb_(?P<session>.+)_(?P<hour>\d{10})_(?P<part>\d{3})\.ref\.(?:gz|manifest\.json)$")   # pmb_ref pairs
 
 
 def load(p: Path):
@@ -56,17 +59,22 @@ def seal_session(sd: Path, day: str, prev: dict | None) -> dict:
     names = sorted(os.listdir(sd))
     reasons, chunks, evidence = [], [], False
     for n in names:
-        if (".failed." in n or ".recovered." in n) and f"_{day}" in n:
+        f = DAY_FILE_RE.match(n)
+        if f and f.group("hour").startswith(day):
+            evidence = True                                   # QMS #128r1: every file of the day is evidence
+        artefact = ".failed." in n or ".recovered." in n
+        if artefact and f"_{day}" in n:
             reasons.append(f"failure or recovery artefact {n}")
             evidence = True
         m = CHUNK_RE.match(n)
         if not m or not m.group("hour").startswith(day):
-            f = DAY_FILE_RE.match(n)
-            if f and f.group("hour").startswith(day) and ".ref." not in n and not (".failed." in n or ".recovered." in n):
-                reasons.append(f"unrecognised file of the day {n}")      # e.g. a publish leftover (.tmp, orphan)
-                evidence = True
+            if f and f.group("hour").startswith(day) and not artefact:
+                r = REF_RE.match(n)
+                if r is None or r.group("session") != sid:    # e.g. a .tmp or .refwip leftover, an orphan
+                    reasons.append(f"unrecognised file of the day {n}")
+                elif f"pmb_{sid}_{r.group('hour')}_{r.group('part')}.manifest.json" not in names:
+                    reasons.append(f"reference without its source chunk manifest {n}")
             continue
-        evidence = True
         if m.group("kind") == "jsonl.part":
             reasons.append(f"open chunk {n}")
         elif m.group("kind") == "manifest.json":

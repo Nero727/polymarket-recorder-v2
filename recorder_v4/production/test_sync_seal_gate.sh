@@ -51,7 +51,8 @@ case $cmd in
 esac
 EOF
   printf '#!/bin/bash\nargs=(); for a in "$@"; do [ "$a" = -n ] || args+=("$a"); done; exec "${args[@]}"\n' > $SB/bin/sudo
-  printf '#!/bin/bash\nexit 0\n' > $SB/bin/flock
+  printf '#!/bin/bash\n[ -n "${FAIL_LOCK:-}" ] && [ "$1" = -w ] && exit 1\nexit 0\n' > $SB/bin/flock   # -w: the compaction lock
+  : > $SB/pmb.lock
   cat > $SB/bin/python3 <<'EOF'
 #!/bin/bash
 # Windows Python prints relative paths with backslashes and lines with CRLF; the box (Linux) prints / and LF
@@ -60,6 +61,7 @@ python "$@" | tr '\\' '/' | tr -d '\r'
 EOF
   chmod +x $SB/bin/*
   sed -e "s#/home/ubuntu#$SB/home#g" -e "s#/srv/rv4prod/raw#$SB/raw#g" -e "s#/var/lib/rv4_seal#$SB/seal#g" \
+      -e "s#/run/lock/rv4_pmb_ref.lock#$SB/pmb.lock#g" \
       -e "s#/usr/local/lib/rv4prod#$SB/lib#g" -e "s#/var/lib/polybot_recorder/raw_v4#$SB/legacy#g" \
       $HERE/sync_rv4raw.sh > $SB/sync.sh
 }
@@ -80,6 +82,13 @@ echo "B: the seal upload fails -> the sync completes, nothing deleted"
 setup
 rc=$(FAIL_SEAL_UPLOAD=1 run)
 check "exit 0, DONE, failure logged" '[ "$rc" = 0 ] && log | grep -q "sync DONE" && log | grep -q "SEAL FAILED"'
+check "no chunk deleted" '[ "$(gz $D1)" = 2 ] && [ "$(gz $D2)" = 2 ] && ! log | grep -q "DELETED"'
+[ -n "${KEEP_SB:-}" ] || rm -rf $SB
+
+echo "C: the compaction lock is not obtained -> no seal written, the sync completes, nothing deleted"
+setup
+rc=$(FAIL_LOCK=1 run)
+check "exit 0, DONE, failure logged, no seal" '[ "$rc" = 0 ] && log | grep -q "sync DONE" && log | grep -q "SEAL FAILED.*compaction lock" && [ -z "$(ls $SB/seal)" ]'
 check "no chunk deleted" '[ "$(gz $D1)" = 2 ] && [ "$(gz $D2)" = 2 ] && ! log | grep -q "DELETED"'
 [ -n "${KEEP_SB:-}" ] || rm -rf $SB
 

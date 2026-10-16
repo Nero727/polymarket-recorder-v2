@@ -17,7 +17,7 @@ G=/home/ubuntu/.config/gdrive/sync_rv4raw.sh; LIB=/usr/local/lib/rv4prod; RAW=/s
 FILES="sync_rv4raw.sh rv4_seal.py restore_test.py pmb_stage3.py pmb_ref.py restore_test.sh pm_chain_coverage.py pm_chain_hourly.sh pmb_stage3.sh"
 SEALDIR=/var/lib/rv4_seal
 pin() { case $1 in
-  sync_rv4raw.sh) echo 3c4dd3298b0c45eb3e9d161d398560faf3c0d25dd232ecb6c82deb66e861f352;; rv4_seal.py) echo 642f3d135f468679cdb5f65ea150deb4779d33a78503642bc8a90de04fa8b399;; restore_test.py) echo 2f0a0f9ab0cea85689b6652d6f3be0da94343176013aa336291d4bf21a6abac0;;
+  sync_rv4raw.sh) echo 1e90f4ebfbb55a3e9c1bfaa9feb04771e89b62947ee16f5cfe3c782d0c393266;; rv4_seal.py) echo 97e5efe98d492c08269d1480a44dc7ba1123b9bc9fbbc1990af60aa8d1d7a431;; restore_test.py) echo 2f0a0f9ab0cea85689b6652d6f3be0da94343176013aa336291d4bf21a6abac0;;
   pmb_stage3.py) echo 8147d3686c5781a5b9326496ad5229bf017f0f103716e3410cee55da1323d0ab;; pmb_ref.py) echo 892c36b6262a956a6ffa21ceb5ea4df0c7670f889d0ac431776476290e7be902;; restore_test.sh) echo aeecd6744ef6b3448ce68df6a8e6f926baff7c216274004d45e51c60c1ee7f58;;
   pm_chain_coverage.py) echo af44b729c4218bcc3cd4bd0b0c24a76eae77fd450152f5097ac8a6de6c34f1aa;; pm_chain_hourly.sh) echo a31050ab87ea538ae219f932005a53c0ad7559557e508ec8f339728eee8a1c7c;; pmb_stage3.sh) echo 1211806bbe4f4d1f93172de57bba2854e99e3c01d4fe49edeaac40a7f5e492d7;;
   esac; }

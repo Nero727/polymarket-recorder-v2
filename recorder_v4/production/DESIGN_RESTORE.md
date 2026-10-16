@@ -78,7 +78,11 @@ Do R1–R6 close? Approve this revision for building?
 - **Seal statuses** complete / incomplete / `empty`.  QMS #128 R1: `empty` only when no file of any session belongs to
   the day; any day evidence (an open part, a failed/recovered artefact, an unreadable or incomplete manifest, a gz
   without manifest, an unrecognised leftover such as a .tmp) keeps its session in the seal as `incomplete` with the
-  reasons, even when no valid chunk remains.  The day restore accepts complete and empty seals only.
+  reasons, even when no valid chunk remains.  The day restore accepts complete and empty seals only.  QMS #128r1: every
+  file of the day is evidence; a backup reference file is recognised only by its exact name
+  (`pmb_<session>_<hour>_<part>.ref.gz` / `.ref.manifest.json`) beside its source chunk manifest, anything else
+  (an orphan reference, a `.refwip`, any other name) is a reason.  The sync holds the compaction's lock while sealing,
+  so a `.refwip` seen then is a real leftover; without the lock in 30 min it seals nothing that run.
 - **Seal gate on every deletion (QMS #128 R2).** Catch-up seals every day up to yesterday that still has a file on the
   box and no seal yet -- holes and older days included -- oldest first, at most 14 per run (the rest the next run).
   The sync deletes a chunk pair only when its day's seal is on Drive md5-equal to the local seal (checked per pair in

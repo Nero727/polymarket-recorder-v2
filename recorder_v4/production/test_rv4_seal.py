@@ -122,6 +122,10 @@ def test_day_evidence_without_a_valid_chunk_is_incomplete_never_empty(tmp_path):
         "failed": lambda sd: (sd / "pm_S1_2026101513_001.failed.manifest.json").write_text("{}"),
         "bad_manifest": lambda sd: (sd / "pm_S1_2026101513_001.manifest.json").write_text("{"),
         "tmp_leftover": lambda sd: (sd / "pm_S1_2026101513_001.jsonl.gz.tmp").write_bytes(b"x"),
+        "ref_only": lambda sd: [(sd / f"pmb_S1_2026101513_001.ref.{x}").write_bytes(b"x") for x in ("gz", "manifest.json")],
+        "ref_body_only": lambda sd: (sd / "pmb_S1_2026101513_001.ref.gz").write_bytes(b"x"),
+        "refwip_leftover": lambda sd: (sd / "pmb_S1_2026101513_001.ref.gz.refwip").write_bytes(b"x"),
+        "odd_ref_name": lambda sd: (sd / "pm_S1_2026101513_001.ref.junk").write_bytes(b"x"),
     }.items():
         sd = tmp_path / name / "dev" / "session_S1"
         sd.mkdir(parents=True)
@@ -129,6 +133,17 @@ def test_day_evidence_without_a_valid_chunk_is_incomplete_never_empty(tmp_path):
         r = R.seal(str(tmp_path / name), "dev", "20261015", str(tmp_path / name / "seal"))
         assert r["status"] == "incomplete" and r["sessions"]["S1"]["status"] == "incomplete", name
         assert r["sessions"]["S1"]["reasons"], name
+
+
+def test_a_backup_chunk_with_its_reference_pair_seals_complete_a_stray_reference_does_not(tmp_path):
+    rows = [("pmb", "2026101513", 1, 1, 5), ("ctrl", "2026101513", 1, 2, 5)]
+    sd = session(tmp_path, "second", "S1", rows)
+    for x in ("gz", "manifest.json"):
+        (sd / f"pmb_S1_2026101513_001.ref.{x}").write_bytes(b"x")                      # beside its source
+    assert R.seal(str(tmp_path), "second", "20261015", str(tmp_path / "seal"))["status"] == "complete"
+    (sd / "pmb_S1_2026101513_002.ref.gz").write_bytes(b"x")                              # no source for part 2
+    r = R.seal(str(tmp_path), "second", "20261015", str(tmp_path / "seal2"))
+    assert r["status"] == "incomplete" and any("without its source" in x for x in r["sessions"]["S1"]["reasons"])
 
 
 def test_a_closed_session_is_anchored_by_its_final_manifest(tmp_path):

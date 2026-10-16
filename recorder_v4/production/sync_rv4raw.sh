@@ -34,6 +34,7 @@ LEGACY=/var/lib/polybot_recorder/raw_v4
 LEGACY_DEST="drive:Task 7 GM Data"
 RETAIN_MIN=${RETAIN_MIN:-1440}                       # keep the last 24 h on the box
 SEALS=/var/lib/rv4_seal                              # day seals, <namespace>/<YYYYMMDD>.json (QMS #127r1, #128)
+PMB_LOCK=/run/lock/rv4_pmb_ref.lock                  # the hourly compaction's lock (pmb_ref.py, non-blocking there)
 DRYRUN=${DRYRUN:-0}
 fail() { echo "  FAILED: $*"; echo "[$(date -u +'%F %T UTC')] rv4raw sync ABORTED"; exit 1; }
 {
@@ -94,14 +95,21 @@ fail() { echo "  FAILED: $*"; echo "[$(date -u +'%F %T UTC')] rv4raw sync ABORTE
   # files on the box, from the local chunks, BEFORE the local cleanup below; uploaded with --immutable (a seal on Drive
   # is never replaced) and md5-verified.  The cleanup deletes a pair only when its day's seal is on Drive md5-equal to
   # the local seal (checked per pair below), so a failed or missing seal keeps that day's chunks; the next run retries.
-  # An incomplete seal is uploaded like any other; it records the day, it certifies nothing.
-  if python3 -I /usr/local/lib/rv4prod/rv4_seal.py "$SRC" "$NS" "$SEALS" --catch-up > "$T/seal.out" 2>&1 \
+  # An incomplete seal is uploaded like any other; it records the day, it certifies nothing.  The compaction's lock is
+  # held while sealing (QMS #128r1), so no compaction writes .refwip files meanwhile (one found is a real leftover).
+  : > "$T/seal.out"
+  locked=1
+  if [ -e "$PMB_LOCK" ]; then
+    exec 6< "$PMB_LOCK" && flock -w 1800 6 || { locked=0; echo "compaction lock not obtained in 30 min" > "$T/seal.out"; }
+  fi
+  if [ $locked = 1 ] && python3 -I /usr/local/lib/rv4prod/rv4_seal.py "$SRC" "$NS" "$SEALS" --catch-up > "$T/seal.out" 2>&1 \
      && rclone copy "$SEALS/$NS" "$DEST/$NS/seal" --immutable -q \
      && rclone check "$SEALS/$NS" "$DEST/$NS/seal" --one-way > /dev/null 2>&1; then
     echo "  seals: $(cut -c1-300 "$T/seal.out" | tr '\n' ' ')"
   else
     echo "  SEAL FAILED (unsealed days keep their chunks): $(cut -c1-300 "$T/seal.out" | tr '\n' ' ')"
   fi
+  [ -e "$PMB_LOCK" ] && exec 6<&-                     # release the compaction lock
   # --- local cleanup: delete only what Drive holds byte-identically (md5), keep the last RETAIN_MIN minutes.
   # QMS #110: only ORDINARY finished chunk pairs are pruned -- X.jsonl.gz together with X.manifest.json, where the
   # manifest says status=complete and part_kept=false, its gz is X.jsonl.gz, and no X.jsonl.part and no X.recovered.*
