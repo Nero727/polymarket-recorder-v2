@@ -29,7 +29,9 @@ SOURCES = ("main", "backup", "union")
 FIELDS = ("outcome", "reasons", "core_groups", "missing_certain_groups", "missing_certain_buckets",
           "notified_undecided_buckets", "boundary_groups", "ws_only")
 NOTE = ("Certain-miss counts are lower bounds within the checked windows only; no rate is stated for unsampled "
-        "windows, the day or the market.  NO_CERTAIN_MISS is not a completeness certificate (QMS #122r2).")
+        "windows, the day or the market.  NO_CERTAIN_MISS is not a completeness certificate (QMS #122r2).  Where a "
+        "source's capture is partial (it started, ended or paused inside the receive interval), its certain misses "
+        "include settlements outside its capture span: they describe the capture, not the connection's quality.")
 
 
 def coverage(out_dir: str, day: str) -> Optional[dict]:
@@ -56,6 +58,9 @@ def coverage(out_dir: str, day: str) -> Optional[dict]:
             r = json.loads(results[wts].read_text())
             rec["checked"] = True
             rec["sources"] = {s: {f: o.get(f) for f in FIELDS if f in o} for s, o in r.get("outcome", {}).items()}
+            rec["capture"] = ({s: {k: c.get(k) for k in ("partial", "first_recv", "last_recv", "gaps")}
+                               for s, c in r["capture"].items()} if isinstance(r.get("capture"), dict)
+                              else "not recorded (checked before the capture-span field, QMS #129)")
             for s, o in rec["sources"].items():
                 t = totals.setdefault(s, {"windows": {}, "core_groups_decided": 0, "missing_certain_groups": 0})
                 t["windows"][o.get("outcome")] = t["windows"].get(o.get("outcome"), 0) + 1

@@ -1,7 +1,8 @@
 #!/bin/bash
 # One supervised restore test of the raw archive from Drive (DESIGN_RESTORE.md revision 1; QMS #127r1), by hand:
 #   nohup setsid /home/ubuntu/rv4_quality/restore_test.sh SCOPE >> /home/ubuntu/rv4_quality/restore.log 2>&1 &
-# SCOPE = session:<ns>/<session id> | day:<YYYYMMDD> | chunk:<ns>/<session dir>/<pmb gz>.  One restore at a time (lock).
+# SCOPE = session:<ns>/<session id> | day:<YYYYMMDD>[/<ns>] | chunk:<ns>/<session dir>/<pmb gz>.  One heavy job at a
+# time: the restore waits (up to 2 h) for the shared lock held by the hourly validation.
 # The supervisor (outside the cap) starts the capped worker and publishes one result,
 # restore/restore_<scope>_<invocation>.json, which is then copied to Drive "Recorder v4 quality/restore".
 set -u -o pipefail
@@ -9,8 +10,8 @@ Q=/home/ubuntu/rv4_quality; R=$Q/restore; P=/usr/local/lib/rv4prod/restore_test.
 echo "[$(date -u +'%F %T UTC')] restore test ${1:-?} START"
 [ $# = 1 ] || { echo "  usage: restore_test.sh SCOPE"; exit 1; }
 mkdir -p $R || exit 1
-exec 9> $R/.lock || exit 1
-flock -n 9 || { echo "  another restore test is running; nothing done"; exit 1; }
+exec 9> $Q/.heavy.lock || exit 1               # shared with the hourly validation (QMS #129 R6): one heavy job at a time
+flock -w 7200 9 || { echo "  another heavy job held the lock for 2 h; nothing done"; exit 1; }
 /usr/bin/python3 -I $P supervise "$1" $R > $R/.supervise.out 2>&1
 rc=$?
 echo "  exit $rc: $(head -c 1500 $R/.supervise.out)"

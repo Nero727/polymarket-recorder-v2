@@ -427,6 +427,8 @@ class Run:
     def plan_day(self, day: str, only_ns: Optional[str] = None) -> None:
         prev_day, next_day = day_shift(day, -1), day_shift(day, 1)
         seals = {}
+        self.res["scope_coverage"] = (f"partial: namespace {only_ns} only (not a combined-day check)" if only_ns
+                                      else "both namespaces")             # QMS #129 R6
         for ns in (only_ns,) if only_ns else ("dev", "second"):   # all anchors and boundaries before any download
             lst = self.drive.listing(ns, "seal") or {}
             if f"{day}.json" not in lst:

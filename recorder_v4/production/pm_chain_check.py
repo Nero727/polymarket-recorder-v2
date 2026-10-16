@@ -16,7 +16,8 @@ Core: groups in blocks [first block with time >= wts+10, first block with time >
 certificate), INCONCLUSIVE (reasons), and NOT_READY (retried; after 20 h past the window end the window is closed as
 INCONCLUSIVE inputs_expired, before the 24 h prune of local chunks).  Per window: pm_chain_<wts>.json and
 pm_chain_<wts>_rpc.jsonl.gz (every RPC request and response of the resolving attempt), published once (temporary file,
-fsync, hard link); state.json (cursor and pending windows) replaced atomically.
+fsync, hard link); state.json (cursor and pending windows) replaced atomically.  Each report also records, per
+source, its `capture` span inside the receive interval (capture_span; descriptive, outcomes unchanged; QMS #129).
 
 Memory: logs are kept only as normalized identity tuples; RPC responses are streamed to the evidence file.
 
@@ -269,6 +270,34 @@ def capture_files(ns_dir: Path, stream: str, lo: float, hi: float) -> list:
     return out
 
 
+CAPTURE_GAP_S = 10.0
+
+
+def capture_span(files: list, lo: float, hi: float) -> dict:
+    """Descriptive (QMS #129; additive, outcomes unchanged): how much of the receive interval [lo, hi] the source's
+    selected chunks span by their manifests' receive times -- first and last receive time, the gaps between
+    consecutive chunks longer than CAPTURE_GAP_S, and `partial` when the capture starts or ends more than
+    CAPTURE_GAP_S inside the interval or has such a gap (e.g. a capture started during the interval)."""
+    spans = []
+    for gz in files:
+        try:
+            m = json.load(open(str(gz)[:-len(".jsonl.gz")] + ".manifest.json"))
+            spans.append((float(m["first_recv_wall"]), float(m["last_recv_wall"])))
+        except (OSError, ValueError, KeyError, TypeError):
+            return {"partial": None, "why": f"unreadable manifest of {Path(gz).name}"}
+    if not spans:
+        return {"partial": True, "first_recv": None, "last_recv": None, "gaps": []}
+    spans.sort()
+    gaps, end = [], spans[0][1]
+    for a, b in spans[1:]:
+        if a - end > CAPTURE_GAP_S and a > lo and end < hi:
+            gaps.append([max(end, lo), min(a, hi)])
+        end = max(end, b)
+    first, last = spans[0][0], end
+    return {"first_recv": first, "last_recv": last, "gaps": gaps[:20],
+            "partial": first > lo + CAPTURE_GAP_S or last < hi - CAPTURE_GAP_S or bool(gaps)}
+
+
 def notifications(files: list, tokens: set, lo: float, hi: float) -> dict:
     """identity -> {event, first_t, receptions}: last_trade_price events of the tokens received in [lo, hi],
     deduplicated by their full field set (QMS #122 R3)."""
@@ -379,6 +408,7 @@ def check_window(raw: Path, wts: int, a: Rpc, b: Rpc, now: float) -> dict:
             files[s] = capture_files(raw / ns, st, wts - PAD_BEFORE_S, W)
         except LookupError as e:
             files[s], unavailable[s] = [], str(e)
+    res["capture"] = {s: capture_span(files[s], wts - PAD_BEFORE_S, W) for s in files if s not in unavailable}
     if len(unavailable) == 2:
         return {**res, "outcome": {**{s: {"outcome": "INCONCLUSIVE", "reasons": [unavailable[s]]} for s in unavailable},
                                    "union": {"outcome": "INCONCLUSIVE", "reasons": list(unavailable.values())}}}

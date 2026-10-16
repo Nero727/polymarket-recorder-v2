@@ -299,3 +299,16 @@ def test_invalid_manifest_spans_fail_closed_and_only_for_their_source(tmp_path):
         assert r["outcome"]["union"]["outcome"] == "INCONCLUSIVE"
         man.unlink()
         (sd / "pm_S_2026101515_005.jsonl.gz").unlink()
+
+
+def test_capture_span_marks_a_capture_that_starts_late_or_pauses(tmp_path):
+    def ch(i, a, b):
+        (tmp_path / f"pmb_x_{i:03d}.manifest.json").write_text(json.dumps({"first_recv_wall": a, "last_recv_wall": b}))
+        return tmp_path / f"pmb_x_{i:03d}.jsonl.gz"
+    full = C.capture_span([ch(1, 900.0, 1500.0), ch(2, 1500.5, 4000.0)], 1000.0, 3000.0)
+    assert full["partial"] is False and full["gaps"] == []
+    late = C.capture_span([ch(3, 1400.0, 4000.0)], 1000.0, 3000.0)                  # started inside the interval
+    assert late["partial"] is True and late["first_recv"] == 1400.0
+    gap = C.capture_span([ch(4, 900.0, 1500.0), ch(5, 1540.0, 4000.0)], 1000.0, 3000.0)
+    assert gap["partial"] is True and gap["gaps"] == [[1500.0, 1540.0]]
+    assert C.capture_span([], 1000.0, 3000.0)["partial"] is True

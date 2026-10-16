@@ -75,3 +75,28 @@ Results go to Drive "Recorder v4 quality/restore" as today; a failure is reporte
 2. B: anything required for provenance that this omits?
 3. C: is the record schema and the scope (union certain misses only) correct under your #126.4-6 constraints?
 4. D: is the monthly choice of day sound?
+
+## Implementation (built for code review #130; response to #129 R1-R6)
+- **R1 (A):** `segments_unit.py` reports only windows starting in H; validated windows copy segments.py's per-leg split
+  unchanged (valid_unqualified = otherwise-valid time without G10; quarantined/excluded/unknown with reasons); every
+  other case is `unvalidated` with its reason (run failed, inventory incomplete, context hour missing, not inside the
+  view, not reported).  The scope caps wrap segments.py only, so a killed run is still recorded.
+- **R2 (B):** `coverage.py` timelines come from evidence only: open/close records and the 30-s heartbeats (a heartbeat
+  lists every active feed; absence counts only for feeds the heartbeats track); disagreeing points without a change
+  record, and unseeded starts, are `unknown`; seeding from the previous hour's output within 60 s.  Sink deltas need
+  two heartbeats, else `unknown`; any input problem gives `input_incomplete` with counts marked as lower bounds.
+- **R3:** every output names its inputs (chunk gz sha256, evidence sha256, registry sha256, timing evidence or
+  `missing`), the tool's own sha256, arguments and limits; coverage enumerates every session with files in the hour.
+- **R4/R5 (C):** `chain_recovered.py` decodes amounts only from the taker's OrderFilled in the saved receipt (asset 0
+  = collateral, amounts equal to the OrdersMatched words, side flag consistent), else `withheld`; zero shares give a
+  null price; block_time only from a saved header; finality from the result's finalized heads; a header with
+  status recovered / no_certain_miss / inconclusive / input_failed is always written.  Tried on 17 real windows: 17
+  settlements recovered, all decoded.
+- **R6:** caps per job (segments 400 MB / 50 % / 40 min; coverage 300 MB / 50 % / 20 min; chain_recovered 250 MB);
+  the shared heavy lock serializes validation and restores (validation skips, restores wait up to 2 h); validation
+  never runs 00:00-02:59 UTC (sync, seals, stage 3) and needs >= 6.5 GB free; the monthly restore labels a
+  namespace-only result `partial` (restore_test.py `scope_coverage`).
+- **Own additions:** the chain check records each source's `capture` span inside its receive interval (additive,
+  outcomes unchanged) after its first window scored the backup as missing 906/906 while the backup had started 23
+  minutes into that window's receive interval; its coverage labels show it.  The daily chrony extract is a root cron
+  file running `health_chrony.sh` (only the time and the chrony CSV of each health line).

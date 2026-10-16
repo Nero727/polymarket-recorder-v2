@@ -15,8 +15,16 @@ sys.path.insert(0, str(HERE))
 import pmb_ref as P  # noqa: E402
 import pmb_stage3 as S  # noqa: E402
 import test_pmb_ref as F  # noqa: E402  (fixtures: scenario, write_chunk, env, payload)
+import pytest  # noqa: E402
 
 NOW = F.T0 + 30 * 3600                                               # 30 h after the chunk
+
+
+@pytest.fixture(autouse=True)
+def roomy_disk(monkeypatch):
+    """The fixtures compact with pmb_ref, which admits a run only with enough free space on the host; the tests must
+    not depend on the workstation's disk (the supervisor tests pass their own `free`)."""
+    monkeypatch.setattr(P, "free_bytes", lambda p: 10 ** 13)
 
 
 def md5(p):

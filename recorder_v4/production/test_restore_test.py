@@ -19,6 +19,14 @@ import pmb_stage3 as S  # noqa: E402
 import restore_test as R  # noqa: E402
 import rv4_seal  # noqa: E402
 import test_pmb_ref as F  # noqa: E402  (env, payload, SLUG, T0)
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def roomy_disk(monkeypatch):
+    """The fixtures compact with pmb_ref, which admits a run only with enough free space on the host; the tests must
+    not depend on the workstation's disk."""
+    monkeypatch.setattr(P, "free_bytes", lambda p: 10 ** 13)
 
 M1, A1, C0, B0 = "1792070000_aaaa0001", "1792085000_bbbb0002", "1792050000_cccc0003", "1792000000_dddd0004"
 N = 40                                                              # pm / pmb messages in hour 14
