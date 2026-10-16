@@ -11,7 +11,8 @@ unchanged), and the windows that START in H are reported:
 Not ready (the next run retries): an open part in H-1..H+1 of the session, or hour H+1 not over.
 Deferred (QMS #130 Q130-2; nothing written, retried later): segments.py is launched only outside 00:00-02:59 UTC (the
 nightly sync, seals and stage 3) and only when its enforced end -- the launcher's RuntimeMaxSec, which must equal
-RUN_MAX_S -- falls before the next 00:00 UTC; this is checked again at every launch.
+RUN_MAX_S -- falls before the next 00:00 UTC; this is checked immediately before each launch.  The command line (the
+production path) requires such a capped launcher; the function also accepts none, for tests only.
 Provenance: every chunk of the view (name, gz_sha256 from its manifest), segments.py's own `inputs` (package and tool
 sha256), this wrapper's sha256, the registry sha256, the limits and the arguments.
 Output: OUT_DIR/<session>/segments_<session>_<H>.json (+ segments.py's segments file), written once.
@@ -136,8 +137,6 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
         return res["status"]
     if prefix and f"RuntimeMaxSec={RUN_MAX_S}" not in prefix:
         raise ValueError(f"the launcher must cap the run with RuntimeMaxSec={RUN_MAX_S}")
-    if not launch_allowed(time.time() if clock is None else clock()):      # rechecked at every launch (Q130-2)
-        return "deferred"
     out_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="segview_", dir=str(out_dir)) as tmp:
         view = Path(tmp) / sd.name
@@ -150,6 +149,8 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
         out_prefix = Path(tmp) / "out"
         cmd = list(prefix or []) + [sys.executable, "-I", segments_py, package, str(view), registry or "",
                                     str(out_prefix)]
+        if not launch_allowed(time.time() if clock is None else clock()):  # immediately before launch (#130r1 N1)
+            return "deferred"                                               # (the view is removed with tmp)
         try:
             p = run(cmd, capture_output=True, timeout=RUN_MAX_S + 300)  # the scope's RuntimeMaxSec ends it first
             rc, err = p.returncode, (p.stderr or b"")[-500:].decode("utf-8", "replace")
@@ -201,8 +202,12 @@ if __name__ == "__main__":
     ap.add_argument("package")
     ap.add_argument("segments_py")
     ap.add_argument("--registry")
-    ap.add_argument("--prefix", default="", help="the capped launcher before segments.py (space separated)")
+    ap.add_argument("--prefix", required=True, help="the capped launcher before segments.py (space separated); it "
+                                                    f"must contain RuntimeMaxSec={RUN_MAX_S} (#130r1 N1)")
     a = ap.parse_args()
+    if f"RuntimeMaxSec={RUN_MAX_S}" not in a.prefix.split():
+        print(f"segments {a.hour}: ERROR the launcher must cap the run with RuntimeMaxSec={RUN_MAX_S}")
+        sys.exit(1)
     rc = 0
     try:
         for sd in sorted(Path(a.raw_ns_dir).glob("session_*")):

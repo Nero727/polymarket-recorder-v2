@@ -126,6 +126,7 @@ def test_missing_or_mismatching_input_is_never_zero(tmp_path):
     assert st == "input_incomplete" and s["counts_are_lower_bounds"] and any("excluded" in p for p in s["problems"])
     assert s["heartbeats"] == 0 and s["sink"].startswith("unknown")                 # nothing of it was counted
     assert secs(res, PM) == {"unknown": 3600.0} and s["feeds"][PM]["last_point"] is None   # whole hour, no seed
+    assert s["feeds"]["BOOK"]["timeline"] == [[F.T0, F.T0 + 3600, "unknown"]]      # also without state evidence
     assert s["feeds"][PM]["epochs"]["1"]["msgs"] == 900                             # verified chunks still count
     st, res = run(tmp_path / "part", part=True)
     assert st == "not_ready" and res is None and not (tmp_path / "part" / "out").exists()

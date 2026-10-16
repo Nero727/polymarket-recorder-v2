@@ -8,7 +8,8 @@ against the manifest); the session manifest; the market registry (dev); the hour
 previous hour's coverage output (seeding).  QMS #130 Q130-1: every chunk is verified BEFORE it is read (gz sha256,
 raw sha256, line count); only verified chunks contribute.  A missing or mismatching chunk or manifest, a chunk without
 manifest, or a failure/recovery artefact of the hour makes the session's hour `input_incomplete`: its counts (from the
-verified chunks only) are lower bounds, every timeline of that session-hour is `unknown` for the whole hour, and
+verified chunks only) are lower bounds, every feed's timeline of that session-hour (also of feeds without state
+evidence) is `unknown` for the whole hour, and
 nothing of it seeds the next hour (seeding uses only a previous session-hour with status ok).  Every input is
 recorded with its gz and manifest sha256, the seed file with its sha256.
 
@@ -204,9 +205,10 @@ def scan_session(sd: Path, hour: str, seed: dict) -> dict:
         eps = {}
         for e, d in fd.epochs.items():
             eps[e] = {k: v for k, v in d.items() if not k.startswith("_")}
+        evidence = bool(pts) or str(name) in tracked or bool(problems)    # #130r1 N2: a bad hour is unknown for all
         out_feeds[str(name)] = {"epochs": eps, "heartbeat_tracked": str(name) in tracked,
-                                "timeline": merged if pts or str(name) in tracked else "no state evidence",
-                                "seconds_by_state": totals if pts or str(name) in tracked else None,
+                                "timeline": merged if evidence else "no state evidence",
+                                "seconds_by_state": totals if evidence else None,
                                 "last_point": [pts[-1][0], pts[-1][1]] if pts and not problems else None}
     sink = None
     if len(heartbeats) >= 2:
