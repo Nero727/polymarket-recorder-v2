@@ -19,7 +19,8 @@ SID, H = "1792060000_aaaa0001", "2026101514"
 H0 = calendar.timegm(time.strptime(H, "%Y%m%d%H"))
 NOW = H0 + 3 * 3600
 NO_SCOPE = lambda name, cap, max_s: []                                   # noqa: E731
-FAST = lambda cmd, name, max_s, mem: U.run_watched(cmd, name, max_s, mem, kill=lambda n: None, poll_s=0.05)  # noqa: E731
+FAST = lambda cmd, name, max_s, mem, on_stop: U.run_watched(cmd, name, max_s, mem, on_stop,  # noqa: E731
+                                                            kill=lambda n: True, alive=lambda n: False, poll_s=0.05)
 
 
 @pytest.fixture(autouse=True)
@@ -41,7 +42,10 @@ class Mem:
         return self.a
 
     def pressure(self):
-        return self.p
+        return self.p() if callable(self.p) else self.p
+
+    def check(self):
+        return self.pressure()
 
 
 SEG = '''import json, sys
@@ -157,7 +161,10 @@ def test_admission_defers_a_young_hour_and_an_old_hour_runs_without_g10(tmp_path
     st, r = run(tmp_path / "young", g10=True, mem=Mem(available=800, need=1200))
     assert st == "deferred" and r is None
     st, r = run(tmp_path / "old", g10=True, mem=Mem(available=800, need=1200), now=H0 + 3600 + U.OLD_HOUR_S + 60)
-    assert r["g10"]["status"] == "G10 deferred: memory" and r["segments"]["view"]["g10_evidence"] is None
+    assert st == "deferred" and r is None                    # Q134-1: segments admission applies to every hour
+    st, r = run(tmp_path / "last", g10=True, mem=Mem(available=800, need=1200), now=H0 + 3600 + U.LAST_CHANCE_S + 60)
+    assert st == "unvalidated" and {w["reason"] for w in r["windows"]} == {"memory not admitted before the chunks age out"}
+    assert r["g10"]["status"] == "G10 deferred: memory"
 
 
 def test_pressure_stops_the_stage_and_switches_g10_off(tmp_path):
@@ -182,7 +189,7 @@ def test_the_memory_budget_and_pressure_come_from_the_system_files(tmp_path):
         (cg / d / "memory.current").write_text(f"{cur}\n")
     (cg / "recorder_v4.service" / "memory.pressure").write_text("some avg10=0.00 avg60=0.00 avg300=0.00 total=1\n")
     m = U.Memory(tmp_path / "meminfo", cg)
-    n = m.need(500)
+    n = m.need(500)                                                                 # the login session: uncapped
     assert n["available_mib"] == 1000 and n["recorder_headroom_mib"] == 27 and n["aux_headroom_mib"] == 50
     assert n["running_scopes_headroom_mib"] == 240 and n["need_mib"] == 500 + 27 + 50 + 240 + U.HOST_RESERVE_MIB
     assert m.pressure() is None
@@ -195,3 +202,51 @@ def test_the_memory_budget_and_pressure_come_from_the_system_files(tmp_path):
 def test_pressure_before_launch_starts_nothing(tmp_path):
     st, r = run(tmp_path, mem=Mem(pressure="MemAvailable 250 MiB below the 300 MiB reserve"))
     assert st == "deferred" and r is None and (tmp_path / "out" / "G10_OFF").exists()
+
+
+def test_missing_or_invalid_telemetry_fails_closed(tmp_path):
+    (tmp_path / "meminfo").write_text("MemAvailable: 2048000 kB\n")
+    cg = tmp_path / "cg"
+    cg.mkdir()
+    m = U.Memory(tmp_path / "meminfo", cg)
+    with pytest.raises(U.TelemetryError):
+        m.need(400)                                                                 # no recorder cgroup
+    (cg / "recorder_v4.service").mkdir()
+    (cg / "recorder_v4.service" / "memory.max").write_text("max\n")
+    (cg / "recorder_v4.service" / "memory.current").write_text("1\n")
+    with pytest.raises(U.TelemetryError):
+        m.need(400)                                                                 # an uncapped recorder
+    assert m.check().startswith("telemetry unavailable")                            # no PSI file: stop, not pass
+    (cg / "recorder_v4.service" / "memory.max").write_text("552599552\n")
+    assert m.need(400)["aux_running"] is False                                      # a stopped aux unit is fine
+    sd = world(tmp_path / "u")
+    st = U.unit(sd, H, tmp_path / "u" / "out", "PKG", str(tmp_path / "u" / "segments_stub.py"), None, now=NOW,
+                clock=lambda: NOW, mem=m, launcher=NO_SCOPE, runner=FAST)
+    assert st == "deferred" and "telemetry" in (tmp_path / "u" / "out" / "G10_OFF").read_text()
+
+
+def test_pressure_after_g10_stops_segments_before_launch(tmp_path):
+    calls = []
+
+    def later():                                                      # quiet while G10 runs, then pressure
+        calls.append(1)
+        return "recorder memory pressure some avg10 9.0 % >= 5.0 %" if len(calls) > 3 else None
+    st, r = run(tmp_path, g10=True, mem=Mem(pressure=later))
+    assert st == "deferred" and r is None and (tmp_path / "out" / "G10_OFF").exists()
+    assert not list((tmp_path / "out").glob(f"session_{SID}/*.g10.json"))           # no evidence without a result
+
+
+def test_the_fallback_is_written_before_the_kill_and_an_unconfirmed_stop_is_reported(tmp_path):
+    flag, seen, calls = tmp_path / "G10_OFF", [], []
+
+    def kill(name):
+        seen.append(flag.exists())                                    # the flag must already exist at kill time
+        return False                                                  # and a failed kill is reported, not ignored
+
+    def soon():
+        calls.append(1)
+        return "pressure" if len(calls) > 1 else None                 # quiet at launch, then pressure
+    cmd = [sys.executable, "-c", "import time; time.sleep(30)"]
+    rc, err, why, gone = U.run_watched(cmd, "rv4-seg-x", 5, Mem(pressure=soon), lambda w: flag.write_text(w),
+                                       kill=kill, alive=lambda n: True, poll_s=0.05, confirm_s=0.5)
+    assert why == "pressure" and rc is None and gone is False and seen and all(seen)

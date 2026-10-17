@@ -11,7 +11,7 @@ umask 022
 I=/home/ubuntu/rv4_g10_incoming; Q=/home/ubuntu/rv4_quality; L=/home/ubuntu/rv4prod_records/install_g10
 FILES="segments_unit.py segments_hourly.sh g10_bound.py"
 pin() { case $1 in
-  segments_unit.py) echo b6889b54ae99c0055dc431b53a8566b3bab8937a38909c1942aab02262aa3df8;; segments_hourly.sh) echo 43d650798873f3872bfc5f27c3f5cfbe9cee21dea0c366aa1634dbeb6273ec2a;; g10_bound.py) echo 83f85d86f14c66534100e7976d3dbb802808c37f526152e14d06134daaa982b7;; esac; }
+  segments_unit.py) echo b1faf441f026734ffaf9d743f5f2e85dd11940df9fea2ac607f49af53c7b7e1e;; segments_hourly.sh) echo be6d3f5dff5701effa2ef95771e2484965e817057595ef0c4cfe610e789e0c0a;; g10_bound.py) echo 83f85d86f14c66534100e7976d3dbb802808c37f526152e14d06134daaa982b7;; esac; }
 ts=$(date -u +%Y%m%dT%H%M%SZ)
 if [ -e $L ]; then
   [ -e $L/restored.ok ] && [ ! -e $L/done ] || { echo "STOP: $L exists and is not a restored failed run" >&2; exit 1; }

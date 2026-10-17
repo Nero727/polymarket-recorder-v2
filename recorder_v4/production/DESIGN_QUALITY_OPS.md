@@ -130,3 +130,9 @@ the operator chose to try G10 hourly on the t3.small behind a memory admission c
   stage: MemAvailable < 300 MiB or the recorder's memory PSI "some avg10" >= 5 % kills the stage's named scope, writes
   OUT/G10_OFF (fallback C until removed by hand) and defers the unit.  Scope names are unique per launch.  The hourly
   job starts units while it is younger than 25 min (up to 3), and stops at the first deferral.
+- **#134 fixes:** the segments admission applies to every hour (an hour never admitted is recorded `unvalidated` only
+  after 19.5 h, before its chunks age out); required memory readings fail closed (missing recorder cgroup, uncapped or
+  unreadable limits, missing PSI -> defer and G10_OFF; a stopped aux unit counts as no headroom); pressure is checked
+  immediately before every launch; on a stop the fallback is written first, the named scope (uuid-unique) is killed
+  and confirmed empty, else exit 4 and segments_hourly.sh starts no heavy work while a stage scope still runs; the G10
+  evidence is archived only with a completed result; every window carries the unit's G10 status.
