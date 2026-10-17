@@ -1,12 +1,13 @@
 #!/bin/bash
-# Hourly book validation on the box (DESIGN_QUALITY_OPS.md section A; QMS #129 R1, R6): segments_unit.py for the oldest
-# hours of the last 20 h without a result (at most 2 per run, oldest first; the chunks stay local for 24 h).  The unit
-# runs at low priority; segments.py itself runs in a scope capped at 400 MB (no swap), half a core and 40 min
-# (RuntimeMaxSec), so a killed run is recorded as "unvalidated: run failed".  Serialized with the restore test by the
-# shared heavy lock (this job skips while it is held) and admitted only with >= 6.5 GB free.  The nightly maintenance
-# window 00:00-02:59 UTC is kept free (QMS #130 Q130-2): this script exits inside it, and segments_unit.py launches a
-# validation only if its enforced end (RuntimeMaxSec=2400) falls before 00:00 UTC, checked at every launch.  Results to Drive
-# "Recorder v4 quality/segments".
+# Hourly book validation on the box (DESIGN_QUALITY_OPS.md sections A, A5; QMS #129 R1, R6, #133): segments_unit.py for
+# the oldest hours of the last 20 h without a result (oldest first, up to 3 per run while the run is younger than 25 min;
+# the chunks stay local for 24 h), with G10 on the same view first unless G10=off or OUT/G10_OFF exists.  The unit runs
+# at low priority and starts each stage (G10, segments.py) in its own named scope with a memory cap (no swap), half a
+# core and a RuntimeMaxSec, after a memory admission check, and stops it at once on recorder memory pressure.
+# Serialized with the restore test by the shared heavy lock (this job skips while it is held) and admitted only with
+# >= 6.5 GB free disk.  The nightly maintenance window 00:00-02:59 UTC is kept free (QMS #130 Q130-2): this script exits
+# inside it, and segments_unit.py launches a stage only if its enforced end (the scopes' RuntimeMaxSec) falls before
+# 00:00 UTC, checked before every launch.  Results to Drive "Recorder v4 quality/segments".
 # cron (ubuntu): 50 * * * * /home/ubuntu/rv4_quality/segments_hourly.sh >> /home/ubuntu/rv4_quality/segments_hourly.log 2>&1
 set -u -o pipefail
 Q=/home/ubuntu/rv4_quality; OUT=$Q/segments; RAW=/srv/rv4prod/raw/dev; PKG=/home/ubuntu/rv4_7b
@@ -26,15 +27,19 @@ pending() {   # pending HOUR: 0 when a session with chunks of HOUR has no result
   done
   return 1
 }
-PREFIX="sudo -n systemd-run --quiet --scope -p MemoryMax=400M -p MemorySwapMax=0 -p CPUQuota=50% -p RuntimeMaxSec=2400 sudo -n -u ubuntu nice -n 19 ionice -c3"
-n=0
-for k in $(seq 20 -1 2); do
+G10ARG=""; [ "${G10:-on}" = on ] && [ -e $Q/g10_bound.py ] && G10ARG="--g10 $Q/g10_bound.py"   # QMS #133; G10=off disables
+n=0; start=$(date +%s)
+for k in $(seq 20 -1 2); do                   # oldest first; new units only while this run is younger than 25 min
   h=$(date -u -d "$k hours ago" +%Y%m%d%H)
   pending $h || continue
+  # each stage in its own capped, named scope (built by segments_unit.py)
   nice -n 19 /usr/bin/python3 -I $Q/segments_unit.py $RAW $h $OUT $PKG $Q/segments.py \
-    --registry $RAW/market_registry.json --prefix "$PREFIX"
-  echo "$(date -u +%FT%TZ) $h exit $?"
-  n=$((n+1)); [ $n -ge 2 ] && break
+    --registry $RAW/market_registry.json $G10ARG
+  rc=$?
+  echo "$(date -u +%FT%TZ) $h exit $rc"
+  [ $rc = 3 ] && break                       # deferred (memory, time window) or not ready: try again next hour
+  n=$((n+1)); [ $n -ge 3 ] && break
+  [ $(( $(date +%s) - start )) -lt 1500 ] || break
 done
 [ $n -gt 0 ] || echo "$(date -u +%FT%TZ) nothing pending"
 rclone copy $OUT "drive:Recorder v4 quality/segments" --immutable --filter "- segview_*/**" --filter "+ *.json" \

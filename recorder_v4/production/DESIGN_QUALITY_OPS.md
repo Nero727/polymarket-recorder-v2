@@ -124,3 +124,9 @@ the operator chose to try G10 hourly on the t3.small behind a memory admission c
 - **Review after 48 h:** deferrals per day, G10 failures, peak memory, the recorder's anon and PSI, CPU average.  If G10
   is deferred or failing on more than 20 % of hours, or the recorder shows memory pressure, fall back to C (G10
   retroactively plus a weekly sample) by switching the step off (an argument in segments_hourly.sh).
+- **#133 R1/R2 as built:** sizes in MiB.  Before each stage (G10, then segments): MemAvailable >= stage cap +
+  (recorder cap - current) + (aux cap - current) + sum over running capped scopes of (cap - current) + 300 MiB host
+  reserve; else deferred (an hour older than 18 h runs segments without G10).  Before launch and every 2 s during a
+  stage: MemAvailable < 300 MiB or the recorder's memory PSI "some avg10" >= 5 % kills the stage's named scope, writes
+  OUT/G10_OFF (fallback C until removed by hand) and defers the unit.  Scope names are unique per launch.  The hourly
+  job starts units while it is younger than 25 min (up to 3), and stops at the first deferral.

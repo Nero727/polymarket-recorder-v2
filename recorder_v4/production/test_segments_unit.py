@@ -1,5 +1,6 @@
-"""Tests of segments_unit.py (DESIGN_QUALITY_OPS.md section A; QMS #129 R1, R3).  Offline: a stand-in for the
-approved segments.py that writes a configurable result, and a session directory with the three hours of chunks.
+"""Tests of segments_unit.py (DESIGN_QUALITY_OPS.md sections A, A5; QMS #129 R1, #130, #133 R1, R2).  Offline: stand-ins
+for the approved segments.py and g10_bound.py, a session directory with the three hours of chunks, and a fake memory
+reading (no systemd scope).
 
 Run: python -m pytest -q test_segments_unit.py
 """
@@ -12,10 +13,13 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import segments_unit as U  # noqa: E402
-
 import pytest  # noqa: E402
 
 SID, H = "1792060000_aaaa0001", "2026101514"
+H0 = calendar.timegm(time.strptime(H, "%Y%m%d%H"))
+NOW = H0 + 3 * 3600
+NO_SCOPE = lambda name, cap, max_s: []                                   # noqa: E731
+FAST = lambda cmd, name, max_s, mem: U.run_watched(cmd, name, max_s, mem, kill=lambda n: None, poll_s=0.05)  # noqa: E731
 
 
 @pytest.fixture(autouse=True)
@@ -24,27 +28,47 @@ def links(monkeypatch):
     if sys.platform == "win32":
         import shutil
         monkeypatch.setattr(U.os, "symlink", lambda src, dst: shutil.copyfile(src, dst))
-H0 = calendar.timegm(time.strptime(H, "%Y%m%d%H"))
-NOW = H0 + 3 * 3600
 
-STUB = '''import json, sys
+
+class Mem:
+    def __init__(self, available=4000, need=1000, pressure=None):
+        self.a, self.n, self.p = available, need, pressure
+
+    def need(self, cap):
+        return {"available_mib": self.a, "need_mib": self.n, "stage_cap_mib": cap}
+
+    def available(self):
+        return self.a
+
+    def pressure(self):
+        return self.p
+
+
+SEG = '''import json, sys
 from pathlib import Path
-cfg =json.loads(Path(__file__).with_name("stub.json").read_text())
+cfg = json.loads(Path(__file__).with_name("stub.json").read_text())
 if cfg.get("crash"):
     sys.exit(9)
 view = Path(sys.argv[2])
 assert all(p.is_file() for p in view.iterdir())
 out = Path(sys.argv[4])
+g10 = sys.argv[sys.argv.index("--g10-evidence") + 1] if "--g10-evidence" in sys.argv else None
 res = {"tool": "segments.py", "status": cfg.get("status", "OK"), "inputs": {"package": {}}, "inventory": {},
-       "view": {"hours": sorted({n.split("_")[-2] for n in (p.name for p in view.iterdir()) if n.count("_") >= 3})},
-       "outputs": {"segments_file": "out.segments.jsonl.gz"}, "windows": cfg["windows"]}
+       "view": {"g10_evidence": g10}, "outputs": {"segments_file": "out.segments.jsonl.gz"}, "windows": cfg["windows"]}
 out.with_name("out.segments.jsonl.gz").write_bytes(b"seg")
 Path(str(out) + ".json").write_text(json.dumps(res))
+'''
+G10 = '''import json, sys
+from pathlib import Path
+cfg = json.loads(Path(__file__).with_name("stub.json").read_text())
+if cfg.get("g10_fail"):
+    sys.exit(1)
+Path(sys.argv[3]).write_text(json.dumps({"binding": {}, "evidence": {"mismatches": []}}))
 '''
 
 
 def world(tmp_path, hours=("2026101513", "2026101514", "2026101515"), windows=None, crash=False, status="OK",
-          part=False):
+          part=False, g10_fail=False):
     sd = tmp_path / "raw" / f"session_{SID}"
     sd.mkdir(parents=True)
     for h in hours:
@@ -54,19 +78,21 @@ def world(tmp_path, hours=("2026101513", "2026101514", "2026101515"), windows=No
     if part:
         (sd / f"pm_{SID}_2026101515_002.jsonl.part").write_text("")
     (sd / "session_manifest.json").write_text("{}")
-    stub = tmp_path / "segments_stub.py"
-    stub.write_text(STUB)
+    (tmp_path / "segments_stub.py").write_text(SEG)
+    (tmp_path / "g10_stub.py").write_text(G10)
     if windows is None:                                                # the view's windows, one beyond H on each side
         windows = [{"window_ts": w, "inside_view": True, "legs": [{"leg": "UP", "valid_unqualified_ns": 1}],
                     "unqualified_reasons": ["no G10 evidence"]} for w in range(H0 - 900, H0 + 4500, 900)]
-    (tmp_path / "stub.json").write_text(json.dumps({"windows": windows, "crash": crash, "status": status}))
-    return sd, stub
+    (tmp_path / "stub.json").write_text(json.dumps({"windows": windows, "crash": crash, "status": status,
+                                                    "g10_fail": g10_fail}))
+    return sd
 
 
-def run(tmp_path, **kw):
-    sd, stub = world(tmp_path, **kw)
-    st = U.unit(sd, H, tmp_path / "out", "PKG", str(stub), str(tmp_path / "reg.json"), now=NOW,
-                clock=lambda: NOW)                  # a fixed clock: the launch rule must not depend on the hour of the test
+def run(tmp_path, now=NOW, mem=None, g10=False, **kw):
+    sd = world(tmp_path, **kw)
+    st = U.unit(sd, H, tmp_path / "out", "PKG", str(tmp_path / "segments_stub.py"), str(tmp_path / "reg.json"),
+                now=now, clock=lambda: NOW, mem=mem or Mem(), launcher=NO_SCOPE, runner=FAST,
+                g10_py=str(tmp_path / "g10_stub.py") if g10 else None)
     p = tmp_path / "out" / f"session_{SID}" / f"segments_{SID}_{H}.json"
     return st, (json.loads(p.read_text()) if p.exists() else None)
 
@@ -75,10 +101,9 @@ def test_only_the_windows_starting_in_the_hour_are_reported(tmp_path):
     st, r = run(tmp_path)
     assert st == "validated" and [w["window_ts"] for w in r["windows"]] == [H0, H0 + 900, H0 + 1800, H0 + 2700]
     assert all(w["status"] == "validated" and w["unqualified_reasons"] == ["no G10 evidence"] for w in r["windows"])
-    assert r["segments"]["view"]["hours"] == ["2026101513", "2026101514", "2026101515"]
-    assert r["segments_file"]["sha256"] and len(r["inputs"]) == 3 and r["tool_sha256"]
+    assert r["segments_file"]["sha256"] and len(r["inputs"]) == 3 and r["tool_sha256"] and r["admission"]
     sd = tmp_path / "raw" / f"session_{SID}"
-    assert U.unit(sd, H, tmp_path / "out", "PKG", "x", None, now=NOW) == "exists"
+    assert U.unit(sd, H, tmp_path / "out", "PKG", "x", None, now=NOW, mem=Mem(), launcher=NO_SCOPE, runner=FAST) == "exists"
     assert not list((tmp_path / "out").glob("segview_*"))                       # the view is removed
 
 
@@ -97,23 +122,76 @@ def test_failures_and_missing_context_are_unvalidated(tmp_path):
 
 
 def test_not_ready_before_the_next_hour_is_over_or_with_an_open_part(tmp_path):
-    sd, stub = world(tmp_path / "a")
-    assert U.unit(sd, H, tmp_path / "a" / "out", "PKG", str(stub), None, now=H0 + 2 * 3600) == "not_ready"
-    sd, stub = world(tmp_path / "b", part=True)
-    assert U.unit(sd, H, tmp_path / "b" / "out", "PKG", str(stub), None, now=NOW) == "not_ready"
+    st, r = run(tmp_path / "a", now=H0 + 2 * 3600)
+    assert st == "not_ready" and r is None
+    st, r = run(tmp_path / "b", part=True)
+    assert st == "not_ready" and r is None
 
 
 def test_no_launch_inside_or_across_the_maintenance_window(tmp_path):
     day = calendar.timegm((2026, 10, 16, 0, 0, 0))
     assert not U.launch_allowed(day + 3600)                                          # 01:00: inside the window
     assert not U.launch_allowed(day + 23 * 3600 + 50 * 60)                           # 23:50: would cross midnight
-    assert U.launch_allowed(day + 23 * 3600) and U.launch_allowed(day + 3 * 3600)   # 23:00 ends 23:42; 03:00
-    sd, stub = world(tmp_path)
-    late = lambda: day + 23 * 3600 + 50 * 60
-    assert U.unit(sd, H, tmp_path / "out", "PKG", str(stub), None, now=NOW, clock=late) == "deferred"
+    assert U.launch_allowed(day + 23 * 3600) and U.launch_allowed(day + 3 * 3600)
+    assert not U.launch_allowed(day + 23 * 3600, U.RUN_MAX_S + U.G10_MAX_S)          # both stages: 70 min
+    sd = world(tmp_path)
+    late = lambda: day + 23 * 3600 + 50 * 60                                         # noqa: E731
+    assert U.unit(sd, H, tmp_path / "out", "PKG", str(tmp_path / "segments_stub.py"), None, now=NOW, clock=late,
+                  mem=Mem(), launcher=NO_SCOPE, runner=FAST) == "deferred"
     assert not (tmp_path / "out" / f"session_{SID}").exists()                        # nothing written, retried later
-    try:
-        U.unit(sd, H, tmp_path / "out", "PKG", str(stub), None, now=NOW, prefix=["sudo", "systemd-run"])
-        raise AssertionError("a launcher without the run cap was accepted")
-    except ValueError:
-        pass
+    cmd = U.scope_cmd("rv4-g10-x", 500, 1800)
+    assert "MemoryMax=500M" in cmd and "MemorySwapMax=0" in cmd and "RuntimeMaxSec=1800" in cmd and "rv4-g10-x" in cmd
+
+
+def test_g10_evidence_of_this_run_qualifies_and_a_failed_g10_gives_none(tmp_path):
+    st, r = run(tmp_path / "ok", g10=True)
+    assert r["g10"]["status"] == "evidence used" and r["segments"]["view"]["g10_evidence"].endswith("g10.json")
+    assert (tmp_path / "ok" / "out" / f"session_{SID}" / f"segments_{SID}_{H}.g10.json").exists()
+    assert r["g10"]["evidence_file"]["sha256"] and r["g10"]["admission"]
+    st, r = run(tmp_path / "fail", g10=True, g10_fail=True)
+    assert r["g10"]["status"] == "G10 run failed: 1" and r["segments"]["view"]["g10_evidence"] is None
+    assert st == "validated" and not (tmp_path / "fail" / "out" / f"session_{SID}" / f"segments_{SID}_{H}.g10.json").exists()
+
+
+def test_admission_defers_a_young_hour_and_an_old_hour_runs_without_g10(tmp_path):
+    st, r = run(tmp_path / "young", g10=True, mem=Mem(available=800, need=1200))
+    assert st == "deferred" and r is None
+    st, r = run(tmp_path / "old", g10=True, mem=Mem(available=800, need=1200), now=H0 + 3600 + U.OLD_HOUR_S + 60)
+    assert r["g10"]["status"] == "G10 deferred: memory" and r["segments"]["view"]["g10_evidence"] is None
+
+
+def test_pressure_stops_the_stage_and_switches_g10_off(tmp_path):
+    st, r = run(tmp_path, g10=True, mem=Mem(pressure="recorder memory pressure some avg10 7.0 % >= 5.0 %"))
+    flag = tmp_path / "out" / "G10_OFF"
+    assert st == "deferred" and r is None and "pressure" in json.loads(flag.read_text())["reason"]
+    sd = tmp_path / "raw" / f"session_{SID}"
+    st = U.unit(sd, H, tmp_path / "out", "PKG", str(tmp_path / "segments_stub.py"), None, now=NOW, clock=lambda: NOW,
+                mem=Mem(), launcher=NO_SCOPE, runner=FAST, g10_py=str(tmp_path / "g10_stub.py"))
+    r = json.loads((tmp_path / "out" / f"session_{SID}" / f"segments_{SID}_{H}.json").read_text())
+    assert st == "validated" and r["g10"]["enabled"] is False and r["g10"]["status"] == "G10 off (fallback C)"
+
+
+def test_the_memory_budget_and_pressure_come_from_the_system_files(tmp_path):
+    (tmp_path / "meminfo").write_text("MemTotal: 1950000 kB\nMemAvailable: 1024000 kB\n")
+    cg = tmp_path / "cg"
+    for d, mx, cur in (("recorder_v4.service", 552599552, 500 * 2 ** 20), ("recorder_v4_aux.service", 200 * 2 ** 20,
+                                                                           150 * 2 ** 20),
+                       ("run-u5.scope", 300 * 2 ** 20, 60 * 2 ** 20), ("session-1.scope", None, 10)):
+        (cg / d).mkdir(parents=True)
+        (cg / d / "memory.max").write_text("max\n" if mx is None else f"{mx}\n")
+        (cg / d / "memory.current").write_text(f"{cur}\n")
+    (cg / "recorder_v4.service" / "memory.pressure").write_text("some avg10=0.00 avg60=0.00 avg300=0.00 total=1\n")
+    m = U.Memory(tmp_path / "meminfo", cg)
+    n = m.need(500)
+    assert n["available_mib"] == 1000 and n["recorder_headroom_mib"] == 27 and n["aux_headroom_mib"] == 50
+    assert n["running_scopes_headroom_mib"] == 240 and n["need_mib"] == 500 + 27 + 50 + 240 + U.HOST_RESERVE_MIB
+    assert m.pressure() is None
+    (cg / "recorder_v4.service" / "memory.pressure").write_text("some avg10=6.50 avg60=1.00 avg300=0.00 total=9\n")
+    assert "6.5" in m.pressure()
+    (tmp_path / "meminfo").write_text("MemAvailable: 200000 kB\n")
+    assert "reserve" in m.pressure()
+
+
+def test_pressure_before_launch_starts_nothing(tmp_path):
+    st, r = run(tmp_path, mem=Mem(pressure="MemAvailable 250 MiB below the 300 MiB reserve"))
+    assert st == "deferred" and r is None and (tmp_path / "out" / "G10_OFF").exists()
