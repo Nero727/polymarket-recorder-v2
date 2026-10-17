@@ -27,9 +27,9 @@ pending() {   # pending HOUR: 0 when a session with chunks of HOUR has no result
   done
   return 1
 }
-if systemctl list-units --type=scope --state=active,activating,deactivating --no-legend --plain 'rv4-g10-*' 'rv4-seg-*' 2>/dev/null | grep -q .; then
-  echo "$(date -u +%FT%TZ) a validation stage scope still runs (QMS #134 Q134-4); skipped"; exit 0
-fi
+live=$(systemctl list-units --type=scope --state=active,activating,deactivating --no-legend --plain 'rv4-g10-*' 'rv4-seg-*') \
+  || { echo "$(date -u +%FT%TZ) the scope query failed; skipped (QMS #134r1-3)"; exit 0; }
+[ -z "$live" ] || { echo "$(date -u +%FT%TZ) a validation stage scope still runs (QMS #134 Q134-4); skipped"; exit 0; }
 G10ARG=""; [ "${G10:-on}" = on ] && [ -e $Q/g10_bound.py ] && G10ARG="--g10 $Q/g10_bound.py"   # QMS #133; G10=off disables
 n=0; start=$(date +%s)
 for k in $(seq 20 -1 2); do                   # oldest first; new units only while this run is younger than 25 min
@@ -40,7 +40,7 @@ for k in $(seq 20 -1 2); do                   # oldest first; new units only whi
     --registry $RAW/market_registry.json $G10ARG
   rc=$?
   echo "$(date -u +%FT%TZ) $h exit $rc"
-  [ $rc = 3 ] || [ $rc = 4 ] && break         # deferred / not ready (3) or a stage not confirmed gone (4)
+  [ $rc = 0 ] || break                         # deferred / not ready (3), a stage not confirmed gone (4) or an error
   n=$((n+1)); [ $n -ge 3 ] && break
   [ $(( $(date +%s) - start )) -lt 1500 ] || break
 done

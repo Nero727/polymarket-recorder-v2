@@ -50,6 +50,7 @@ from __future__ import annotations
 import calendar
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -111,6 +112,8 @@ class Memory:
         try:
             mx = (d / "memory.max").read_text().strip()
             cur = int((d / "memory.current").read_text())
+            if cur < 0:
+                raise ValueError("negative memory.current")
         except FileNotFoundError:
             if required:
                 raise TelemetryError(f"{d.name}: memory files missing")
@@ -145,13 +148,17 @@ class Memory:
             v = float(dict(x.split("=") for x in some[0].split()[1:])["avg10"])
         except (OSError, ValueError, KeyError, IndexError) as e:
             raise TelemetryError(f"recorder memory PSI unreadable ({type(e).__name__})")
+        if not math.isfinite(v) or not 0.0 <= v <= 100.0:
+            raise TelemetryError(f"recorder memory PSI out of range ({v!r})")
         if v >= PSI_LIMIT:
             return f"recorder memory pressure some avg10 {v} % >= {PSI_LIMIT} %"
         return None
 
     def check(self) -> Optional[str]:
-        """pressure(), with any telemetry failure reported as a reason to stop (fail closed)."""
+        """All required readings revalidated (need(0) raises on a lost, uncapped or invalid recorder/aux limit) plus
+        pressure(); any telemetry failure is a reason to stop (fail closed; QMS #134r1-1)."""
         try:
+            self.need(0)
             return self.pressure()
         except TelemetryError as e:
             return f"telemetry unavailable: {e}"
@@ -193,7 +200,9 @@ def scope_reset(name: str) -> None:
 
 
 def stop(name: str, p, kill, alive, confirm_s: float = 60.0, reset=scope_reset) -> bool:
-    """Kill the stage's scope and its launcher; True only when the scope is confirmed empty (QMS #134 Q134-4)."""
+    """Kill the stage's scope and its launcher; True only when the scope is confirmed empty (QMS #134 Q134-4).
+    confirm_s bounds the retries; each round can add up to ~45 s of blocking calls (kill 30 s, wait 10 s, poll 5 s), so
+    the total is not a strict deadline."""
     end = time.monotonic() + confirm_s
     while True:
         kill(name)
@@ -220,7 +229,10 @@ def run_watched(cmd: list, name: str, max_s: int, mem: "Memory", on_stop, kill=s
     failure is a reason to stop.  RuntimeMaxSec ends a stage first; max_s + 300 s is a backstop."""
     why = mem.check()
     if why:
-        on_stop(why)
+        try:
+            on_stop(why)
+        except Exception:  # noqa: BLE001 - nothing was started; the caller defers and blocks further work
+            return None, "", why + " (fallback not persisted)", False
         return None, "", why, True
     errf = tempfile.TemporaryFile()                  # a file, not a pipe: a chatty stage can never block on it
     p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=errf)
@@ -229,8 +241,15 @@ def run_watched(cmd: list, name: str, max_s: int, mem: "Memory", on_stop, kill=s
     while p.poll() is None:
         why = mem.check() or ("backstop timeout" if time.monotonic() > end else None)
         if why:
-            on_stop(why)
-            confirmed = stop(name, p, kill, alive, confirm_s)
+            persisted = True
+            try:
+                on_stop(why)                                  # the fallback first ...
+            except Exception:  # noqa: BLE001
+                persisted = False
+            finally:
+                confirmed = stop(name, p, kill, alive, confirm_s)   # ... and the cleanup always
+            if not persisted:
+                why, confirmed = why + " (fallback not persisted)", False   # blocks further work (exit 4)
             break
         time.sleep(poll_s)
     errf.seek(0)
@@ -253,6 +272,10 @@ def hours_around(hour: str) -> list:
 
 
 def write_once(p: Path, res: dict) -> None:
+    g = (res.get("g10") or {}).get("status") or ("G10 not configured" if not (res.get("g10") or {}).get("enabled")
+                                                  and not (res.get("g10") or {}).get("off_reason") else None)
+    for w in res.get("windows") or []:
+        w.setdefault("g10", g)                                        # every window carries the unit's G10 status
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(f".{p.name}.tmp{os.getpid()}")
     tmp.write_text(json.dumps(res, indent=1, default=str))
@@ -341,7 +364,8 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
     last_chance = now - (h0 + 3600) > LAST_CHANCE_S
     if not launch_allowed(clock(), RUN_MAX_S + (G10_MAX_S if use_g10 else 0)):
         return "deferred"
-    stopped = lambda why: off(g10_off, why, hour)                      # noqa: E731 - the fallback, persisted first
+    def stopped(why: str) -> None:                                    # the fallback, persisted first
+        off(g10_off, why, hour)
     try:
         if use_g10:
             adm = mem.need(max(G10_CAP_MIB, SEG_CAP_MIB))
@@ -353,10 +377,12 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
                 res["g10"]["status"] = "G10 deferred: memory"
         why = mem.pressure()
     except TelemetryError as e:                                       # fail closed (QMS #134 Q134-2)
-        stopped(f"telemetry unavailable: {e}")
-        return "deferred"
+        why = f"telemetry unavailable: {e}"
     if why:                                                           # already under pressure: nothing starts
-        stopped(why)
+        try:
+            stopped(why)
+        except Exception:  # noqa: BLE001
+            return "deferred_scope_alive"                             # cannot persist the fallback: stop all work
         return "deferred"
     out_dir.mkdir(parents=True, exist_ok=True)
     tag = f"{sid.split('_')[-1]}-{hour}-{uuid.uuid4().hex[:12]}"      # unique per launch (a killed scope may linger)
@@ -386,7 +412,10 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
         try:
             adm = mem.need(SEG_CAP_MIB)
         except TelemetryError as e:
-            stopped(f"telemetry unavailable: {e}")
+            try:
+                stopped(f"telemetry unavailable: {e}")
+            except Exception:  # noqa: BLE001
+                return "deferred_scope_alive"
             return "deferred"
         res["admission"] = adm
         if adm["available_mib"] < adm["need_mib"]:                   # every hour, also without G10 (Q134-1)

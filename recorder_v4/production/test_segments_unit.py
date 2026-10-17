@@ -250,3 +250,40 @@ def test_the_fallback_is_written_before_the_kill_and_an_unconfirmed_stop_is_repo
     rc, err, why, gone = U.run_watched(cmd, "rv4-seg-x", 5, Mem(pressure=soon), lambda w: flag.write_text(w),
                                        kill=kill, alive=lambda n: True, poll_s=0.05, confirm_s=0.5)
     assert why == "pressure" and rc is None and gone is False and seen and all(seen)
+
+
+def test_check_revalidates_limits_during_a_stage_and_rejects_bad_psi(tmp_path):
+    (tmp_path / "meminfo").write_text("MemAvailable: 2048000 kB\n")
+    cg = tmp_path / "cg"
+    (cg / "recorder_v4.service").mkdir(parents=True)
+    (cg / "recorder_v4.service" / "memory.max").write_text("552599552\n")
+    (cg / "recorder_v4.service" / "memory.current").write_text("400000000\n")
+    (cg / "recorder_v4.service" / "memory.pressure").write_text("some avg10=nan avg60=0.00 avg300=0.00 total=1\n")
+    m = U.Memory(tmp_path / "meminfo", cg)
+    assert "out of range" in m.check()                                              # NaN is not "no pressure"
+    (cg / "recorder_v4.service" / "memory.pressure").write_text("some avg10=0.00 avg60=0.00 avg300=0.00 total=1\n")
+    assert m.check() is None
+    (cg / "recorder_v4.service" / "memory.max").write_text("max\n")                # uncapped after admission
+    assert m.check().startswith("telemetry unavailable")
+
+
+def test_cleanup_runs_even_when_the_fallback_cannot_be_written(tmp_path):
+    killed, calls = [], []
+
+    def soon():
+        calls.append(1)
+        return "pressure" if len(calls) > 1 else None
+
+    def broken(why):
+        raise OSError("disk full")
+    cmd = [sys.executable, "-c", "import time; time.sleep(30)"]
+    rc, err, why, gone = U.run_watched(cmd, "rv4-seg-y", 5, Mem(pressure=soon), broken,
+                                       kill=lambda n: killed.append(n) or True, alive=lambda n: False, poll_s=0.05)
+    assert killed == ["rv4-seg-y"] and gone is False and "not persisted" in why      # cleaned up, yet blocks work
+
+
+def test_every_window_carries_the_g10_status(tmp_path):
+    st, r = run(tmp_path / "ctx", hours=("2026101514", "2026101515"))
+    assert all("g10" in w for w in r["windows"]) and r["windows"][0]["g10"] == "G10 not configured"
+    st, r = run(tmp_path / "g", g10=True, crash=True)
+    assert {w["g10"] for w in r["windows"]} == {"evidence used"}
