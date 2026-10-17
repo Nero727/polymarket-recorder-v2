@@ -105,3 +105,22 @@ Results go to Drive "Recorder v4 quality/restore" as today; a failure is reporte
   timeline of a session-hour with any input problem `unknown` for the whole hour and never seeds from it; it records
   manifest and seed-file sha256 (R3).  Q130-2 as above.  Q130-3 chain_recovered formats amounts and the 6-place price
   with exact integer arithmetic (half-even); unreadable evidence gives an `input_failed` header (R5).
+
+## A5. G10 on the t3.small (QMS #133 design; operator 2026-10-17)
+Context: #132 recommended C (t3.small, G10 retroactively plus a weekly sample).  Measured on the box (2026-10-17, one
+3-hour view): G10 via g10_bound.py takes 6.6 min CPU and 426 MB peak (not the 0.63 GB of the workstation estimate), so
+the operator chose to try G10 hourly on the t3.small behind a memory admission check, with C as the fallback.
+- **Same view:** segments_unit.py runs g10_bound.py (approved, unchanged) on the unit's own 3-hour view first (the
+  binding requires identical files), then segments.py with `--g10-evidence` of that file; windows are qualified,
+  quarantined or unqualified by the approved rules; the evidence file is kept and uploaded with the result.
+- **Limits:** its own scope: MemoryMax 500 MB, no swap, CPUQuota 50 %, RuntimeMaxSec 1800 s, nice 19, idle I/O; the
+  unit admits a launch only outside 00:00-02:59 UTC and only if both enforced ends (G10 1800 s + segments 2400 s +
+  margin) fall before 00:00 UTC; the shared heavy lock serializes it with restores.
+- **Memory admission:** G10 starts only when MemAvailable (/proc/meminfo) >= 900 MB at launch.  Otherwise the whole unit
+  is deferred (nothing written) and retried by a later run; a unit whose hour is older than 18 h and still not
+  admitted runs segments without G10, its windows `valid_unqualified` with the reason "G10 deferred: memory".
+- **Failure:** a G10 exit != 0 (incl. a kill at the cap) gives no evidence: segments still runs and the windows carry
+  "G10 run failed: <exit>"; the unit records the G10 exit, its peak memory (scope accounting) and the admission value.
+- **Review after 48 h:** deferrals per day, G10 failures, peak memory, the recorder's anon and PSI, CPU average.  If G10
+  is deferred or failing on more than 20 % of hours, or the recorder shows memory pressure, fall back to C (G10
+  retroactively plus a weekly sample) by switching the step off (an argument in segments_hourly.sh).
