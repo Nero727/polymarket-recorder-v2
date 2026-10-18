@@ -13,11 +13,12 @@ sudo -n systemd-run --quiet --scope -p MemoryMax=250M -p MemorySwapMax=0 -p CPUQ
 rc=$?
 echo "$(date -u +%FT%TZ) pm_chain exit $rc"
 for d in $(date -u -d '2 days ago' +%Y%m%d) $(date -u -d yesterday +%Y%m%d); do   # QMS #127r1: coverage labels,
-  nice -n 19 /usr/bin/python3 -I $Q/pm_chain_coverage.py "$OUT" $d                  # written once when final
+  nice -n 19 /usr/bin/python3 -I $Q/pm_chain_coverage.py "$OUT" $d                  # written once when final (#141:
+  nice -n 19 /usr/bin/python3 -I $Q/pm_completeness.py "$OUT" $d $Q/segments        # every hour enqueued); F1 report
 done
 sudo -n systemd-run --quiet --scope -p MemoryMax=250M -p MemorySwapMax=0 -p CPUQuota=50% -p RuntimeMaxSec=1200 \
   sudo -n -u ubuntu nice -n 19 /usr/bin/python3 -I $Q/chain_recovered.py "$OUT" $Q/chain_recovered   # QMS #129 C
-rclone copy "$OUT" "drive:Recorder v4 quality/pm_chain" --immutable --include "pm_chain_*" -q \
+rclone copy "$OUT" "drive:Recorder v4 quality/pm_chain" --immutable --include "pm_chain_*" --include "pm_completeness_*" -q \
   || echo "$(date -u +%FT%TZ) pm_chain upload failed (kept locally; next run retries)"
 rclone copy $Q/chain_recovered "drive:Recorder v4 quality/chain_recovered" --immutable --include "chain_recovered_*" -q \
   || echo "$(date -u +%FT%TZ) chain_recovered upload failed (kept locally; next run retries)"

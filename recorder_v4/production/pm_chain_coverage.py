@@ -9,12 +9,20 @@ source (main, backup, union), core groups, certain misses and undecided buckets;
 core groups and certain misses over the decided windows (MISSING or NO_CERTAIN_MISS) only.  Certain-miss counts are
 lower bounds within the checked windows only; no rate is stated for unsampled windows, the day or the market.
 
+QMS #141 (found 2026-10-18): a day is final only when every hour of it has been enqueued by the chain check
+(state.next_hour >= the next midnight) AND none of its sampled windows is pending.  Before, the label of "yesterday"
+was written at 00:40, when the day's last hour was not enqueued yet, so its sampled window was labelled "no result"
+for good.  A label written that early is superseded ONCE: when the day is final and a window it calls "no result" now
+has a result, pm_chain_coverage_<YYYYMMDD>_v2.json is written, naming the sha256 of the label it supersedes.  The first
+label is never changed; a reader takes the v2 file when it exists.
+
 Usage: pm_chain_coverage.py OUT_DIR (YYYYMMDD | --yesterday)
-Exit 0 = written or already present; 3 = not final yet (a sampled window is pending); 1 = error.
+Exit 0 = written, superseded or already present; 3 = not final yet; 1 = error.
 """
 from __future__ import annotations
 
 import calendar
+import hashlib
 import json
 import re
 import sys
@@ -42,6 +50,8 @@ def coverage(out_dir: str, day: str) -> Optional[dict]:
     except (OSError, ValueError):
         state = {}
     pending = {int(w) for w in state.get("pending", {})}
+    if int(state.get("next_hour", 0)) < calendar.timegm(time.strptime(day, "%Y%m%d")) + 86400:
+        return None                                                   # an hour of the day is not enqueued yet (#141)
     results = {}
     for p in out.glob("pm_chain_*.json"):
         m = re.fullmatch(r"pm_chain_(\d+)\.json", p.name)
@@ -81,7 +91,22 @@ def coverage(out_dir: str, day: str) -> Optional[dict]:
 def write(out_dir: str, day: str) -> str:
     p = Path(out_dir) / f"pm_chain_coverage_{day}.json"
     if p.exists():
-        return "exists"
+        v2 = p.with_name(f"pm_chain_coverage_{day}_v2.json")
+        if v2.exists():
+            return "exists"
+        old = json.loads(p.read_text())
+        late = [w["window_ts"] for w in old.get("windows", []) if w.get("sampled") and not w.get("checked")
+                and w.get("reason") == "no result" and (Path(out_dir) / f"pm_chain_{w['window_ts']}.json").exists()]
+        if not late:
+            return "exists"
+        res = coverage(out_dir, day)
+        if res is None:
+            return "pending"
+        res["supersedes"] = {"file": p.name, "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+                             "reason": "written before every hour of the day was enqueued (QMS #141); "
+                                       f"windows it called 'no result' that have a result now: {late}"}
+        C.durable_write(v2, json.dumps(res, indent=1).encode(), overwrite=False)
+        return "superseded"
     res = coverage(out_dir, day)
     if res is None:
         return "pending"

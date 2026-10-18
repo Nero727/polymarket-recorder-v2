@@ -203,3 +203,24 @@ and the window inside the input's scope.
 4. With F2 report-only and every UTC use unsupported in r2, are the transport rule and its fail-closed conditions
    acceptable as a conditional consistency measurement (R4)?
 5. Anything else blocking under the stopping rule before F1 and F2 are built?
+
+## Implementation of F1 and F2 (built for code review QMS #141)
+- **F2:** ntp_check.py + ntp_hourly.sh (cron :03, capped scope 50 MB / 60 s, UDP 123 outbound only), output
+  ntp/ntp_<YYYYMMDDHH>.json, written once and uploaded to Drive "Recorder v4 quality/ntp".  Exactly the r2 rules:
+  validation, transport to m*, fail-closed conditions, the wording, and report only.  The run-wide wall-minus-monotonic
+  check (#139r2 note) is included.
+  - Trial run on the box, 2026-10-18 ~12:04 UTC, one-off, output removed: `consistent`, intersection [-10.8, +8.1] ms
+    (bound 10.8 ms, conditional on e_ref).  Cloudflare reported root delay/2 + dispersion of ~10.1 ms, so 3 of its 4
+    packets were rejected.  Google stratum 1, RTT ~18 ms; PTB stratum 1, RTT ~28 ms.  Chrony at the time: system time
+    -5.9 µs.
+- **F1:** pm_completeness.py (run by pm_chain_hourly.sh for 2 days ago and yesterday, written once when final),
+  output pm_chain/pm_completeness_<D>.json, uploaded with the chain-check results.  The day is final when every hour
+  is enqueued and nothing is pending.  Window-level one-sided Clopper-Pearson (n = 0: no bound), pooled proportion
+  descriptive, rolling 7 / 30 days with non-final days listed, descriptive book indicators.
+- **Defect found while building F1:** pm_chain_coverage.py (QMS #127r1) wrote "yesterday's" label at 00:40, before the
+  day's last hour was enqueued, so that hour's sampled window was labelled "no result" for good.  Seen in the
+  20261017 label for window 23:15, whose check finished at 01:40.
+  - Fixed: a day is final only when every hour is enqueued.
+  - An early label is superseded once, by pm_chain_coverage_<D>_v2.json naming the first label's sha256; the first
+    label is never changed.
+- Installer install_f12.sh: the five files, plus the crontab line at :03.

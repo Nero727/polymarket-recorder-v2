@@ -47,10 +47,30 @@ def test_written_once_and_only_when_no_sampled_window_is_pending(tmp_path):
     for h in range(24):
         if h != 20:
             result(tmp_path, sampled(h))
-    (tmp_path / "state.json").write_text(json.dumps({"pending": {str(sampled(20)): {}}}))
+    (tmp_path / "state.json").write_text(json.dumps({"next_hour": D0 + 86400, "pending": {str(sampled(20)): {}}}))
     assert V.write(str(tmp_path), "20261015") == "pending"
     result(tmp_path, sampled(20))
-    (tmp_path / "state.json").write_text(json.dumps({"pending": {}}))
+    (tmp_path / "state.json").write_text(json.dumps({"next_hour": D0 + 86400, "pending": {}}))
     assert V.write(str(tmp_path), "20261015") == "written"
     assert V.write(str(tmp_path), "20261015") == "exists"
     assert json.loads((tmp_path / "pm_chain_coverage_20261015.json").read_text())["windows_checked"] == 24
+
+
+def test_not_final_before_the_last_hour_is_enqueued_and_an_early_label_is_superseded_once(tmp_path):
+    for h in range(23):
+        result(tmp_path, sampled(h))
+    (tmp_path / "state.json").write_text(json.dumps({"next_hour": D0 + 23 * 3600, "pending": {}}))
+    assert V.write(str(tmp_path), "20261015") == "pending"                  # the 00:40 case is no longer final
+    old = {"day": "20261015", "windows": [{"window_ts": sampled(23), "sampled": True, "checked": False,
+                                           "reason": "no result"}]}
+    (tmp_path / "pm_chain_coverage_20261015.json").write_text(json.dumps(old))   # a label written too early
+    assert V.write(str(tmp_path), "20261015") == "exists"                  # its window has no result yet
+    result(tmp_path, sampled(23))
+    assert V.write(str(tmp_path), "20261015") == "pending"                  # still not final
+    (tmp_path / "state.json").write_text(json.dumps({"next_hour": D0 + 86400 + 3600, "pending": {}}))
+    assert V.write(str(tmp_path), "20261015") == "superseded"
+    v2 = json.loads((tmp_path / "pm_chain_coverage_20261015_v2.json").read_text())
+    assert v2["windows_checked"] == 24 and v2["supersedes"]["file"] == "pm_chain_coverage_20261015.json"
+    assert len(v2["supersedes"]["sha256"]) == 64 and str(sampled(23)) in v2["supersedes"]["reason"]
+    assert json.loads((tmp_path / "pm_chain_coverage_20261015.json").read_text()) == old       # never changed
+    assert V.write(str(tmp_path), "20261015") == "exists"
