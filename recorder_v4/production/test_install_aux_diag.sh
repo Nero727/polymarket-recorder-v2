@@ -71,4 +71,17 @@ setup; printf '#!/bin/bash\nexit 1\n' > $SB/bin/flock; rc=$(inst)
 check "exit 1, nothing changed, no restart" '[ "$rc" = 1 ] && old && [ "$(cat $SB/restarts)" = 0 ] && grep -q "not obtained" $SB/out.txt'
 rm -rf $SB
 
+echo "G: the aux unit stops during the lock wait -> STOP inside the lock, nothing changed (#149 R1)"
+setup; printf '#!/bin/bash\n[ "$1" = -w ] && shift 2\nshift\necho inactive > $SB/state\n[ $# -gt 0 ] && exec "$@"\nexit 0\n' > $SB/bin/flock
+rc=$(inst)
+check "exit 1, nothing changed, no restart" '[ "$rc" = 1 ] && old && [ "$(cat $SB/restarts)" = 0 ] && [ ! -e $(L)/mutated ] && grep -q "inside the lock" $(L)/stopped.txt'
+rm -rf $SB
+
+echo "H: the unit dies right after its chunks grew -> no success (#149 R2)"
+setup
+printf '#!/bin/bash\ncase "$1" in is-active) n=$(( $(cat $SB/active_calls 2>/dev/null || echo 0) + 1 )); echo $n > $SB/active_calls; [ $n -le 3 ] && echo active || echo inactive;; restart) n=$(( $(cat $SB/restarts) + 1 )); echo $n > $SB/restarts; d=$SB/raw2/session_$((1000 + n))_new; mkdir -p $d; touch $d/pmb_x.jsonl.part $d/spot_x.jsonl.part;; esac\nexit 0\n' > $SB/bin/systemctl
+rc=$(inst)
+check "exit 1, not done, the restore restart reported as not resumed" '[ "$rc" = 1 ] && [ ! -e $(L)/done ] && grep -q "did NOT resume" $(L)/restart_after_restore'
+rm -rf $SB
+
 [ $fail = 0 ] && echo "ALL PASS" || { echo "FAILURES"; exit 1; }

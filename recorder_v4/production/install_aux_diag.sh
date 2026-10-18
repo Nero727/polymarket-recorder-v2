@@ -4,9 +4,11 @@
 # /home/ubuntu/rv4_7b only -- recorder_v4_proposed.py, test_recorder_v4.py and SHA256SUMS -- and restarts
 # recorder_v4_aux once.  The main recorder (/home/ubuntu/rv4, the 2026-10-10 build) is not touched.
 #   - pinned files; the copy must match its current manifest first (sha256sum -c);
-#   - under the aux watch's lock (no watch run meanwhile): back up the three files (validated), replace them
+#   - under the aux watch's lock (no watch run meanwhile): the pins, the installed manifest and the active unit are
+#     checked AGAIN (#149 R1: the lock wait can take 10 min), then back up the three files (validated), replace them
 #     atomically, verify the new manifest, restart the aux unit, and verify that capture resumed: a new session
-#     directory in /srv/rv4prod/raw/second whose pmb and spot open chunks grow within 120 s, the unit active;
+#     directory in /srv/rv4prod/raw/second whose pmb and spot open chunks grow, the unit still active and the session
+#     still the newest after that (#149 R2), within a waiting budget of 120 s;
 #   - any failure restores the three files and restarts the aux unit again (verified the same way); the records say
 #     whether the second restart resumed.
 # The restart is a planned interruption of the backup stream and the aux Binance capture (a few seconds); the aux watch
@@ -33,16 +35,30 @@ grows() {                       # $1 = a session dir: its pmb and spot open chun
   b=$(for s in pmb spot; do stat -c %s $1/${s}_*.jsonl.part 2>/dev/null | tail -1; done | tr '\n' ' ')
   set -- $a; local a1=${1:-0} a2=${2:-0}; set -- $b; [ "${1:-0}" -gt "$a1" ] && [ "${2:-0}" -gt "$a2" ]
 }
-restart_verified() {            # restart the aux unit; true when a NEW session captures within 120 s
-  local before s n
+restart_verified() {            # restart the aux unit; true when a NEW session captures within 120 s of waiting
+  local before s waited=0
   before=$(newest)
   sudo -n systemctl restart $UNIT || return 1
-  for n in $(seq 1 12); do
+  while [ $waited -lt 120 ]; do
     s=$(newest)
-    if [ "$s" != "$before" ] && [ "$(systemctl is-active $UNIT)" = active ] && grows "$s"; then echo "$s"; return 0; fi
-    sleep 1
+    if [ "$s" != "$before" ] && [ "$(systemctl is-active $UNIT)" = active ]; then
+      waited=$((waited + 10))                                   # grows() waits 10 s
+      if grows "$s" && [ "$(systemctl is-active $UNIT)" = active ] && [ "$(newest)" = "$s" ]; then   # #149 R2
+        echo "$s"; return 0
+      fi
+    fi
+    sleep 2
+    waited=$((waited + 2))
   done
   return 1
+}
+preflight() {                   # #149 R1: the evidence, checked before the lock and again inside it
+  local f
+  for f in $FILES; do [ "$(sha256sum $I/$f | cut -c1-64)" = "$(pin $f)" ] || { echo "$f is not the reviewed file"; return 1; }; done
+  python3 -I -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" $I/recorder_v4_proposed.py || { echo "syntax"; return 1; }
+  [ "$(sha256sum $P/SHA256SUMS | cut -c1-64)" = "$OLD_MAN" ] && (cd $P && sha256sum -c --quiet SHA256SUMS) \
+    || { echo "the aux package copy is not the expected stage-2 package"; return 1; }
+  [ "$(systemctl is-active $UNIT)" = active ] || { echo "the aux unit is not active (start it first)"; return 1; }
 }
 restore() {
   local ok=1 n
@@ -69,6 +85,10 @@ die() {
 }
 
 if [ "${1:-}" = --locked ]; then                               # the aux watch's lock is held
+  if ! why=$(preflight); then                                  # #149 R1: re-validated after the lock wait
+    echo "STOP: $why (re-checked inside the lock); nothing changed" >&2
+    echo "$why (inside the lock)" >> $L/stopped.txt; date -u +%FT%TZ > $L/restored.ok; exit 1
+  fi
   trap 'die "interrupted by a signal"' INT TERM HUP
   trap '[ -e $L/done ] || [ -e $L/stopped.txt ] || die "unexpected exit"' EXIT
   for f in $FILES; do
@@ -91,13 +111,7 @@ if [ -e $L ]; then
 fi
 mkdir -p -m 700 $L || exit 1
 stop() { echo "STOP: $*" >&2; echo "$*" >> $L/stopped.txt; date -u +%FT%TZ > $L/restored.ok; exit 1; }   # nothing changed
-for f in $FILES; do
-  [ "$(sha256sum $I/$f | cut -c1-64)" = "$(pin $f)" ] || stop "$f is not the reviewed file"
-done
-python3 -I -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" $I/recorder_v4_proposed.py || stop "syntax"
-[ "$(sha256sum $P/SHA256SUMS | cut -c1-64)" = "$OLD_MAN" ] && (cd $P && sha256sum -c --quiet SHA256SUMS) \
-  || stop "the aux package copy is not the expected stage-2 package"
-[ "$(systemctl is-active $UNIT)" = active ] || stop "the aux unit is not active (start it first)"
+why=$(preflight) || stop "$why"
 SELF=$(readlink -f "$0")
 sudo -n flock -w 600 $AUXLOCK sudo -n -u ubuntu bash "$SELF" --locked
 rc=$?
