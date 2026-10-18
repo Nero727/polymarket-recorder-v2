@@ -15,8 +15,8 @@ FILES="segments_unit.py segments_hourly.sh restore_test.sh rollback_worker.sh"
 OLDCRON='50 * * * * /home/ubuntu/rv4_quality/segments_hourly.sh >> /home/ubuntu/rv4_quality/segments_hourly.log 2>&1'
 NEWCRON='*/10 * * * * /home/ubuntu/rv4_quality/segments_hourly.sh >> /home/ubuntu/rv4_quality/segments_hourly.log 2>&1'
 pin() { case $1 in
-  segments_unit.py) echo 1f08ee91aca174a9757de25f2dbfb39c7efa93f11b4bbb846d66c5b410df09a8;; segments_hourly.sh) echo daf6ee6ff4896669f2d7c2ffbadcb3f092e5d9be8e8bfe781d898d397d21793a;; restore_test.sh) echo 97824190cfebda7cecb8186736a0818b97e5743e50d36e6702fcafa8b377eefe;;
-  rollback_worker.sh) echo 53247b15eb38de356835666d769bb1f44f9ebbf7a569e5518973ea62777741c1;; esac; }
+  segments_unit.py) echo 2014d48ee328e28474adea84597582bcdce5cc7499b32d21656ed712689b4ece;; segments_hourly.sh) echo 6f03d2a550befb64fdf0dcf7fa76d118dcfaa6313a7398a0592e69cf3e4ff287;; restore_test.sh) echo 97824190cfebda7cecb8186736a0818b97e5743e50d36e6702fcafa8b377eefe;;
+  rollback_worker.sh) echo 5ee48f39edb69a18feaba04060cbff89d75d45de6134b12f2cce8c3277b84ecd;; esac; }
 ts=$(date -u +%Y%m%dT%H%M%SZ)
 if [ -e $L ]; then
   [ -e $L/restored.ok ] && [ ! -e $L/done ] || { echo "STOP: $L exists and is not a restored failed run" >&2; exit 1; }

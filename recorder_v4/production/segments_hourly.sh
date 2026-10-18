@@ -8,10 +8,13 @@
 # successful scope query shows no validation stage scope.  The pending session-hours of the last 20 h are recomputed
 # before every unit, oldest first; a session-hour that is deferred, not ready or failed backs off for BACKOFF_MIN
 # minutes so other eligible ones get their turn, MAX_DEFER consecutive deferrals end the batch, exit 4 (a stage not
-# confirmed gone) or an error ends it at once (#137 R4).  The sweep (segments_unit.py sweep, bounded by SWEEP_MAX
-# records, the batch deadline, a waiting restore and the disk reserve; it also reads the newest day seals, so a
-# session-hour stays findable after its chunks are deleted) gives every session-hour that left the 20 h window without
-# a result an explicit `unvalidated` record (#137 R4, #138 Q138-2).  The unit runs at low priority, each stage (G10,
+# confirmed gone) or an error ends it at once (#137 R4).  The sweep (segments_unit.py sweep) gives every session-hour
+# that left the 20 h window without a result an explicit `unvalidated` record (#137 R4, #138 Q138-2, #138r1): it runs
+# in its own capped scope (rv4-sweep-*: 200 MB, no swap, half a core, RuntimeMaxSec 300 s), traverses every day seal
+# from SWEEP_SINCE until all its session-hours have a result (then marks the day accounted), at most 2 such seals per
+# run, then the session directories; it stops resumably at SWEEP_MAX records, the batch deadline, a waiting restore,
+# the off switch or the disk reserve, checked before every seal, directory and record.  Its lines go to this log as
+# they are written.  The unit runs at low priority, each stage (G10,
 # segments.py) in its own named scope with a memory cap (no swap), half a core and a RuntimeMaxSec, after a memory
 # admission check; it stops a stage at once on recorder memory pressure and logs every decision to $OUT/decisions.jsonl.
 # Handoff bound for a waiting restore (#138 Q138-1): the flag is checked before every item, so at most the running unit
@@ -25,6 +28,7 @@ set -u -o pipefail
 Q=/home/ubuntu/rv4_quality; OUT=$Q/segments; RAW=/srv/rv4prod/raw/dev; PKG=/home/ubuntu/rv4_7b; SEALS=/var/lib/rv4_seal/dev
 LOG=$Q/segments_hourly.log
 LEASE_S=2400; MAX_UNITS=3; BACKOFF_MIN=20; MAX_DEFER=2; DISK_MIN=6500000000; SWEEP_MAX=48
+SWEEP_SINCE=20261016                               # the first day of hourly validation (DESIGN_QUALITY_OPS.md A)
 now() { date -u +%FT%TZ; }
 case $(date -u +%H) in 00|01|02) exit 0;; esac      # QMS #129 R6: never alongside the nightly maintenance; catch-up later
 off() { [ -e $Q/.worker_off ]; }                                         # rollback_worker.sh: no new batch, no new item
@@ -43,8 +47,8 @@ gate() {   # the gates before every work item (#137 R1, R2; #138 Q138-1, Q138-2)
   local free live
   free=$(df --output=avail -B1 / | tail -1)
   [ "$free" -ge $DISK_MIN ] || { echo "$(now) free space $free below 6.5 GB; the batch ends"; return 1; }
-  live=$(systemctl list-units --type=scope --state=active,activating,deactivating --no-legend --plain 'rv4-g10-*' 'rv4-seg-*') \
-    || { echo "$(now) the scope query failed; the batch ends (QMS #134r1-3)"; return 1; }
+  live=$(systemctl list-units --type=scope --state=active,activating,deactivating --no-legend --plain 'rv4-g10-*' 'rv4-seg-*' \
+          'rv4-sweep-*') || { echo "$(now) the scope query failed; the batch ends (QMS #134r1-3)"; return 1; }
   [ -z "$live" ] || { echo "$(now) a validation stage scope still runs (QMS #134 Q134-4); the batch ends"; return 1; }
   return 0
 }
@@ -66,10 +70,15 @@ start=$(date +%s); deadline=$((start + LEASE_S))
 G10ARG=""; [ "${G10:-on}" = on ] && [ -e $Q/g10_bound.py ] && G10ARG="--g10 $Q/g10_bound.py"   # QMS #133; G10=off disables
 swept=0; n=0; ok=0; d=0
 if gate; then
-  sw=$(/usr/bin/python3 -I $Q/segments_unit.py sweep $RAW $OUT --seals $SEALS --max $SWEEP_MAX --deadline $deadline \
-       --want $Q/.heavy.want 2>&1) || echo "$(now) sweep failed: ${sw:0:300}"
-  [ -z "$sw" ] || echo "$sw"
-  swept=$(printf '%s\n' "$sw" | grep -c '^aged out ')
+  sc=rv4-sweep-$(date +%s)-$$                     # its own capped scope (#138r1-1): memory and run time are bounded
+  { sudo -n systemd-run --quiet --scope --unit $sc -p MemoryMax=200M -p MemorySwapMax=0 -p CPUQuota=50% \
+      -p RuntimeMaxSec=300 sudo -n -u ubuntu nice -n 19 ionice -c3 \
+      /usr/bin/python3 -I $Q/segments_unit.py sweep $RAW $OUT --seals $SEALS --since $SWEEP_SINCE --max $SWEEP_MAX \
+      --deadline $deadline --want $Q/.heavy.want --off $Q/.worker_off 2>&1 \
+      || { rc=$?; echo "$(now) sweep failed or stopped by its scope limits (exit $rc; the next run resumes)"; }; } \
+      | tee $OUT/.sweep.out
+  sudo -n systemctl reset-failed $sc.scope > /dev/null 2>&1
+  swept=$(grep -c '^aged out ' $OUT/.sweep.out)
   while [ $n -lt $MAX_UNITS ] && [ $(date +%s) -lt $deadline ]; do
     gate || break
     item=$(next_item) || break

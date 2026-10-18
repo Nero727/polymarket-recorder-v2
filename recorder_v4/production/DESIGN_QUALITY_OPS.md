@@ -182,9 +182,7 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
     Handoff bound for a waiting restore, with backstops: G10 1800 + 300 + ~105 s, 30 s, wait 600 s, segments
     2400 + 300 + ~105 s, 30 s, upload 300 s: <= ~100 min of its 2 h.
   - Q138-2: the sweep runs inside the batch, after the same gates, bounded by 48 records, the batch deadline, a
-    waiting restore and the disk reserve, streamed and resumable.  It also lists session-hours from the 3 newest day
-    seals (`/var/lib/rv4_seal/dev`), which name every chunk of a day before the nightly cleanup may delete it, so a
-    session-hour stays findable after its chunks are gone.
+    waiting restore and the disk reserve, streamed and resumable.  (Its seal discovery is replaced by #138r1 below.)
   - Q138-3: G10 labels: "evidence produced" (G10 completed), "evidence used" (passed to segments.py and archived with
     the result), "evidence passed; segments run failed", "evidence produced, not used (segments not admitted)"; the
     sweep says "no completed validation (aged out)" and does not claim that G10 never ran.
@@ -194,3 +192,23 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
     (up to 3 h), requires a successful scope query with no stage scope, then restores the saved files and crontab
     and removes the switch.  install_worker.sh refuses to run while `.worker_off` exists.
   - CPU: only wall time is logged; CPUQuota=50 % is a ceiling, so CPU use is not inferred from wall time.
+- **#138r1 fixes (REVISE Q138r1-1, -2):**
+  - Q138r1-1, a bounded sweep:
+    - it runs in its own capped scope (`rv4-sweep-<time>-<pid>`: MemoryMax 200 MB, no swap, CPUQuota 50 %,
+      RuntimeMaxSec 300 s), so discovery is bounded in memory and time as well as writing;
+    - the batch deadline, a waiting restore, the off switch, the record limit and the disk reserve are checked
+      before every seal, every session directory and every record, i.e. also during discovery;
+    - the live-scope gate of the worker and of rollback_worker.sh includes `rv4-sweep-*`, so no later item starts
+      while a sweep scope lingers;
+    - its lines go to the log as they are written (tee).
+  - Q138r1-2, durable discovery:
+    - every day seal from SWEEP_SINCE (20261016, the first day of hourly validation) is traversed, oldest first and
+      at most 2 unaccounted seals per run, until all its session-hours have a result;
+    - then `segments/.swept/<day>.json` (with the seal's sha256) marks the day as accounted, and it is skipped from
+      then on;
+    - a changed seal is traversed again; an unreadable seal is reported on every run and never marked;
+    - a day with hours not yet due stays unaccounted;
+    - the session directories on the box are listed after the seals (hours not sealed yet);
+    - so an hour remains discoverable however long the sweep is deferred, while its day seal exists.
+  - Reason text of an aged-out record: "not validated within 20 h (backlog, repeated deferral, or before hourly
+    validation started)".

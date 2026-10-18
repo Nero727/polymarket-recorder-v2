@@ -57,17 +57,20 @@ two units; a finished segments stage's scope must be empty as well before the un
 "evidence produced" (G10 completed), "evidence used" (passed to segments.py and the result written with it), "evidence
 passed; segments run failed" and "evidence produced, not used (segments not admitted)"; a deferred unit writes nothing
 and its decision record says g10_discarded.  Every decision record carries the same fields.
-`segments_unit.py sweep RAW_NS_DIR OUT_DIR [--seals SEAL_NS_DIR] [--max N] [--deadline EPOCH] [--want FILE]` (#137 R4,
-#138 Q138-2): every session-hour that ended more than LOOKBACK_S ago and has no result -- found in RAW_NS_DIR or in the
-SWEEP_SEAL_DAYS newest day seals, which list every chunk of a day before the nightly cleanup may delete it -- is
-written once as `unvalidated` ("not validated within the 20 h validation window"; G10 "no completed validation (aged
-out)", since earlier G10 runs are not reflected).  Oldest first, streamed, and bounded: it stops at N records, at the
-deadline, when a restore waits or when free disk is below DISK_MIN_B; the next run resumes (the candidates are
-recomputed), and the day seals keep every session-hour findable after its chunks are deleted.
+`segments_unit.py sweep RAW_NS_DIR OUT_DIR [--seals SEAL_NS_DIR] [--since YYYYMMDD] [--max N] [--max-days D]
+[--deadline EPOCH] [--want FILE] [--off FILE]` (#137 R4, #138 Q138-2, #138r1): every session-hour that ended more than
+LOOKBACK_S ago and has no result is written once as `unvalidated` (G10 "no completed validation (aged out)", since
+earlier G10 runs are not reflected).  Durable discovery: every day seal from --since on -- a seal lists every chunk of
+its day and is written before the nightly cleanup may delete any of them -- is traversed, oldest first, until all its
+session-hours have a result, then marked accounted (OUT_DIR/.swept/<day>.json, bound to the seal's sha256); then the
+session directories on the box.  Bounded and resumable: at most D unaccounted seals per call; it stops at N records,
+at the deadline, when a restore waits, when the worker is switched off or below the disk reserve, checked before every
+seal, session directory and record; segments_hourly.sh runs it in a capped scope (memory, RuntimeMaxSec).
 
 Usage: segments_unit.py RAW_NS_DIR YYYYMMDDHH OUT_DIR PACKAGE_DIR SEGMENTS_PY --session SESSION_DIR [--registry FILE]
                         [--g10 G10_BOUND_PY]
-       segments_unit.py sweep RAW_NS_DIR OUT_DIR [--seals SEAL_NS_DIR] [--max N] [--deadline EPOCH] [--want FILE]
+       segments_unit.py sweep RAW_NS_DIR OUT_DIR [--seals SEAL_NS_DIR] [--since YYYYMMDD] [--max N] [--max-days D]
+                              [--deadline EPOCH] [--want FILE] [--off FILE]
 Exit 0 = written or present for every session, 3 = not ready or deferred, 4 = a stopped stage not confirmed gone,
 1 = error.
 """
@@ -102,7 +105,7 @@ WAIT_MAX_S, WAIT_POLL_S = 600, 15                   # after G10: wait at most 10
 SCOPE_GONE_S = 30                                   # a finished stage's scope must be empty before the next (#137 R1)
 DISK_MIN_B = 6_500_000_000                          # free disk before every stage launch, as segments_hourly.sh (R1)
 LOG_MAX_B = 5_000_000                               # decisions.jsonl is rotated once at this size (#137 R5: bounded)
-SWEEP_SEAL_DAYS = 3                                 # the sweep also lists session-hours from the newest day seals
+SWEEP_DAYS_PER_RUN = 2                              # unaccounted day seals the sweep traverses per call (#138r1)
 WANT_STALE_S = 3 * 3600                             # a restore's .heavy.want older than this is ignored (#137 R2)
 TERMINAL = {"not_ready", "deferred", "deferred_scope_alive", "unvalidated", "validated", "partly_unvalidated"}
 CG = Path("/sys/fs/cgroup/system.slice")
@@ -647,60 +650,50 @@ def want_fresh(p: Optional[Path]) -> bool:
         return False
 
 
-def sweep_candidates(raw_ns_dir: Path, seal_ns_dir: Optional[Path]) -> tuple:
-    """((hour, session id) of every session-hour with chunks in RAW_NS_DIR or listed in one of the SWEEP_SEAL_DAYS newest
-    day seals, oldest first; warnings).  A day seal lists every chunk of its day and is written before the nightly
-    cleanup may delete any of them, so no session-hour becomes unfindable (QMS #138 Q138-2)."""
-    found, warn = set(), []
-    for sd in Path(raw_ns_dir).glob("session_*"):
-        if sd.is_dir():
-            sid = sd.name[len("session_"):]
-            for n in os.listdir(sd):
-                m = FILE_RE.match(n)
-                if m:
-                    found.add((m.group("hour"), sid))
-    if seal_ns_dir is not None:
-        days = sorted(p for p in Path(seal_ns_dir).glob("*.json") if re.fullmatch(r"\d{8}\.json", p.name))
-        for p in days[-SWEEP_SEAL_DAYS:]:
-            try:
-                doc = json.loads(p.read_text())
-                for sid, x in (doc.get("sessions") or {}).items():
-                    for c in x.get("chunks") or []:
-                        if re.fullmatch(r"\d{10}", str(c.get("hour"))):
-                            found.add((str(c["hour"]), sid))
-            except (OSError, ValueError, AttributeError, TypeError) as e:
-                warn.append(f"seal {p.name} unreadable ({type(e).__name__}): its hours are found only on disk")
-    return sorted(found), warn
-
-
 def sweep(raw_ns_dir: Path, out_dir: Path, now: Optional[float] = None, seal_ns_dir: Optional[Path] = None,
-          max_n: int = 48, deadline: Optional[float] = None, want: Optional[Path] = None):
-    """QMS #137 R4, #138 Q138-2 (generator, one line per record or stop): every candidate session-hour that ended more
-    than LOOKBACK_S ago and has no result is written once as `unvalidated`; segments_hourly.sh never tries it again.
-    Stops resumably at max_n records, at the deadline, when a restore waits or when free disk is below DISK_MIN_B.
-    Runs under the heavy lock (no unit runs meanwhile)."""
+          max_n: int = 48, deadline: Optional[float] = None, want: Optional[Path] = None, off: Optional[Path] = None,
+          since: Optional[str] = None, max_days: int = SWEEP_DAYS_PER_RUN):
+    """QMS #137 R4, #138 Q138-2, #138r1 (generator: one line per record, accounted day, warning or stop).  Every
+    session-hour that ended more than LOOKBACK_S ago and has no result is written once as `unvalidated`, because
+    segments_hourly.sh never tries it again.
+    Durable discovery (#138r1-2): every day seal of SEAL_NS_DIR from `since` on is traversed, oldest first, until all
+    of its session-hours have a result; then OUT_DIR/.swept/<day>.json, bound to the seal's sha256, marks the day as
+    accounted, and it is skipped from then on.  An unreadable seal is reported and retried by every later call, never
+    marked.  At most max_days unaccounted seals are traversed per call; then the session directories on the box are
+    listed (hours not sealed yet).
+    Bounded (#138r1-1): before every seal, every session directory and every record the call stops resumably at the
+    deadline, when a restore waits, when the worker is switched off, at max_n records or below the disk reserve.
+    Memory and run time are capped by the scope segments_hourly.sh runs it in; it runs under the heavy lock."""
     now = time.time() if now is None else now
-    cands, warn = sweep_candidates(raw_ns_dir, seal_ns_dir)
-    yield from warn
-    n = 0
-    why = "not validated within the 20 h validation window"
-    for hour, sid in cands:
+    why = "not validated within 20 h (backlog, repeated deferral, or before hourly validation started)"
+    st = {"n": 0, "stop": None, "pending": 0}
+
+    def halted() -> Optional[str]:
+        if deadline is not None and time.time() > deadline:
+            return "the batch deadline"
+        if want_fresh(want):
+            return "a restore is waiting"
+        if off is not None and off.exists():
+            return "the worker is switched off"
+        return None
+
+    def one(hour: str, sid: str):
         h0 = calendar.timegm(time.strptime(hour, "%Y%m%d%H"))
         dest = out_dir / f"session_{sid}" / f"segments_{sid}_{hour}.json"
-        if h0 + 3600 > now - LOOKBACK_S or dest.exists():
-            continue
-        if n >= max_n:
-            yield f"sweep stopped: {max_n} records written (the next run resumes)"
+        if dest.exists():
             return
-        if deadline is not None and time.time() > deadline:
-            yield "sweep stopped: the batch deadline (the next run resumes)"
+        if h0 + 3600 > now - LOOKBACK_S:
+            st["pending"] += 1                                        # not due yet: its day stays unaccounted
             return
-        if want_fresh(want):
-            yield "sweep stopped: a restore is waiting (the next run resumes)"
+        if st["n"] >= max_n:
+            st["stop"] = f"{max_n} records written"
+            return
+        st["stop"] = halted()
+        if st["stop"]:
             return
         free = free_bytes(out_dir if out_dir.exists() else Path(raw_ns_dir))
         if free < DISK_MIN_B:
-            yield f"sweep stopped: free disk {free} below the reserve (the next run resumes)"
+            st["stop"] = f"free disk {free} below the reserve"
             return
         write_once(dest, {"tool": "segments_unit.py", "tool_sha256": sha256_file(Path(__file__)), "session": sid,
                           "hour": hour, "made_at": now, "status": "unvalidated",
@@ -710,8 +703,69 @@ def sweep(raw_ns_dir: Path, out_dir: Path, now: Optional[float] = None, seal_ns_
         note(out_dir, {"session": sid, "hour": hour, "attempt": None, "stage": "sweep", "outcome": "unvalidated",
                        "reason": why, "admission": None, "fallback": None, "waited_s": 0, "wall_s": None,
                        "g10_evidence_held": False, "g10_discarded": False, "unit_wall_s": None})
-        n += 1
+        st["n"] += 1
         yield f"aged out session_{sid} {hour}"
+
+    days = 0
+    seals = sorted(Path(seal_ns_dir).glob("*.json")) if seal_ns_dir is not None and Path(seal_ns_dir).is_dir() else []
+    for p in seals:
+        day = p.name[:-len(".json")]
+        if not re.fullmatch(r"\d{8}", day) or (since and day < since):
+            continue
+        mark = out_dir / ".swept" / f"{day}.json"
+        try:
+            sha = sha256_file(p)
+        except OSError as e:
+            yield f"seal {p.name} unreadable ({type(e).__name__}); retried by the next run"
+            continue
+        try:
+            if json.loads(mark.read_text()).get("seal_sha256") == sha:
+                continue                                              # accounted
+        except (OSError, ValueError, AttributeError):
+            pass
+        if days >= max_days:
+            yield f"sweep paused: {max_days} unaccounted day seals per run (the next run resumes)"
+            break
+        st["stop"] = halted()
+        if st["stop"]:
+            break
+        days += 1
+        try:
+            doc = json.loads(p.read_text())
+            pairs = sorted({(str(c["hour"]), sid) for sid, x in (doc.get("sessions") or {}).items()
+                            for c in (x.get("chunks") or []) if re.fullmatch(r"\d{10}", str(c.get("hour")))})
+        except (OSError, ValueError, AttributeError, TypeError, KeyError) as e:
+            yield f"seal {p.name} unreadable ({type(e).__name__}); never marked, retried by the next run"
+            continue
+        st["pending"] = 0
+        for hour, sid in pairs:
+            yield from one(hour, sid)
+            if st["stop"]:
+                break
+        if st["stop"]:
+            break
+        if not st["pending"]:
+            mark.parent.mkdir(parents=True, exist_ok=True)
+            tmp = mark.with_name(f".{mark.name}.tmp{os.getpid()}")
+            tmp.write_text(json.dumps({"day": day, "seal_sha256": sha, "session_hours": len(pairs), "at": time.time()}))
+            os.replace(tmp, mark)
+            yield f"day {day} accounted ({len(pairs)} session-hours)"
+    if not st["stop"]:
+        for sd in sorted(Path(raw_ns_dir).glob("session_*")):
+            st["stop"] = halted()
+            if st["stop"]:
+                break
+            if not sd.is_dir():
+                continue
+            sid = sd.name[len("session_"):]
+            for hour in sorted({m.group("hour") for m in map(FILE_RE.match, os.listdir(sd)) if m}):
+                yield from one(hour, sid)
+                if st["stop"]:
+                    break
+            if st["stop"]:
+                break
+    if st["stop"]:
+        yield f"sweep stopped: {st['stop']} (the next run resumes)"
 
 
 if __name__ == "__main__":
@@ -724,10 +778,14 @@ if __name__ == "__main__":
         sp.add_argument("--max", type=int, default=48)
         sp.add_argument("--deadline", type=float)
         sp.add_argument("--want")
+        sp.add_argument("--off")
+        sp.add_argument("--since")
+        sp.add_argument("--max-days", type=int, default=SWEEP_DAYS_PER_RUN)
         b = sp.parse_args(sys.argv[2:])
         try:
             for line in sweep(Path(b.raw_ns_dir), Path(b.out_dir), seal_ns_dir=Path(b.seals) if b.seals else None,
-                              max_n=b.max, deadline=b.deadline, want=Path(b.want) if b.want else None):
+                              max_n=b.max, deadline=b.deadline, want=Path(b.want) if b.want else None,
+                              off=Path(b.off) if b.off else None, since=b.since, max_days=b.max_days):
                 print(line, flush=True)                               # streamed (#138 Q138-2)
         except Exception as e:  # noqa: BLE001
             print(f"sweep: ERROR {type(e).__name__}: {e}", flush=True)

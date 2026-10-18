@@ -3,8 +3,9 @@
 # order and size (attempts), one session-hour per unit, backoff, consecutive deferrals, exit 4, restore yielding (before
 # and during a batch, also between two sessions of one hour), the off switch, the maintenance window, disk, live or
 # unknown stage scopes, the lock, the gated and bounded sweep, the bounded upload and its retry, stale views, G10=off,
-# the lease, log rotation, and restore_test.sh's flag.  Stubs: python3 (segments_unit.py: exit codes from a table),
-# flock, systemctl, df, rclone, nice, timeout.  Run from recorder_v4/production (an LF export):  bash test_segments_hourly.sh
+# the lease, log rotation, restore_test.sh's flag, and the sweep in its own capped scope (#138r1).  Stubs: python3
+# (segments_unit.py: exit codes from a table), sudo (runs the command at the end of a scope line), flock, systemctl,
+# df, rclone, nice, timeout.  Run from recorder_v4/production (an LF export):  bash test_segments_hourly.sh
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 SID=1792300000_bbbb0002; SID2=1792310000_cccc0003
@@ -19,7 +20,7 @@ setup() {   # setup K... : chunks of the hours K hours ago in session SID
   cat > $SB/bin/python3 <<'EOF'
 #!/bin/bash
 shift; shift                                             # -I and the script path
-if [ "$1" = sweep ]; then echo "sweep $*" >> $SB/py.calls; [ -z "${SWEEP_OUT:-}" ] || echo "$SWEEP_OUT"; exit 0; fi
+if [ "$1" = sweep ]; then echo "sweep $*" >> $SB/py.calls; [ -z "${SWEEP_OUT:-}" ] || echo "$SWEEP_OUT"; exit ${SWEEP_RC:-0}; fi
 h=$2; out=$3; s=""
 while [ $# -gt 0 ]; do [ "$1" = --session ] && s=$2; shift; done
 echo "unit $h $s" >> $SB/py.calls
@@ -28,6 +29,13 @@ rc=$(awk -v h=$h '$1 == h {print $2}' $SB/rc.table); rc=${rc:-0}
 [ -z "${WANT_AFTER:-}" ] || echo 1 > $SB/home/rv4_quality/.heavy.want
 [ -z "${OFF_AFTER:-}" ] || : > $SB/home/rv4_quality/.worker_off
 exit $rc
+EOF
+  cat > $SB/bin/sudo <<'EOF'
+#!/bin/bash
+echo "sudo $*" >> $SB/sudo.calls
+while [ $# -gt 0 ] && [ "$1" != python3 ]; do shift; done
+[ $# -gt 0 ] || exit 0
+exec "$@"
 EOF
   printf '#!/bin/bash\nexit ${FLOCK_RC:-0}\n' > $SB/bin/flock
   printf '#!/bin/bash\n[ -z "${LIVE:-}" ] || echo "$LIVE"\nexit ${SCOPE_RC:-0}\n' > $SB/bin/systemctl
@@ -49,7 +57,8 @@ H6=$(hr 6); H5=$(hr 5); H4=$(hr 4); H3=$(hr 3)
 echo "A: oldest first, at most MAX_UNITS attempts per batch, one upload"
 setup 7 6 5 4 3 2; FAKE_H=12 go
 check "units 7 6 5 (3 of the pending hours)" '[ "$(units)" = "$(hr 7) $H6 $H5" ]'
-check "the sweep ran first, bounded and gated" 'head -1 $SB/py.calls | grep -q -- "^sweep .*--seals $SB/seal --max 48 --deadline [0-9]* --want $(Q)/.heavy.want"'
+check "the sweep ran first, bounded and gated" 'head -1 $SB/py.calls | grep -q -- "^sweep .*--seals $SB/seal --since 20261016 --max 48 --deadline [0-9]* --want $(Q)/.heavy.want --off $(Q)/.worker_off"'
+check "the sweep runs in its own capped scope" 'grep -q -- "systemd-run --quiet --scope --unit rv4-sweep-[0-9]*-[0-9]* -p MemoryMax=200M -p MemorySwapMax=0 -p CPUQuota=50% -p RuntimeMaxSec=300 sudo -n -u ubuntu" $SB/sudo.calls'
 check "one upload; --g10 and --session passed" '[ $(wc -l < $SB/rclone.calls) = 1 ] && [ "$(items | cut -d" " -f1)" = "$(hr 7):session_$SID" ]'
 rm -rf $SB
 
@@ -131,6 +140,15 @@ check "lock timeout: flag cleared by the trap" '[ -e $SB/want_seen ] && [ ! -e $
 printf '#!/bin/bash\necho 999999 > %s/.heavy.want\nexit 0\n' "$(Q)" > $SB/bin/flock      # a second restore came
 PATH=$SB/bin:$PATH bash $SB/restore.sh day:20261015 > $SB/r.txt 2>&1
 check "another restore's newer flag is left in place" '[ "$(cat $(Q)/.heavy.want)" = 999999 ]'
+rm -rf $SB
+
+echo "M: the sweep's lines reach the log; a failed or killed sweep is logged and the batch goes on"
+setup 6; SWEEP_OUT="aged out session_$SID 2026101500" FAKE_H=12 go
+check "its line is in the log" 'grep -q "^aged out session_$SID 2026101500" $SB/out.txt'
+SWEEP_RC=137 FAKE_H=12 go
+check "failure logged, the unit still runs" 'grep -q "sweep failed or stopped by its scope limits (exit 137" $SB/out.txt && [ "$(units)" = "$H6" ]'
+LIVE="rv4-sweep-1-2.scope loaded active running" FAKE_H=12 go
+check "a live sweep scope blocks the batch like a stage scope" 'grep -q "stage scope still runs" $SB/out.txt'
 rm -rf $SB
 
 echo "L: two sessions with chunks in one hour are two separate units"

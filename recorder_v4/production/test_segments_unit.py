@@ -414,45 +414,86 @@ def test_the_sweep_records_hours_that_left_the_window(tmp_path):
     assert done == [f"aged out session_{SID} 2026101515"] and json.loads(p14.read_text()) == {"status": "validated"}
     r = json.loads((out / f"session_{SID}" / f"segments_{SID}_2026101515.json").read_text())
     assert r["status"] == "unvalidated" and len(r["windows"]) == 4
-    assert {w["reason"] for w in r["windows"]} == {"not validated within the 20 h validation window"}
+    assert {w["reason"] for w in r["windows"]} == {
+        "not validated within 20 h (backlog, repeated deferral, or before hourly validation started)"}
     assert {w["g10"] for w in r["windows"]} == {"no completed validation (aged out)"}      # no claim that G10 never ran
     assert list(U.sweep(sd.parent, out, now=end15 + U.LOOKBACK_S + 60)) == []          # written once
     assert [x["stage"] for x in decisions(tmp_path)] == ["sweep", "sweep"]
 
 
-def test_the_sweep_finds_hours_in_the_day_seals_after_their_chunks_are_gone(tmp_path):
+def seal_world(tmp_path, days):
+    """days: {YYYYMMDD: [hours]} of session SID; the chunks themselves are already deleted from the box."""
     raw = tmp_path / "raw"
-    (raw / f"session_{SID}").mkdir(parents=True)                                       # the chunks are deleted
+    (raw / f"session_{SID}").mkdir(parents=True)
     seals = tmp_path / "seal"
     seals.mkdir()
-    (seals / "20261015.json").write_text(json.dumps({"day": "20261015", "sessions": {SID: {"chunks": [
-        {"stream": "pm", "hour": "2026101510", "gz": "x"}, {"stream": "spot", "hour": "2026101511", "gz": "y"}]}}}))
-    (seals / "20261012.json").write_text("{not json")                                  # too old: not read
-    for d in ("20261013", "20261014"):
-        (seals / f"{d}.json").write_text(json.dumps({"day": d, "sessions": {}}))
-    now = calendar.timegm(time.strptime("2026101611", "%Y%m%d%H")) + 3600
-    assert list(U.sweep(raw, tmp_path / "out", now=now, seal_ns_dir=seals)) == [
-        f"aged out session_{SID} 2026101510", f"aged out session_{SID} 2026101511"]
-    (seals / "20261016.json").write_text("[broken")
-    assert any("unreadable" in x for x in U.sweep(raw, tmp_path / "out2", now=now, seal_ns_dir=seals))
+    for d, hours in days.items():
+        (seals / f"{d}.json").write_text(json.dumps({"day": d, "sessions": {SID: {"chunks": [
+            {"stream": "pm", "hour": h, "gz": f"pm_{h}"} for h in hours]}} if hours else {}}))
+    return raw, seals, tmp_path / "out"
+
+
+LATE = calendar.timegm((2026, 10, 25, 12, 0, 0))
+
+
+def test_every_unaccounted_seal_is_traversed_until_each_hour_has_a_record(tmp_path):
+    days = {"20261012": ["2026101210"], "20261013": [], "20261014": [], "20261015": [], "20261016": []}
+    raw, seals, out = seal_world(tmp_path, days)
+    want = tmp_path / ".heavy.want"
+    want.write_text("1")
+    kw = dict(now=LATE, seal_ns_dir=seals, max_days=2)
+    assert list(U.sweep(raw, out, want=want, **kw)) == ["sweep stopped: a restore is waiting (the next run resumes)"]
+    want.unlink()                                       # deferred: by now the hour's seal is the 5th newest
+    paused = "sweep paused: 2 unaccounted day seals per run (the next run resumes)"
+    assert list(U.sweep(raw, out, **kw)) == [f"aged out session_{SID} 2026101210", "day 20261012 accounted (1 session-hours)",
+                                             "day 20261013 accounted (0 session-hours)", paused]
+    assert list(U.sweep(raw, out, **kw)) == ["day 20261014 accounted (0 session-hours)",
+                                             "day 20261015 accounted (0 session-hours)", paused]
+    assert list(U.sweep(raw, out, **kw)) == ["day 20261016 accounted (0 session-hours)"]
+    assert list(U.sweep(raw, out, **kw)) == []                                          # all accounted
+    assert [x["hour"] for x in decisions(tmp_path) if x["stage"] == "sweep"] == ["2026101210"]   # exactly one record
+    (seals / "20261013.json").write_text(json.dumps({"day": "20261013", "sessions": {SID: {"chunks": [
+        {"stream": "pm", "hour": "2026101305", "gz": "x"}]}}}))                         # a changed seal: traversed again
+    assert list(U.sweep(raw, out, **kw)) == [f"aged out session_{SID} 2026101305", "day 20261013 accounted (1 session-hours)"]
+
+
+def test_a_day_with_hours_not_yet_due_stays_unaccounted(tmp_path):
+    raw, seals, out = seal_world(tmp_path, {"20261017": ["2026101722", "2026101723"]})
+    young = calendar.timegm((2026, 10, 18, 12, 0, 0))                                 # 23:00 ended 13 h ago
+    assert list(U.sweep(raw, out, now=young, seal_ns_dir=seals)) == []
+    assert not (out / ".swept" / "20261017.json").exists()
+    assert list(U.sweep(raw, out, now=LATE, seal_ns_dir=seals)) == [
+        f"aged out session_{SID} 2026101722", f"aged out session_{SID} 2026101723", "day 20261017 accounted (2 session-hours)"]
+
+
+def test_since_unreadable_seals_and_raw_hours(tmp_path):
+    raw, seals, out = seal_world(tmp_path, {"20261014": ["2026101401"], "20261016": ["2026101601"]})
+    (seals / "20261015.json").write_text("{broken")
+    lines =list(U.sweep(raw, out, now=LATE, seal_ns_dir=seals, since="20261015"))
+    assert lines[0].startswith("seal 20261015.json unreadable") and "never marked" in lines[0]
+    assert lines[1:] == [f"aged out session_{SID} 2026101601", "day 20261016 accounted (1 session-hours)"]
+    assert not (out / f"session_{SID}" / f"segments_{SID}_2026101401.json").exists()   # before --since: untouched
+    assert list(U.sweep(raw, out, now=LATE, seal_ns_dir=seals, since="20261015"))[0].startswith("seal 20261015.json")
+    (raw / f"session_{SID}" / f"pm_{SID}_2026101702_001.jsonl.gz").write_bytes(b"x")  # not sealed yet: from the box
+    assert f"aged out session_{SID} 2026101702" in list(U.sweep(raw, out, now=LATE, seal_ns_dir=seals, since="20261016"))
 
 
 def test_the_sweep_is_bounded_and_resumable(tmp_path, monkeypatch):
-    sd = world(tmp_path)
-    out = tmp_path / "out"
-    later = calendar.timegm(time.strptime("2026101515", "%Y%m%d%H")) + 3600 + U.LOOKBACK_S + 60
-    assert list(U.sweep(sd.parent, out, now=later, max_n=1)) == [
-        f"aged out session_{SID} 2026101513", "sweep stopped: 1 records written (the next run resumes)"]
-    assert list(U.sweep(sd.parent, out, now=later, deadline=time.time() - 1)) == [
-        "sweep stopped: the batch deadline (the next run resumes)"]
-    want = tmp_path / ".heavy.want"
-    want.write_text("1")
-    assert list(U.sweep(sd.parent, out, now=later, want=want)) == ["sweep stopped: a restore is waiting (the next run resumes)"]
+    raw, seals, out = seal_world(tmp_path, {"20261014": ["2026101401", "2026101402", "2026101403"]})
+    assert list(U.sweep(raw, out, now=LATE, seal_ns_dir=seals, max_n=1)) == [
+        f"aged out session_{SID} 2026101401", "sweep stopped: 1 records written (the next run resumes)"]
+    assert list(U.sweep(raw, out, now=LATE, seal_ns_dir=seals, deadline=time.time() - 1)) == [
+        "sweep stopped: the batch deadline (the next run resumes)"]                   # before any seal is parsed
+    off = tmp_path / ".worker_off"
+    off.write_text("")
+    assert list(U.sweep(raw, out, now=LATE, seal_ns_dir=seals, off=off)) == [
+        "sweep stopped: the worker is switched off (the next run resumes)"]
     monkeypatch.setattr(U, "free_bytes", lambda p: 10 ** 9)
-    assert list(U.sweep(sd.parent, out, now=later))[0].startswith("sweep stopped: free disk")
+    assert list(U.sweep(raw, out, now=LATE, seal_ns_dir=seals))[0].startswith("sweep stopped: free disk")
     monkeypatch.setattr(U, "free_bytes", lambda p: 10 ** 12)
-    assert list(U.sweep(sd.parent, out, now=later)) == [f"aged out session_{SID} 2026101514",
-                                                        f"aged out session_{SID} 2026101515"]           # resumed
+    assert list(U.sweep(raw, out, now=LATE, seal_ns_dir=seals)) == [
+        f"aged out session_{SID} 2026101402", f"aged out session_{SID} 2026101403",
+        "day 20261014 accounted (3 session-hours)"]                                   # resumed, each hour once
 
 
 def test_a_lingering_segments_scope_blocks_further_work(tmp_path, monkeypatch):
