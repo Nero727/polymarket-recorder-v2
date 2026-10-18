@@ -537,6 +537,9 @@ def test_a_changed_seal_of_the_same_size_and_mtime_is_opened_again(tmp_path):
 
 def test_a_waiting_restore_stops_the_sweep_before_any_seal_is_hashed(tmp_path, monkeypatch):
     raw, seals, out = seal_world(tmp_path, {"20261016": ["2026101601"], "20261017": ["2026101701"]})
+    assert len(list(U.sweep(raw, out, now=LATE, seal_ns_dir=seals))) == 4             # both days marked accounted
+    for d in ("20261016", "20261017"):                                               # then both seals change
+        (seals / f"{d}.json").write_text((seals / f"{d}.json").read_text() + " ")
     hashed = []
     real = U.sha256_file
     monkeypatch.setattr(U, "sha256_file", lambda q: hashed.append(Path(q).name) or real(q))
@@ -544,7 +547,7 @@ def test_a_waiting_restore_stops_the_sweep_before_any_seal_is_hashed(tmp_path, m
     want.write_text("1")
     assert list(U.sweep(raw, out, now=LATE, seal_ns_dir=seals, want=want)) == [
         "sweep stopped: a restore is waiting (the next run resumes)"]
-    assert hashed == []
+    assert hashed == []                                                             # no seal hashed after the request
 
 
 def test_since_applies_to_hours_on_the_box_too(tmp_path):
