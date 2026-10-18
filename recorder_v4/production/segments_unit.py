@@ -48,8 +48,9 @@ rotation at LOG_MAX_B).  After a completed G10 stage the unit first confirms tha
 segments admission then fails, it waits (P2a, R3) up to WAIT_MAX_S, polling every WAIT_POLL_S, never with a stage
 running: every poll re-checks pressure and telemetry (a reason persists the fallback and defers, as before every
 launch) and the launch cutoff, and the admission is recomputed.  Before segments.py starts, the view's source files
-(size and mtime of every symlink target and the session manifest) must equal those taken when the view was built, and
->= DISK_MIN_B must be free; otherwise the unit defers and the evidence is discarded (logged as g10_discarded).  The
+(size and mtime of every symlink target and the session manifest) must equal those taken when the view was built, no
+chunk file may have appeared for its hours since, and >= DISK_MIN_B must be free; otherwise the unit defers and the
+evidence is discarded (logged as g10_discarded).  The
 wait applies only when this run holds evidence; without it a refusal defers at once, as before.
 `segments_unit.py sweep RAW_NS_DIR OUT_DIR` (R4): every session-hour still on the box whose end lies more than
 LOOKBACK_S in the past and that has no result is written once as `unvalidated` ("not validated within the validation
@@ -537,9 +538,11 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
                 dec("wait", "deferred", reason=cutoff, waited_s=polls * WAIT_POLL_S, g10_discarded=True)
                 return "deferred"
         now_fp = fingerprint(sd, sources)
-        if now_fp != fp:                                              # #137 R3: the view's sources changed
+        listed = sorted(n for n in os.listdir(sd) if FILE_RE.match(n) and FILE_RE.match(n).group("hour") in by_hour)
+        added = sorted(set(listed) - set(sources))
+        if now_fp != fp or added:                                     # #137 R3: the view's sources changed
             dec("inputs", "deferred", reason="the view's source files changed",
-                changed=[n for n in sources if now_fp.get(n) != fp.get(n)][:10], g10_discarded=kept)
+                changed=([n for n in sources if now_fp.get(n) != fp.get(n)] + added)[:10], g10_discarded=kept)
             return "deferred"
         free = free_bytes(sd)
         if free < DISK_MIN_B:

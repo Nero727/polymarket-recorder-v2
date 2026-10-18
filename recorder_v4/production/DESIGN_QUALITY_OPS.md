@@ -152,7 +152,8 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
   15 s with no stage running.  Every poll re-checks pressure and telemetry (a reason persists G10_OFF and defers, as
   before any launch) and the launch cutoff, and the admission is recomputed.  Before segments.py starts, the view's
   source files (size and mtime of every symlink target and of the session manifest) must equal those taken when the
-  view was built, and >= 6.5 GB must be free; otherwise the unit defers and the evidence is discarded.  Without
+  view was built, no chunk file may have appeared for its hours since, and >= 6.5 GB must be free; otherwise the unit
+  defers and the evidence is discarded.  Without
   evidence a refusal defers at once, as before.  The approved 18 h / 19.5 h branches are unchanged; they apply on
   memory refusal only.
 - **P1 / R1, R2, R4 (worker):** cron every 10 min.  A run yields at once if a restore is waiting, takes the heavy lock

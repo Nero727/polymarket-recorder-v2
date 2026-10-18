@@ -14,7 +14,7 @@ FILES="segments_unit.py segments_hourly.sh restore_test.sh"
 OLDCRON='50 * * * * /home/ubuntu/rv4_quality/segments_hourly.sh >> /home/ubuntu/rv4_quality/segments_hourly.log 2>&1'
 NEWCRON='*/10 * * * * /home/ubuntu/rv4_quality/segments_hourly.sh >> /home/ubuntu/rv4_quality/segments_hourly.log 2>&1'
 pin() { case $1 in
-  segments_unit.py) echo 7b7c03f56f595a15fa31854edf19b708529ac73e48978e3cab86b5a50616019a;; segments_hourly.sh) echo d07a787e9bf5593d87af3aee519d0c588115b69462df0b8eb94dc60d1ede1bf6;; restore_test.sh) echo f45996937a3348a86844a708aaecb2e407db949c2cb64f95b1d2c423f9efdb50;; esac; }
+  segments_unit.py) echo 2a2b7d13327806fb7bc3ba3a7ac227819ccdf510ceec0fbee1db4134f7473fd7;; segments_hourly.sh) echo d07a787e9bf5593d87af3aee519d0c588115b69462df0b8eb94dc60d1ede1bf6;; restore_test.sh) echo f45996937a3348a86844a708aaecb2e407db949c2cb64f95b1d2c423f9efdb50;; esac; }
 ts=$(date -u +%Y%m%dT%H%M%SZ)
 if [ -e $L ]; then
   [ -e $L/restored.ok ] && [ ! -e $L/done ] || { echo "STOP: $L exists and is not a restored failed run" >&2; exit 1; }

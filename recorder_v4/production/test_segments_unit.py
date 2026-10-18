@@ -81,6 +81,8 @@ with open(Path(__file__).with_name("g10_runs"), "a") as fh:
 if cfg.get("touch"):
     with open(cfg["touch"], "ab") as fh:
         fh.write(b"changed")
+if cfg.get("add"):
+    Path(cfg["add"]).write_bytes(b"late")
 if cfg.get("g10_fail"):
     sys.exit(1)
 Path(sys.argv[3]).write_text(json.dumps({"binding": {}, "evidence": {"mismatches": []}}))
@@ -88,7 +90,7 @@ Path(sys.argv[3]).write_text(json.dumps({"binding": {}, "evidence": {"mismatches
 
 
 def world(tmp_path, hours=("2026101513", "2026101514", "2026101515"), windows=None, crash=False, status="OK",
-          part=False, g10_fail=False, touch=False):
+          part=False, g10_fail=False, touch=False, add=False):
     sd = tmp_path / "raw" / f"session_{SID}"
     sd.mkdir(parents=True)
     for h in hours:
@@ -105,7 +107,8 @@ def world(tmp_path, hours=("2026101513", "2026101514", "2026101515"), windows=No
                     "unqualified_reasons": ["no G10 evidence"]} for w in range(H0 - 900, H0 + 4500, 900)]
     (tmp_path / "stub.json").write_text(json.dumps({"windows": windows, "crash": crash, "status": status,
                                                     "g10_fail": g10_fail,
-                                                    "touch": str(sd / f"pm_{SID}_{H}_001.jsonl.gz") if touch else None}))
+                                                    "touch": str(sd / f"pm_{SID}_{H}_001.jsonl.gz") if touch else None,
+                                                    "add": str(sd / f"pm_{SID}_2026101515_002.jsonl.gz") if add else None}))
     return sd
 
 
@@ -360,6 +363,9 @@ def test_changed_inputs_discard_the_evidence(tmp_path):
     assert st == "deferred" and r is None and last["stage"] == "inputs" and last["g10_discarded"] is True
     assert last["changed"] == [f"pm_{SID}_{H}_001.jsonl.gz"]
     assert not list((tmp_path / "out").glob(f"session_{SID}/*.g10.json"))
+    st, r = run(tmp_path / "add", g10=True, add=True)                                # a chunk that appeared later
+    last = decisions(tmp_path / "add")[-1]
+    assert st == "deferred" and r is None and last["changed"] == [f"pm_{SID}_2026101515_002.jsonl.gz"]
 
 
 def test_a_lingering_g10_scope_blocks_the_segments_stage(tmp_path, monkeypatch):
