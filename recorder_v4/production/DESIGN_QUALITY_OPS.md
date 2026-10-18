@@ -555,3 +555,27 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
   - The cron runs at 21:44, 21:45 and 21:46 logged nothing (no change, no error), and the health copy is identical.
   - Astra's qualifications: the real-process tests exercise a stand-in for the installer, not install_ops_b2.sh end
     to end.  The Drive prefix replacement relies on the single-writer premise.
+
+## A11. First decoded server close: 1013 "slow consumer: send buffer full" (2026-10-18; facts, cause not confirmed)
+- The aux close-code diagnostics (installed 20:40:12) recorded, on the backup feed PMB:btc-updown-15m-1792357200
+  at 21:11:30.99 UTC: `{"err": "server_close", "opcode": 8, "close_code": 1013, "close_reason": "slow consumer:
+  send buffer full", "close_data_len": 33}`.  Three follow-on error records (a subscribe on the closed socket and two
+  AttributeErrors) came within 0.3 s.  These were the only 4 error records of that session up to 21:51.
+- Our receive delay on that feed (receive wall time minus the exchange `timestamp`, 10-s buckets, the 240 s before
+  the close; about 500-850 messages/s):
+  - the median stayed 9-13 ms throughout;
+  - p90 and max spiked twice: 591 / 993 ms around -130 s, and 286 / 731 ms in the last 10 s.
+  - No growing backlog: brief sub-second stalls or bursts, not a sustained lag.
+- At the time: the worker's hour-18 segments stage ran (21:10:06-21:21:22; nice 19, CPU quota 50%).  pmb_ref did not
+  (21:25-21:29).  The pmb part rotation was at 21:09:05.
+- Box: no CPU steal seen; both recorders' memory pressure (PSI) was 0.  The units' memory.events `max` counts
+  (main 128841, aux 12296) are page-cache trimming at the cap, without measurable stall.  The aux unit runs at Nice=5,
+  the main at 0.  A 21:52 snapshot showed the CPU between 45 % idle and ~95 % busy in bursts.
+- The main recorder (2026-10-10 build, no close codes) logged 30 server close frames over 10-17/18, spread over the
+  minutes of the hour.  Whether they are also 1013 is unknown until a planned main upgrade.
+- Not yet established: the cause of the stalls (CPU contention with the validation stages, the recorder's own
+  processing, GC, or bursts).  Next, a diagnostic design for review:
+  - compare the close-frame times with the background-job intervals, against their time share;
+  - a light per-second CPU and run-queue sampler;
+  - candidate mitigations to evaluate, not to adopt yet: the recorders' CPU weight or nice, the stages' CPU quota,
+    and the socket receive buffer.

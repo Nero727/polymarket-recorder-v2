@@ -17,6 +17,12 @@ Per session and feed (feed = the envelope's `f` within a stream):
   epochs    the epochs seen in the hour with their open / sent / close / reconnect / error records (receive time t),
             the sha256 of every subscription payload sent, messages (kind msg) per epoch, first and last message time,
             the longest receive gap between consecutive messages of one epoch inside the hour;
+            epoch-interval evidence in m (CLOCK_MONOTONIC ns, one boot; DESIGN_RESEARCH_READY.md H1, QMS #150r2):
+            every record carries its m, an error record its `where` or `err` (and a server close's code); per epoch
+            open_m (its first open record in the hour), term_m and term_kind (its first close OR error record in the
+            hour: any error ends the interval, conservatively), first_env_m and last_env_m (its first and last
+            envelope of any kind in the hour), m_missing (an envelope of the epoch without a valid m).  The union producer derives each epoch's half-open interval from these,
+            never past the epoch's own evidence; an input_incomplete hour gives none;
   timeline  evidence points in time order -- open (connected), close (disconnected), and every 30-s heartbeat (it
             lists every active feed: a listed feed gives its `connected` flag, an unlisted one `disconnected`) -- and
             spans between them: two points of the same state give that state; a change record (open/close) ends a
@@ -89,7 +95,9 @@ class Feed:
 
     def epoch(self, e) -> dict:
         return self.epochs.setdefault(str(e), {"records": [], "subscriptions": [], "msgs": 0, "first_msg_t": None,
-                                               "last_msg_t": None, "max_gap_s": 0.0, "_last_m": None})
+                                               "last_msg_t": None, "max_gap_s": 0.0, "_last_m": None,
+                                               "open_m": None, "term_m": None, "term_kind": None,
+                                               "first_env_m": None, "last_env_m": None, "m_missing": False})
 
 
 def hour_bounds(hour: str) -> tuple[float, float]:
@@ -254,23 +262,44 @@ def line(ln: bytes, stream: str, feeds: dict, heartbeats: list, census: list) ->
         return
     fd = feeds.setdefault(name, Feed())
     ep = fd.epoch(e.decode() if e is not None else None)
+    try:
+        mi: Optional[int] = int(m)
+    except (TypeError, ValueError):
+        mi = None
+    if mi is not None:                                               # epoch-interval evidence (H1)
+        ep["first_env_m"] = mi if ep["first_env_m"] is None else min(ep["first_env_m"], mi)
+        ep["last_env_m"] = mi if ep["last_env_m"] is None else max(ep["last_env_m"], mi)
+    else:
+        ep["m_missing"] = True                                       # the producer treats this epoch as unknown
     if kind == "msg":
         ep["msgs"] += 1
         if ep["first_msg_t"] is None:
             ep["first_msg_t"] = tf
         ep["last_msg_t"] = tf
-        try:
-            mi = int(m)
-        except (TypeError, ValueError):
+        if mi is None:
             return
         if ep["_last_m"] is not None:
             ep["max_gap_s"] = max(ep["max_gap_s"], round((mi - ep["_last_m"]) / 1e9, 3))
         ep["_last_m"] = mi
         return
-    rec = {"kind": kind, "t": tf}
+    rec = {"kind": kind, "t": tf, "m": mi}
     if kind == "sent":
         rec["payload_sha256"] = hashlib.sha256(ln[ln.find(b',"p":'):]).hexdigest()
         ep["subscriptions"].append(rec["payload_sha256"])
+    elif kind == "error":
+        try:
+            env = json.loads(ln)
+            pl = json.loads(env["p"]) if env.get("pt") == "json" else None
+        except (ValueError, KeyError, TypeError):
+            pl = None
+        if isinstance(pl, dict):
+            rec["detail"] = str(pl.get("where") or pl.get("err") or "")[:60]
+            if pl.get("close_code") is not None:
+                rec["close_code"] = pl.get("close_code")
+    if mi is not None and kind == "open" and (ep["open_m"] is None or mi < ep["open_m"]):
+        ep["open_m"] = mi
+    if mi is not None and kind in ("close", "error") and (ep["term_m"] is None or mi < ep["term_m"]):
+        ep["term_m"], ep["term_kind"] = mi, kind
     ep["records"].append(rec)
     if kind in STATES:
         fd.points.append((tf, STATES[kind], kind))

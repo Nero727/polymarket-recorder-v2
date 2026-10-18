@@ -36,7 +36,7 @@ def hb(o, dt, feeds, sink=None):
     return F.env("ctrl", "recorder", SID, o, dt, k="status", pt="json", p=json.dumps(p), pf=False)
 
 
-def world(tmp_path, bin_flip=False, bad=False, part=False, registry=True):
+def world(tmp_path, bin_flip=False, bad=False, part=False, registry=True, err=False):
     sd = tmp_path / "raw" / "dev" / f"session_{SID}"
     sd.mkdir(parents=True)
     ctrl, o = [], 1
@@ -53,6 +53,10 @@ def world(tmp_path, bin_flip=False, bad=False, part=False, registry=True):
     pm = [F.env("pm", PM, SID, 20_000, 590, k="open", pt="json", p='{"epoch":1}', pf=False),
           F.env("pm", PM, SID, 20_001, 591, k="sent", pt="json", p='{"assets_ids":["1","2"]}', pf=False)]
     pm += [F.env("pm", PM, SID, 20_002 + i, 600 + i, p="{}") for i in range(900)]
+    if err:                                                        # a server close frame, then the close record
+        pm.append(F.env("pm", PM, SID, 29_999, 1605, k="error", pt="json",
+                        p='{"err":"server_close","opcode":8,"close_code":1006,"close_reason":"","close_data_len":2}',
+                        pf=False))
     pm.append(F.env("pm", PM, SID, 30_000, 1610, k="close", pt="json", p='{"code":1000}', pf=False))
     chunk(sd, "pm", pm)
     chunk(sd, "book", [F.env("book", "BOOK", SID, 40_000 + i, 100 + i * 60, k="poll", pt="json", p="{}", pf=False)
@@ -92,6 +96,22 @@ def test_heartbeats_and_change_records_give_the_timeline(tmp_path):
     s = res["sessions"][f"session_{SID}"]
     assert s["sink"]["delta"]["received"]["pm"] == 100 * 119 and s["versions"]["args"] == {"x": 1}   # 120 heartbeats
     assert V.run(str(tmp_path / "raw"), "dev", HOUR, str(tmp_path / "out"))[0] == "exists"   # written once
+
+
+def test_epoch_interval_evidence_in_m(tmp_path):                       # DESIGN_RESEARCH_READY.md H1
+    m = lambda dt: F.M0 + int(dt * 1e9)                                # noqa: E731
+    st, res = run(tmp_path)
+    ep = res["sessions"][f"session_{SID}"]["feeds"][PM]["epochs"]["1"]
+    assert (ep["open_m"], ep["term_m"], ep["term_kind"]) == (m(590), m(1610), "close")
+    assert (ep["first_env_m"], ep["last_env_m"], ep["m_missing"]) == (m(590), m(1610), False)
+    assert [r["m"] for r in ep["records"]] == [m(590), m(591), m(1610)]
+    st, res = run(tmp_path / "err", err=True)                          # the first close OR error ends it
+    ep = res["sessions"][f"session_{SID}"]["feeds"][PM]["epochs"]["1"]
+    assert (ep["term_m"], ep["term_kind"]) == (m(1605), "error")
+    e = [r for r in ep["records"] if r["kind"] == "error"][0]
+    assert e["detail"] == "server_close" and e["close_code"] == 1006
+    spot = res["sessions"][f"session_{SID}"]["feeds"]["BIN"]["epochs"]["1"]
+    assert spot["open_m"] is None and spot["term_m"] is None and spot["first_env_m"] == m(0.5)   # open before the hour
 
 
 def test_a_disagreeing_heartbeat_without_a_record_is_unknown(tmp_path):
