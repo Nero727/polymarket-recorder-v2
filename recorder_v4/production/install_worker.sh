@@ -15,7 +15,7 @@ FILES="segments_unit.py segments_hourly.sh restore_test.sh rollback_worker.sh"
 OLDCRON='50 * * * * /home/ubuntu/rv4_quality/segments_hourly.sh >> /home/ubuntu/rv4_quality/segments_hourly.log 2>&1'
 NEWCRON='*/10 * * * * /home/ubuntu/rv4_quality/segments_hourly.sh >> /home/ubuntu/rv4_quality/segments_hourly.log 2>&1'
 pin() { case $1 in
-  segments_unit.py) echo 2014d48ee328e28474adea84597582bcdce5cc7499b32d21656ed712689b4ece;; segments_hourly.sh) echo 6f03d2a550befb64fdf0dcf7fa76d118dcfaa6313a7398a0592e69cf3e4ff287;; restore_test.sh) echo 97824190cfebda7cecb8186736a0818b97e5743e50d36e6702fcafa8b377eefe;;
+  segments_unit.py) echo 9878f62a7ed85c93817a87e3fd9f93ba27f647958c310461427a70a5e48a72a6;; segments_hourly.sh) echo 6f03d2a550befb64fdf0dcf7fa76d118dcfaa6313a7398a0592e69cf3e4ff287;; restore_test.sh) echo 97824190cfebda7cecb8186736a0818b97e5743e50d36e6702fcafa8b377eefe;;
   rollback_worker.sh) echo 5ee48f39edb69a18feaba04060cbff89d75d45de6134b12f2cce8c3277b84ecd;; esac; }
 ts=$(date -u +%Y%m%dT%H%M%SZ)
 if [ -e $L ]; then

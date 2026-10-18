@@ -650,19 +650,38 @@ def want_fresh(p: Optional[Path]) -> bool:
         return False
 
 
+def accounted(seal: Path, mark: Path) -> bool:
+    """True when the mark says every session-hour of this seal has a result and the seal is the one marked: same size
+    and mtime (no hashing), or -- if those changed -- the same sha256."""
+    try:
+        m = json.loads(mark.read_text())
+        stt = seal.stat()
+        if not isinstance(m, dict):
+            return False
+        if m.get("size") == stt.st_size and m.get("mtime_ns") == stt.st_mtime_ns:
+            return True
+        return m.get("seal_sha256") == sha256_file(seal)
+    except (OSError, ValueError):
+        return False
+
+
 def sweep(raw_ns_dir: Path, out_dir: Path, now: Optional[float] = None, seal_ns_dir: Optional[Path] = None,
           max_n: int = 48, deadline: Optional[float] = None, want: Optional[Path] = None, off: Optional[Path] = None,
           since: Optional[str] = None, max_days: int = SWEEP_DAYS_PER_RUN):
     """QMS #137 R4, #138 Q138-2, #138r1 (generator: one line per record, accounted day, warning or stop).  Every
     session-hour that ended more than LOOKBACK_S ago and has no result is written once as `unvalidated`, because
     segments_hourly.sh never tries it again.
-    Durable discovery (#138r1-2): every day seal of SEAL_NS_DIR from `since` on is traversed, oldest first, until all
-    of its session-hours have a result; then OUT_DIR/.swept/<day>.json, bound to the seal's sha256, marks the day as
-    accounted, and it is skipped from then on.  An unreadable seal is reported and retried by every later call, never
-    marked.  At most max_days unaccounted seals are traversed per call; then the session directories on the box are
-    listed (hours not sealed yet).
-    Bounded (#138r1-1): before every seal, every session directory and every record the call stops resumably at the
-    deadline, when a restore waits, when the worker is switched off, at max_n records or below the disk reserve.
+    Durable discovery (#138r1-2, #138r2-1): every day seal of SEAL_NS_DIR from `since` on stays open until all of its
+    session-hours have a result; then OUT_DIR/.swept/<day>.json (the seal's sha256, size and mtime) marks the day as
+    accounted, and it is skipped from then on (by size and mtime; a changed seal is hashed and, if its content
+    differs, opened again).  Open seals are attempted in ROTATION: a call starts after the day it attempted last
+    (OUT_DIR/.swept/.cursor) and wraps around, at most max_days attempts per call, failed or not; so an unreadable
+    seal, which is reported and never marked, is retried on every pass but can never keep a later seal from its turn.
+    Then the session directories on the box are listed (hours not sealed yet).  Hours before `since` are skipped
+    everywhere.
+    Bounded (#138r1-1): halted() -- the deadline, a waiting restore, the off switch -- is checked before every open
+    seal is hashed and parsed, before every session directory is listed and before every record; the record limit and
+    the disk reserve before every record.  The accounted fast path (a stat per seal) runs without these checks.
     Memory and run time are capped by the scope segments_hourly.sh runs it in; it runs under the heavy lock."""
     now = time.time() if now is None else now
     why = "not validated within 20 h (backlog, repeated deferral, or before hourly validation started)"
@@ -680,7 +699,7 @@ def sweep(raw_ns_dir: Path, out_dir: Path, now: Optional[float] = None, seal_ns_
     def one(hour: str, sid: str):
         h0 = calendar.timegm(time.strptime(hour, "%Y%m%d%H"))
         dest = out_dir / f"session_{sid}" / f"segments_{sid}_{hour}.json"
-        if dest.exists():
+        if dest.exists() or (since and hour[:8] < since):            # before `since`: out of scope everywhere
             return
         if h0 + 3600 > now - LOOKBACK_S:
             st["pending"] += 1                                        # not due yet: its day stays unaccounted
@@ -706,31 +725,31 @@ def sweep(raw_ns_dir: Path, out_dir: Path, now: Optional[float] = None, seal_ns_
         st["n"] += 1
         yield f"aged out session_{sid} {hour}"
 
-    days = 0
+    swept = out_dir / ".swept"
     seals = sorted(Path(seal_ns_dir).glob("*.json")) if seal_ns_dir is not None and Path(seal_ns_dir).is_dir() else []
+    open_days = []
     for p in seals:
         day = p.name[:-len(".json")]
-        if not re.fullmatch(r"\d{8}", day) or (since and day < since):
-            continue
-        mark = out_dir / ".swept" / f"{day}.json"
-        try:
-            sha = sha256_file(p)
-        except OSError as e:
-            yield f"seal {p.name} unreadable ({type(e).__name__}); retried by the next run"
-            continue
-        try:
-            if json.loads(mark.read_text()).get("seal_sha256") == sha:
-                continue                                              # accounted
-        except (OSError, ValueError, AttributeError):
-            pass
-        if days >= max_days:
+        if re.fullmatch(r"\d{8}", day) and not (since and day < since) and not accounted(p, swept / f"{day}.json"):
+            open_days.append((day, p))
+    try:
+        cursor = (swept / ".cursor").read_text().strip()
+    except OSError:
+        cursor = ""
+    order = [x for x in open_days if x[0] > cursor] + [x for x in open_days if x[0] <= cursor]   # rotation (#138r2-1)
+    for k, (day, p) in enumerate(order):
+        if k >= max_days:
             yield f"sweep paused: {max_days} unaccounted day seals per run (the next run resumes)"
             break
         st["stop"] = halted()
         if st["stop"]:
             break
-        days += 1
+        swept.mkdir(parents=True, exist_ok=True)
+        tmp = swept / f".cursor.tmp{os.getpid()}"
+        tmp.write_text(day)
+        os.replace(tmp, swept / ".cursor")                           # the next call starts after this day
         try:
+            sha, stt = sha256_file(p), p.stat()
             doc = json.loads(p.read_text())
             pairs = sorted({(str(c["hour"]), sid) for sid, x in (doc.get("sessions") or {}).items()
                             for c in (x.get("chunks") or []) if re.fullmatch(r"\d{10}", str(c.get("hour")))})
@@ -745,9 +764,10 @@ def sweep(raw_ns_dir: Path, out_dir: Path, now: Optional[float] = None, seal_ns_
         if st["stop"]:
             break
         if not st["pending"]:
-            mark.parent.mkdir(parents=True, exist_ok=True)
+            mark = swept / f"{day}.json"
             tmp = mark.with_name(f".{mark.name}.tmp{os.getpid()}")
-            tmp.write_text(json.dumps({"day": day, "seal_sha256": sha, "session_hours": len(pairs), "at": time.time()}))
+            tmp.write_text(json.dumps({"day": day, "seal_sha256": sha, "size": stt.st_size, "mtime_ns": stt.st_mtime_ns,
+                                       "session_hours": len(pairs), "at": time.time()}))
             os.replace(tmp, mark)
             yield f"day {day} accounted ({len(pairs)} session-hours)"
     if not st["stop"]:

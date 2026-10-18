@@ -496,6 +496,33 @@ def test_the_sweep_is_bounded_and_resumable(tmp_path, monkeypatch):
         "day 20261014 accounted (3 session-hours)"]                                   # resumed, each hour once
 
 
+def test_failing_seals_cannot_starve_a_later_valid_seal(tmp_path):
+    raw, seals, out = seal_world(tmp_path, {"20261018": ["2026101804"]})            # its chunks are gone
+    for d in ("20261016", "20261017"):
+        (seals / f"{d}.json").write_text("{broken")                                    # two older malformed seals
+    kw = dict(now=LATE, seal_ns_dir=seals, max_days=2)
+    first = list(U.sweep(raw, out, **kw))
+    assert [x.split()[1] for x in first[:2]] == ["20261016.json", "20261017.json"] and all("unreadable" in x for x in first[:2])
+    second = list(U.sweep(raw, out, **kw))                                             # rotation: 18 gets its turn
+    assert f"aged out session_{SID} 2026101804" in second and "day 20261018 accounted (1 session-hours)" in second
+    for _ in range(4):
+        list(U.sweep(raw, out, **kw))
+    assert [x["hour"] for x in decisions(tmp_path) if x["stage"] == "sweep"] == ["2026101804"]   # exactly one record
+    assert not (out / ".swept" / "20261016.json").exists() and not (out / ".swept" / "20261017.json").exists()
+    (seals / "20261016.json").write_text(json.dumps({"day": "20261016", "sessions": {SID: {"chunks": [
+        {"stream": "pm", "hour": "2026101607", "gz": "x"}]}}}))                         # repaired: retried, recorded
+    lines = [x for _ in range(3) for x in U.sweep(raw, out, **kw)]
+    assert lines.count(f"aged out session_{SID} 2026101607") == 1 and (out / ".swept" / "20261016.json").exists()
+    assert sum("20261017.json unreadable" in x for x in lines) >= 1                    # still retried, still open
+
+
+def test_since_applies_to_hours_on_the_box_too(tmp_path):
+    sd = world(tmp_path)                                                              # hours 2026101513..15
+    later = calendar.timegm((2026, 10, 25, 0, 0, 0))
+    assert list(U.sweep(sd.parent, tmp_path / "out", now=later, since="20261016")) == []
+    assert len(list(U.sweep(sd.parent, tmp_path / "out", now=later, since="20261015"))) == 3
+
+
 def test_a_lingering_segments_scope_blocks_further_work(tmp_path, monkeypatch):
     monkeypatch.setattr(U, "SCOPE_GONE_S", 0)
     st, r = run(tmp_path, g10=True, alive=lambda n: n.startswith("rv4-seg-"))

@@ -212,3 +212,13 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
     - so an hour remains discoverable however long the sweep is deferred, while its day seal exists.
   - Reason text of an aged-out record: "not validated within 20 h (backlog, repeated deferral, or before hourly
     validation started)".
+- **#138r2 fix (REVISE Q138r2-1):** open (unaccounted) seals are attempted in rotation.
+  - A call starts after the day it attempted last (`segments/.swept/.cursor`) and wraps around; every attempt
+    counts toward the 2 per call, failed or not.
+  - So malformed seals are reported and retried on every pass, never marked, and can no longer keep a later valid
+    seal from its turn.
+  - Accounted seals are skipped by size and mtime without hashing.  A changed one is hashed and opened again if its
+    content differs.
+  - halted() runs before every open seal is hashed and parsed, before every session directory and before every
+    record.  The accounted fast path runs without it (#138r2 note: corrects the #138r1 claim).
+  - SWEEP_SINCE now also applies to the hours found in the session directories on the box.
