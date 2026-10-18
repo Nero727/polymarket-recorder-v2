@@ -124,3 +124,20 @@ def test_catchup_writes_every_final_day_since_the_start_and_resumes(tmp_path, mo
     state(tmp_path, days[2] + 23 * 3600)                                 # an unfinished day is reported, not skipped
     (tmp_path / "pm_completeness_20261017.json").unlink()
     assert P.catchup(str(tmp_path), "20261015", now=now) == [("20261017", "pending")]
+
+
+def test_g10_evidence_needs_its_structure_and_counters(tmp_path):
+    seg = tmp_path / "seg" / "session_1_a"
+    seg.mkdir(parents=True)
+    for h, ev in (("00", {}), ("01", {"evidence": {"classes": {"pm": {"compatible": 5}}}}),
+                  ("02", {"evidence": {"classes": {"pm": {"compatible": -1, "mismatch": 0}}}}),
+                  ("03", {"evidence": {"classes": {"pm": {"compatible": 0, "mismatch": 0}}}})):
+        (seg / f"segments_1_a_20261017{h}.json").write_text(json.dumps({"g10": {"status": "evidence used"},
+                                                                        "windows": []}))
+        (seg / f"segments_1_a_20261017{h}.g10.json").write_text(json.dumps(ev))
+    for h in range(4, 24):
+        (seg / f"segments_1_a_20261017{h:02d}.json").write_text(json.dumps({"windows": []}))
+    i = P.indicators(tmp_path / "seg", "20261017")
+    assert i["hours_with_results"] == 24 and i["g10_evidence_expected"] == 4
+    assert i["g10_evidence_read"] == 1 and i["g10_evidence_missing_or_unreadable"] == 3     # {} and partial are not read
+    assert "PARTIAL" in i["status"] and i["g10_comparable_polls"] == 0                      # a valid zero stays a zero

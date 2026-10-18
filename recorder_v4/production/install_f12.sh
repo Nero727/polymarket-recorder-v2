@@ -15,7 +15,7 @@ I=/home/ubuntu/rv4_f12_incoming; Q=/home/ubuntu/rv4_quality; L=/home/ubuntu/rv4p
 FILES="ntp_check.py ntp_hourly.sh pm_completeness.py pm_chain_coverage.py pm_chain_hourly.sh"
 CRON='3 * * * * /home/ubuntu/rv4_quality/ntp_hourly.sh >> /home/ubuntu/rv4_quality/ntp_hourly.log 2>&1'
 pin() { case $1 in
-  ntp_check.py) echo 0af904ca365d78efde9dc75fd4aff2374d6042bccfb666572ca4de806e4ba08f;; ntp_hourly.sh) echo f3455d8ba33c6e8eef4feaac90d5e47e3ebc69193159b3eff3713af32b12f187;; pm_completeness.py) echo 29685758ec69e3fca43dd7fa780ec3b5f340ea582c8b3dd3f6e1e01a4d4e2c40;;
+  ntp_check.py) echo 874a1e0b00abf3c4f74b2965e0ef01bff07e30e07a49221e451202c946b56faa;; ntp_hourly.sh) echo f3455d8ba33c6e8eef4feaac90d5e47e3ebc69193159b3eff3713af32b12f187;; pm_completeness.py) echo 8171db3f6fc2b9774c99c313088b9cac5dcf2f3c1ebc7b8c4eb7ac5485c7280e;;
   pm_chain_coverage.py) echo 2d2dbf314cd6ecbc8c6e9dc84055a2ffd523cb0c76b8832dc8d3ae5b5c65b554;; pm_chain_hourly.sh) echo 41ef6422dbebeab4504b62692c8c2a58a44befb1e70c200d1d70c2710c67adb1;; esac; }
 ts=$(date -u +%Y%m%dT%H%M%SZ)
 if [ -e $L ]; then

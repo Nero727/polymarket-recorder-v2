@@ -141,6 +141,20 @@ def stats(rows: list) -> dict:
     return out
 
 
+def g10_counters(p: Path) -> Optional[tuple]:
+    """(compatible, mismatch) of the primary stream from a G10 evidence file, or None unless the file is readable and
+    carries evidence.classes.pm with both counters as non-negative integers (QMS #141 R1: a readable file is not by
+    itself usable evidence; absent counters are never read as zero)."""
+    try:
+        cls = json.loads(p.read_text())["evidence"]["classes"]["pm"]
+        a, b = cls["compatible"], cls["mismatch"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if any(isinstance(x, bool) or not isinstance(x, int) or x < 0 for x in (a, b)):
+        return None
+    return a, b
+
+
 def indicators(seg_dir: Optional[Path], day: str) -> dict:
     """Descriptive.  Every count comes with its denominator, so missing evidence is never read as zero: the UTC hours
     of the day with at least one result, the results read and unreadable, and the G10 evidence files expected (results
@@ -167,14 +181,13 @@ def indicators(seg_dir: Optional[Path], day: str) -> dict:
                 changed += int(lg.get("rebases_depth_changed") or 0)
         if (r.get("g10") or {}).get("status") == "evidence used":
             g_expected += 1
-            g = Path(f[:-len(".json")] + ".g10.json")
-            try:
-                cls = (json.loads(g.read_text()).get("evidence") or {}).get("classes", {}).get("pm", {})
-                comp += int(cls.get("compatible", 0)) + int(cls.get("mismatch", 0))
-                mism += int(cls.get("mismatch", 0))
+            c = g10_counters(Path(f[:-len(".json")] + ".g10.json"))
+            if c is None:
+                g_bad += 1                                            # absent, unreadable or not the expected schema
+            else:
+                comp += c[0] + c[1]
+                mism += c[1]
                 g_read += 1
-            except (OSError, ValueError, AttributeError):
-                g_bad += 1
     complete = len(hours) == 24 and not unreadable and not g_bad
     return {"status": "descriptive, complete" if complete else "descriptive, PARTIAL (see the denominators)",
             "hours_with_results": len(hours), "hours_expected": 24, "results_read": read,

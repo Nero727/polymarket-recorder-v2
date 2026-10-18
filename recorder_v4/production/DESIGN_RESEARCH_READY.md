@@ -235,3 +235,8 @@ and the window inside the input's scope.
   - The book indicators could read missing evidence as zero.  They now report their denominators: hours with results
     of 24, results unreadable, G10 evidence expected / read / missing; the status is `PARTIAL` unless all are
     present.
+- **#141 REVISE (R1, R2) fixed:**
+  - R1: G10 evidence counts as read only with evidence.classes.pm and both counters as non-negative integers; an
+    empty or partial file counts as missing (PARTIAL), and a valid zero stays a zero.
+  - R2: chrony readings with a non-finite value or a negative skew are rejected (inconclusive with the reason), and
+    a run whose transport terms or endpoints are not finite is inconclusive.

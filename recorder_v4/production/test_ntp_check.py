@@ -184,3 +184,19 @@ def test_a_failed_run_leaves_a_failure_record(tmp_path):
     d = json.loads((tmp_path / "ntp_2026101812.json").read_text())
     assert d["result"]["status"] == "failed" and "137" in d["result"]["reasons"][0] and d["hour"] == "2026101812"
     assert N.record_failure(tmp_path, "2026101812", "again") == "exists"           # an existing record is kept
+
+
+def test_non_finite_or_invalid_tracking_fails_closed():
+    class R:
+        def __init__(self, out):
+            self.stdout = out
+    for bad in (CSV.replace("0.000005808", "nan"), CSV.replace(",0.315,", ",inf,"), CSV.replace(",0.315,", ",-0.3,"),
+                CSV.replace("-0.006", "-inf")):
+        assert N.chrony(run=lambda *a, **k: R(bad)) is None
+    two = [server("a", 0.0, 1_000_000_000), server("b", 0.001, 1_000_000_000)]
+    for c in (chrony_ok(system_time=float("nan")), chrony_ok(residual=float("inf")), chrony_ok(skew=-1.0)):
+        r = N.combine(two, c, chrony_ok(), 2.0, 0.0, None)
+        assert r["status"] == "inconclusive" and "invalid" in r["reasons"][0] and "intersection_s" not in r
+    inf = [server("a", float("inf"), 1), server("b", 0.0, 1)]
+    r = N.combine(inf, chrony_ok(), chrony_ok(), 2.0, 0.0, None)
+    assert r["status"] == "inconclusive"

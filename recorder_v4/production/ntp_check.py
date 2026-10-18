@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import socket
 import statistics
@@ -145,16 +146,35 @@ def query(host: str, now: Callable = time.time, mono: Callable = time.monotonic_
 
 
 def chrony(run: Callable = subprocess.run) -> Optional[dict]:
-    """chronyc -c tracking, or None when it is unavailable or malformed (fail closed)."""
+    """chronyc -c tracking, or None when it is unavailable or malformed (fail closed).  Every numeric field must be
+    finite and the skew non-negative (QMS #141 R2: NaN or infinities would bypass the thresholds)."""
     try:
         f = run(["chronyc", "-c", "tracking"], capture_output=True, text=True, timeout=5).stdout.strip().split(",")
-        return {"reference_id": f[0], "reference": f[1], "stratum": int(f[2]), "ref_time": float(f[3]),
-                "system_time_s": float(f[4]), "last_offset_s": float(f[5]), "rms_offset_s": float(f[6]),
-                "frequency_ppm": float(f[7]), "residual_freq_ppm": float(f[8]), "skew_ppm": float(f[9]),
-                "root_delay_s": float(f[10]), "root_dispersion_s": float(f[11]), "update_interval_s": float(f[12]),
-                "leap_status": f[13]}
+        c = {"reference_id": f[0], "reference": f[1], "stratum": int(f[2]), "ref_time": float(f[3]),
+             "system_time_s": float(f[4]), "last_offset_s": float(f[5]), "rms_offset_s": float(f[6]),
+             "frequency_ppm": float(f[7]), "residual_freq_ppm": float(f[8]), "skew_ppm": float(f[9]),
+             "root_delay_s": float(f[10]), "root_dispersion_s": float(f[11]), "update_interval_s": float(f[12]),
+             "leap_status": f[13]}
     except (OSError, subprocess.SubprocessError, ValueError, IndexError):
         return None
+    if not all(math.isfinite(v) for v in c.values() if isinstance(v, float)) or c["skew_ppm"] < 0:
+        return None
+    return c
+
+
+def tracking_problem(c: Optional[dict]) -> Optional[str]:
+    """Why a tracking reading cannot be used (also for readings that did not come from chrony())."""
+    if c is None:
+        return "missing"
+    try:
+        vals = [float(c["system_time_s"]), float(c["residual_freq_ppm"]), float(c["skew_ppm"])]
+    except (KeyError, TypeError, ValueError):
+        return "malformed"
+    if not all(math.isfinite(v) for v in vals):
+        return "non-finite value"
+    if vals[2] < 0:
+        return "negative skew"
+    return None
 
 
 def leap_problem(t: float, path: Path = LEAP_LIST) -> Optional[str]:
@@ -187,8 +207,9 @@ def leap_problem(t: float, path: Path = LEAP_LIST) -> Optional[str]:
 def combine(servers: list, before: Optional[dict], after: Optional[dict], span_s: float, run_step_s: float,
             leap: Optional[str]) -> dict:
     reasons = []
-    if before is None or after is None:
-        reasons.append("chrony tracking missing before or after the run")
+    bad = [f"{w}: {p}" for w, p in (("before", tracking_problem(before)), ("after", tracking_problem(after))) if p]
+    if bad:
+        reasons.append("chrony tracking missing or invalid (" + "; ".join(bad) + ")")
         sys_off = None
     else:
         sys_off = max(abs(before["system_time_s"]), abs(after["system_time_s"]))
@@ -218,6 +239,9 @@ def combine(servers: list, before: Optional[dict], after: Optional[dict], span_s
         w = r * abs(m_star - p["m_mid"]) / 1e9 + sys_off
         lo, hi = max(lo, p["interval_s"][0] - w), min(hi, p["interval_s"][1] + w)
     res.update(m_star=m_star, rate=r, sys_offset_s=sys_off)
+    if not all(math.isfinite(x) for x in (r, sys_off, lo, hi)) or r < 0 or sys_off < 0:
+        res.update(status="inconclusive", reasons=["non-finite or negative transport terms or endpoints"])
+        return res
     if lo <= hi:
         res.update(status="consistent", intersection_s=[lo, hi], bound_s=max(abs(lo), abs(hi)))
     else:
