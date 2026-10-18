@@ -58,6 +58,13 @@ class Box:
         st = tmp / "state"
         st.mkdir()
         self.rec = A.Records(st, tmp / "public.jsonl")
+        self.health, self.hold = tmp / "health", tmp / "HOLD"
+        self.health.mkdir()
+
+    def guard_stop(self, t):
+        day = A.time.strftime("%Y%m%d", A.time.gmtime(t))
+        with open(self.health / f"health_{day}.jsonl", "a") as fh:
+            fh.write(json.dumps({"t": t, "aux_guard": {"action": "aux_disk_guard_stop"}}) + "\n")
 
     def next_sid(self):
         self.sid += 1
@@ -80,6 +87,12 @@ class Box:
             self.cur = session(self.raw, self.next_sid(), self.t + 1, self.t + 3, gz=False)
             self.set_mem(20)
             return SimpleNamespace(stdout="", returncode=0)
+        if cmd[:2] == ["systemctl", "start"]:
+            self.t += 6
+            self.state.update(ActiveState="active", ActiveEnterTimestamp=self.t)
+            self.cur = session(self.raw, self.next_sid(), self.t + 1, self.t + 3, gz=False)
+            self.set_mem(20)
+            return SimpleNamespace(stdout="", returncode=0)
         if cmd[0] == "journalctl":
             return SimpleNamespace(stdout=self.journal, returncode=0)
         raise AssertionError(cmd)
@@ -93,7 +106,7 @@ class Box:
 
     def once(self, free=10_000_000_000):
         return A.run_once(run=self.run, now=lambda: self.t, wait=self.wait, cg=self.cg, raw=self.raw, rec=self.rec,
-                          free_b=lambda: free)
+                          free_b=lambda: free, health_dir=self.health, hold=self.hold)
 
     def records(self):
         p = self.rec.dir / "interruptions.jsonl"
@@ -286,3 +299,49 @@ def test_sessions_created_between_two_checks_are_each_accounted(tmp_path):
     assert r[bb.name]["new_session"] == b.cur.name and r[bb.name]["gap_start_t"] == T0 + 200
     assert r[bb.name]["gap_end_t"] == T0 + 3700 and len(r[bb.name]["windows"]) >= 4   # the hour-long outage
     assert b.rec.load()["open"] == []
+
+
+def test_an_aux_stopped_by_the_disk_guard_is_started_again_once_space_is_back(tmp_path):
+    b = Box(tmp_path)
+    b.once()
+    old = b.cur.name
+    b.guard_stop(T0 + 40)
+    b.state.update(ActiveState="inactive", InactiveEnterTimestamp=T0 + 50)
+    b.t = T0 + 300
+    b.once(free=7_000_000_000)                                                        # not yet 8 GB free
+    assert b.kinds() == ["inactive", "open"] and not any(c[:2] == ["systemctl", "start"] for c in b.calls)
+    b.t = T0 + 3600
+    assert b.once(free=12_000_000_000) == 0
+    k = b.kinds()
+    assert k[:2] == ["inactive", "open"] and "guard_resume_start" in k and "guard_resume" in k and k[-1] == "resolved"
+    g = next(x for x in b.records() if x["kind"] == "guard_resume")
+    assert g["resumed"] is True and g["old_session"] == old and g["new_session"] == b.cur.name
+    r = b.records()[-1]
+    assert r["of"] == "inactive" and r["gap_start_t"] == T0 - 5 and r["new_session"] == b.cur.name
+    b.once()
+    assert "unplanned" not in b.kinds()                                               # our own start is no restart
+
+
+def test_a_unit_stopped_by_hand_or_held_is_never_started(tmp_path):
+    b = Box(tmp_path)
+    b.once()
+    b.state.update(ActiveState="inactive", InactiveEnterTimestamp=T0 + 50)            # no guard record: by hand
+    b.t = T0 + 3600
+    b.once(free=20_000_000_000)
+    assert not any(c[:2] == ["systemctl", "start"] for c in b.calls)
+    c = Box(tmp_path / "held")
+    c.once()
+    c.guard_stop(T0 + 40)
+    c.state.update(ActiveState="inactive", InactiveEnterTimestamp=T0 + 50)
+    c.hold.write_text("operator")
+    c.t = T0 + 3600
+    c.once(free=20_000_000_000)
+    assert not any(x[:2] == ["systemctl", "start"] for x in c.calls)
+    d = Box(tmp_path / "old")
+    d.once()
+    d.guard_stop(T0 - 4000)                                                           # a guard stop long before
+    d.state.update(ActiveState="inactive", InactiveEnterTimestamp=T0 + 50)
+    d.t = T0 + 3600
+    d.once(free=20_000_000_000)
+    assert not any(x[:2] == ["systemctl", "start"] for x in d.calls)
+

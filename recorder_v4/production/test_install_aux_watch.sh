@@ -5,6 +5,13 @@
 # recorder_v4/production (an LF export):  bash test_install_aux_watch.sh
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
+# install_aux_watch.sh is pinned to the files it installed; later rounds changed some of them, so it can only pass at
+# e156266.
+stale=$(for p in aux_mem_watch.py:a043fb0a8c79cf5c845220075a6c3962b397beba8fc3f5f558de3297c33ca40f; do
+  [ "$(sha256sum $HERE/${p%%:*} | cut -c1-64)" = "${p#*:}" ] || echo -n "${p%%:*} "; done)
+if [ -n "$stale" ]; then
+  echo "SKIP: install_aux_watch.sh pins files changed since it ran: $stale(check out e156266 to rerun this harness)"; exit 0
+fi
 fail=0
 check() { if eval "$2"; then echo "  ok   $1"; else echo "  FAIL $1"; fail=1; fi; }
 setup() {

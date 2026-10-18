@@ -389,3 +389,48 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
 - **Verified:** no unit depends on the disabled ones; all of them stay disabled after a reboot; recorder_v4,
   recorder_v4_aux, trades_sidecar and rv4prod-watch.timer are enabled.
 - **Next:** a check after every boot that flags unexpected services (QMS #147 Q2, item b).
+
+## A9. Operations batch 1 (built for QMS #148; QMS #147 Q2 b, f, g and the added items)
+- **Safe recovery after the aux disk guard** (aux_mem_watch.py):
+  - an aux unit is started again only if all three hold:
+    - rv4prod-watch's aux_disk_guard_stop record lies within 300 s before the unit became inactive;
+    - free space on / is >= 8 GB (the guard's 6 GB + 2 GB, so the two never alternate);
+    - no HOLD file exists.
+  - A unit stopped by hand, or failed, is never started.
+  - Records guard_resume_start, then guard_resume (rc, resumed); the gap is the `inactive` interruption, resolved as
+    usual.
+- **Service drift (b)** (service_check.py; hourly at :50 and @reboot, ubuntu crontab; report only).  Against a baseline
+  written once at install from the reviewed state (QMS #147 Q3), it reports:
+  - new running services (units active for < 10 min are listed as transient, not warned);
+  - new enabled unit files (services, sockets, timers);
+  - failed units;
+  - expected units that are not active;
+  - the boot time and the first run after a boot.
+- **Local retention margin** (service_check.py): the hours until the aux (6 GB) and main (1.5 GB) disk guards would
+  trip if the nightly delete stopped.  The rate is the decline of free space over the last 2-6 h of its own records,
+  outside 00:00-02:59 UTC.  Below 24 h to the main guard is a warning.  This states the margin; it adds none.
+- **Daily denominators (f, E1)** (rv4_summary.py, run by eligibility_run.sh in its own capped scope).  Written once
+  for every day whose 24 hours have labels, per use through rv4_research.select (current mode):
+  - items and the 96 windows by state;
+  - the chain-check statements of the eligible trade items;
+  - the label (file, version, sha256) of every hour, so the counts can be reproduced by a historical read.
+  - Uploaded with the labels.
+- **Sustained validation evidence (g)** (worker_report.py; daily 23:30 UTC).  For yesterday:
+  - the expected session-hours (from the dev day seal) and their outcomes: validated, partly_unvalidated,
+    unvalidated with reasons, missing;
+  - the G10 statuses;
+  - latency from the end of the hour to the result (p50, p90, max);
+  - the decisions by stage and outcome, the deferral reasons and the hours the sweep recorded.
+- **Read-only checks on the box** (2026-10-18 ~17:45 UTC, outputs into /tmp, removed):
+  - service_check: baseline 23 running, 81 enabled; no warning; free 13.7 GB; swap used 45 MiB.
+  - worker_report 20261017: 26 session-hours; 20 validated, 5 partly, 1 unvalidated.  G10 evidence used for 19.
+    Latency p50 2.8 h, p90 12.8 h, max 18.8 h (the look-back is 20 h).
+  - rv4_summary 20261016:
+    - book_m windows: 0 eligible, 67 not eligible, 29 unknown;
+    - trades_tape_main windows: 28 eligible, 40 not eligible, 28 unknown;
+    - eligible trade items: 52 not_checked, 4 checked_no_certain_misses_main.
+- install_ops_b1.sh:
+  - the watch is replaced atomically under its own lock; eligibility_run.sh under the label lock;
+  - the baseline is written once;
+  - three crontab lines are added;
+  - any failure undoes the recorded changes.

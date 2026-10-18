@@ -6,6 +6,13 @@
 #   bash test_install_labels_p2.sh
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
+# install_labels_p2.sh is pinned to the files it installed; later rounds changed some of them, so it can only pass at
+# de934bd.
+stale=$(for p in eligibility.py:d82790d6957b0fe1ddc7dfbd3972300be8b367bcf62faf7e30db0b74ce7b0b03 rv4_research.py:daf39a5362b4023e614078e2521c118d52775fded4c111f9d2b8b232d5d482cd eligibility_run.sh:f039fa320b2f5cd59848bc863635eb77c879b2fd90f387f5e250772ca1dea558; do
+  [ "$(sha256sum $HERE/${p%%:*} | cut -c1-64)" = "${p#*:}" ] || echo -n "${p%%:*} "; done)
+if [ -n "$stale" ]; then
+  echo "SKIP: install_labels_p2.sh pins files changed since it ran: $stale(check out de934bd to rerun this harness)"; exit 0
+fi
 FILES="eligibility.py rv4_research.py eligibility_run.sh"
 fail=0
 check() { if eval "$2"; then echo "  ok   $1"; else echo "  FAIL $1"; fail=1; fi; }

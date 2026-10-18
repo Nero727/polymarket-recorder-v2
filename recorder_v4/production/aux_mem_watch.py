@@ -31,6 +31,12 @@ Every run (root, cron every 5 min at minutes 2, 7, ...: the start times avoid qu
     Until then, a record `open` gives the conservative coverage from the start through this run (or through the new
     boundary once known), each time it grows or the new boundary becomes known; the interruption stays in the state.
     Stalls inside a running session are coverage.py's (receive gaps, timelines), not this watch's;
+  - recovery after the disk guard (QMS #147): when the unit is inactive because rv4prod-watch's aux disk guard stopped
+    it (an aux_disk_guard_stop record in its health log within 300 s before the unit became inactive), the watch
+    starts it again once the free space on / is at least RESUME_FREE_B (the guard's 6 GB plus 2 GB, so the two never
+    alternate), unless the operator's HOLD file exists.  It records `guard_resume_start` first, then `guard_resume`
+    (rc, resumed); the gap is the `inactive` interruption, resolved as usual.  A unit stopped any other way (by hand,
+    or failed) is never started;
   - the main recorder is never touched; its headroom below MAIN_WARN_MIB is printed as a warning.
 Envelope times are the recorder's wall time t, descriptive only, never used for admission.  Every gap is a gap:
 nothing here makes namespace second complete for any window (the research reader refuses trades_tape_backup and
@@ -64,6 +70,9 @@ RESTART_MIB = 170                          # cap 200 MiB; the steepest growth se
 MIN_INTERVAL_S = 3600                      # a restart-loop brake: never two planned restarts within an hour
 AUX_GUARD_B, DISK_MARGIN_B = 6_000_000_000, 500_000_000   # rv4prod_watch's AUX_MIN_FREE_B plus a margin
 MAIN_WARN_MIB = 100
+RESUME_FREE_B = AUX_GUARD_B + 2_000_000_000             # start an aux the disk guard stopped once 8 GB are free
+HEALTH_DIR = Path("/var/lib/rv4prod_health")            # rv4prod-watch's health log (its aux_disk_guard_stop records)
+HOLD = STATE_DIR / "HOLD"                               # an operator's hold: the watch never starts the aux unit
 VERIFY_S, VERIFY_POLL_S = 120, 10
 FRESH_S = 300                              # a resolving session must have envelopes this recent (or a successor)
 STREAMS = ("pmb", "spot")
@@ -116,6 +125,29 @@ def journal_cause(run: Callable, since: float) -> str:
         if "Failed with result" in ln or "Main process exited" in ln:
             return ln.strip()[:160]
     return "restart (cause not in the journal)"
+
+
+def guard_stop_t(inactive_t: float, health_dir: Path = HEALTH_DIR) -> Optional[float]:
+    """The time of rv4prod-watch's aux disk-guard stop that explains an aux unit inactive since inactive_t: its record
+    lies within 300 s before (the stop is queued, TimeoutStopSec 3 min) or 5 s after.  None: not stopped by the guard
+    (e.g. by hand), which the watch never undoes."""
+    days = sorted({time.strftime("%Y%m%d", time.gmtime(x)) for x in (inactive_t - 300, inactive_t + 5)})
+    found = None
+    for d in days:
+        try:
+            with open(health_dir / f"health_{d}.jsonl", encoding="utf-8", errors="replace") as fh:
+                for ln in fh:
+                    if "aux_disk_guard_stop" not in ln:
+                        continue
+                    try:
+                        g = float(json.loads(ln)["t"])
+                    except (ValueError, KeyError, TypeError):
+                        continue
+                    if inactive_t - 300 <= g <= inactive_t + 5:
+                        found = g
+        except OSError:
+            continue
+    return found
 
 
 def sessions(raw: Path = RAW2) -> list:
@@ -294,8 +326,10 @@ def reconcile(st: dict, rec: Records, raw: Path, t: float) -> None:
 
 def run_once(run: Callable = subprocess.run, now: Callable = time.time, wait: Callable = time.sleep,
              cg: Path = CG, raw: Path = RAW2, rec: Optional[Records] = None,
-             free_b: Callable = lambda: shutil.disk_usage("/").free) -> int:
+             free_b: Callable = lambda: shutil.disk_usage("/").free, health_dir: Path = HEALTH_DIR,
+             hold: Optional[Path] = None) -> int:
     rec = rec or Records()
+    hold = HOLD if hold is None else hold
     t = now()
     u = show(run)
     st = rec.load()
@@ -332,6 +366,34 @@ def run_once(run: Callable = subprocess.run, now: Callable = time.time, wait: Ca
     if mmax is not None and mres is not None and (mmax - mres) < MAIN_WARN_MIB * MIB:
         print(f"WARN main recorder headroom {(mmax - mres) // MIB} MiB")
     line = f"aux {u.get('ActiveState')} resident={None if mem is None else mem // MIB} MiB"
+    g = (guard_stop_t(u["InactiveEnterTimestamp"], health_dir)
+         if u.get("ActiveState") in ("inactive", "failed") and u["InactiveEnterTimestamp"] else None)
+    if g is not None:                                                 # #147: recovery after a disk-guard stop
+        free = free_b()
+        if hold.exists():
+            line += "; stopped by the disk guard, held (HOLD)"
+        elif free < RESUME_FREE_B:
+            line += f"; stopped by the disk guard, waiting for {RESUME_FREE_B / 1e9:.0f} GB free ({free / 1e9:.1f} GB)"
+        else:
+            old = st.get("session")
+            rec.add({"kind": "guard_resume_start", "t": t, "unit": UNIT, "free_b": free, "guard_stop_t": g,
+                     "inactive_t": u["InactiveEnterTimestamp"], "old_session": old})
+            try:
+                start_rc = run(["systemctl", "start", UNIT], capture_output=True, text=True, timeout=120).returncode
+            except subprocess.TimeoutExpired:
+                start_rc = "timeout after 120 s"
+            u2 = show(run)
+            after = sessions(raw)
+            new = after[-1] if after and (old is None or after[-1].name > old) else None
+            ok = new is not None and resumed(new, wait, now)
+            rec.add({"kind": "guard_resume", "t": now(), "unit": UNIT, "start_rc": start_rc, "resumed": ok,
+                     "active_t": u2["ActiveEnterTimestamp"], "old_session": old,
+                     "new_session": new.name if new else None})
+            st["active_enter"] = u2["ActiveEnterTimestamp"]           # our start: not an unplanned restart
+            if new is not None:
+                st["session"] = new.name
+            line += f"; restarted after the disk guard rc={start_rc} resumed={ok}"
+            rc = 0 if ok else 2
     if u.get("ActiveState") == "active" and mem is not None and mem >= RESTART_MIB * MIB:
         why = None
         if t - float(st.get("last_planned") or 0) < MIN_INTERVAL_S:
