@@ -61,10 +61,12 @@ class Box:
         self.health, self.hold = tmp / "health", tmp / "HOLD"
         self.health.mkdir()
 
-    def guard_stop(self, t):
+    def guard_stop(self, t, rc=0):
         day = A.time.strftime("%Y%m%d", A.time.gmtime(t))
         with open(self.health / f"health_{day}.jsonl", "a") as fh:
-            fh.write(json.dumps({"t": t, "aux_guard": {"action": "aux_disk_guard_stop"}}) + "\n")
+            fh.write(json.dumps({"t": t, "aux_guard": {"action": "aux_disk_guard_stop", "stop_rc": rc}}) + "\n")
+        for d in (A.time.strftime("%Y%m%d", A.time.gmtime(t + k)) for k in (-400, 400)):
+            (self.health / f"health_{d}.jsonl").touch()                 # the neighbouring day's log exists too
 
     def next_sid(self):
         self.sid += 1
@@ -345,3 +347,51 @@ def test_a_unit_stopped_by_hand_or_held_is_never_started(tmp_path):
     d.once(free=20_000_000_000)
     assert not any(x[:2] == ["systemctl", "start"] for x in d.calls)
 
+
+
+def stopped_by_guard(b, g=T0 + 40, x=T0 + 50, rc=0, state="inactive"):
+    b.guard_stop(g, rc)
+    b.state.update(ActiveState=state, InactiveEnterTimestamp=x)
+    b.t = T0 + 3600
+
+
+def test_recovery_needs_one_successful_guard_stop_of_this_lifecycle(tmp_path):
+    for case, kw in (("failed unit", {"state": "failed"}), ("guard stop failed", {"rc": 1})):
+        b = Box(tmp_path / case.replace(" ", "_"))
+        b.once()
+        stopped_by_guard(b, **kw)
+        b.once(free=20_000_000_000)
+        assert not any(c[:2] == ["systemctl", "start"] for c in b.calls), case
+    b = Box(tmp_path / "restarted")
+    b.once()
+    b.guard_stop(T0 + 40)                                                             # the guard stops it ...
+    b.state.update(ActiveState="active", ActiveEnterTimestamp=T0 + 100)               # ... someone starts it ...
+    b.t = T0 + 120
+    b.once()
+    b.state.update(ActiveState="inactive", InactiveEnterTimestamp=T0 + 200)          # ... and stops it by hand
+    b.t = T0 + 3600
+    b.once(free=20_000_000_000)
+    assert not any(c[:2] == ["systemctl", "start"] for c in b.calls)                  # the record is not this stop's
+    b = Box(tmp_path / "twice")
+    b.once()
+    b.guard_stop(T0 + 30)
+    stopped_by_guard(b)                                                              # two candidate records
+    b.once(free=20_000_000_000)
+    assert not any(c[:2] == ["systemctl", "start"] for c in b.calls)
+
+
+def test_a_used_guard_record_is_not_used_again_and_an_unreadable_log_declines(tmp_path):
+    b = Box(tmp_path)
+    b.once()
+    stopped_by_guard(b)
+    b.once(free=20_000_000_000)
+    assert sum(1 for c in b.calls if c[:2] == ["systemctl", "start"]) == 1
+    assert b.rec.load()["guard_used"] == [T0 + 40]
+    g, why = A.guard_stop(T0 + 50, T0 - 3600, [T0 + 40], b.health)
+    assert g is None and "used before" in why
+    c = Box(tmp_path / "nolog")
+    c.once()
+    c.state.update(ActiveState="inactive", InactiveEnterTimestamp=T0 + 50)            # no health log at all
+    c.t = T0 + 3600
+    c.once(free=20_000_000_000)
+    assert not any(x[:2] == ["systemctl", "start"] for x in c.calls)

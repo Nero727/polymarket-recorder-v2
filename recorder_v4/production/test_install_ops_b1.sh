@@ -1,7 +1,8 @@
 #!/bin/bash
 # Offline harness for install_ops_b1.sh (QMS #148): success (the watch replaced, four files, the baseline, three crontab
 # lines); the import check fails (everything undone); the crontab readback fails (everything undone, the baseline moved
-# aside); not the reviewed file; a prerequisite missing; a baseline already present; a crontab that already has a line.
+# aside); not the reviewed file; a prerequisite missing; a baseline already present; a crontab that already has a line;
+# a lock that cannot be obtained (nothing changes).  The changes and any rollback run in the locked phase (#148 R3).
 # Stubs: sudo, flock, install, crontab, python3.  Run from recorder_v4/production (an LF export):
 #   bash test_install_ops_b1.sh
 set -u
@@ -18,7 +19,7 @@ setup() {
   cp $HERE/rv4_research.py $SB/home/rv4_quality/                       # installed by labels part 2
   date > $SB/home/rv4prod_records/install_aux_watch/done; date > $SB/home/rv4prod_records/install_labels_p2/done
   printf '%s\n' "*/10 * * * * $SB/home/rv4_quality/eligibility_run.sh" > $SB/crontab.txt; cp $SB/crontab.txt $SB/crontab.orig
-  printf '#!/bin/bash\n[ "$1" = -n ] && shift\nexec "$@"\n' > $SB/bin/sudo
+  printf '#!/bin/bash\n[ "$1" = -n ] && shift\n[ "$1" = -u ] && shift 2\nexec "$@"\n' > $SB/bin/sudo
   printf '#!/bin/bash\n[ "$1" = -w ] && shift 2\ncase "$1" in [0-9]*) exit 0;; esac\nshift\n[ $# -gt 0 ] && exec "$@"\nexit 0\n' > $SB/bin/flock
   printf '#!/bin/bash\na=(); while [ $# -gt 0 ]; do case $1 in -o|-g) shift 2;; *) a+=("$1"); shift;; esac; done\nexec /usr/bin/install "${a[@]}"\n' > $SB/bin/install
   printf '#!/bin/bash\nif [ "$1" = -l ]; then cat $SB/crontab.txt; else cp "$1" $SB/crontab.txt; fi\n' > $SB/bin/crontab
@@ -74,6 +75,18 @@ rm -rf $SB
 echo "G: the crontab already has a service_check line -> STOP"
 setup; echo "5 * * * * x service_check.py" >> $SB/crontab.txt; cp $SB/crontab.txt $SB/crontab.orig; rc=$(inst)
 check "exit 1, nothing changed" '[ "$rc" = 1 ] && old && [ ! -e $(L)/mutated ]'
+rm -rf $SB
+
+echo "H: a lock cannot be obtained -> STOP, nothing changed"
+setup; printf '#!/bin/bash\nexit 1\n' > $SB/bin/flock; rc=$(inst)
+check "exit 1, nothing changed, a rerun allowed" '[ "$rc" = 1 ] && old && [ ! -e $(L)/mutated ] && [ -e $(L)/restored.ok ] && grep -q "locks were not obtained" $SB/out.txt'
+rm -rf $SB
+
+echo "I: the changes run inside both locks"
+setup
+printf '#!/bin/bash\n[ "$1" = -w ] && shift 2\necho "$1" >> $SB/locks\nshift\n[ $# -gt 0 ] && exec "$@"\nexit 0\n' > $SB/bin/flock
+rc=$(inst)
+check "the aux lock then the label lock, then done" '[ "$rc" = 0 ] && [ "$(sed -n 1p $SB/locks)" = "$SB/varlib/.lock" ] && [ "$(sed -n 2p $SB/locks)" = "$SB/home/rv4_quality/.eligibility.lock" ]'
 rm -rf $SB
 
 [ $fail = 0 ] && echo "ALL PASS" || { echo "FAILURES"; exit 1; }

@@ -46,3 +46,13 @@ def test_the_report_states_the_denominators_and_is_written_once(tmp_path):
     assert next(x for x in r["hours"] if x["status"] == "unvalidated")["reasons"] == [
         "memory not admitted before the chunks age out"]
     assert W.run(out, seals, DAY, now=H0 + 2 * 86400) is None
+
+
+def test_catchup_fills_the_series_and_lists_days_without_a_seal(tmp_path):
+    out, seals = world(tmp_path)
+    w, sk = W.catchup(out, seals, "20261016", now=H0 + 2 * 86400 + 3600)               # yesterday = 20261018
+    assert w == [DAY] and sk == ["20261016", "20261018"]
+    assert W.catchup(out, seals, "20261016", now=H0 + 2 * 86400 + 3600)[0] == []        # nothing missing now
+    r = json.loads((out / f"worker_report_{DAY}.json").read_text())
+    assert r["cohorts"]["decisions"] == "decisions taken on the day"
+

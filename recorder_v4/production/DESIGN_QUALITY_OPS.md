@@ -434,3 +434,22 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
   - the baseline is written once;
   - three crontab lines are added;
   - any failure undoes the recorded changes.
+- **#148 REVISE (R1-R3) fixed.**
+  - R1, guard recovery.  Accepted only for an `inactive` unit (never `failed`), with exactly one record
+    "aux_guard": {"action": "aux_disk_guard_stop", "stop_rc": 0} inside its last lifecycle:
+    ActiveEnterTimestamp < record t <= InactiveEnterTimestamp + 2 <= t + 302.
+    - A start by anyone after the guard stop moves ActiveEnterTimestamp past the record.
+    - A record is used once, persisted before the start.
+    - A failed guard stop, two candidates, or an unreadable health log decline recovery.
+    - The operator's override is HOLD.  No claim that timing alone proves who stopped the unit.
+  - R2, the summary is a one-time current-mode observation.  The stale counts cannot be reproduced from the label
+    pins, since a historical read skips the freshness check, so it stores observed_items and stale_hours.
+    windows_by_best_state counts any eligible item and is labelled as not complete-window coverage.
+  - R3, one locked phase.  install_ops_b1.sh runs every change and any rollback as
+    `sudo flock AUXLOCK sudo -u ubuntu flock LABEL_LOCK bash install_ops_b1.sh --locked`, so the aux watch and the
+    label runner cannot run from before the first replacement until the commit or the completed rollback.  A lock not
+    obtained changes nothing.  The report-only crontab lines are added last and removed first.
+  - Non-blocking notes applied:
+    - worker_report --catchup fills missing days; the cron line uses --catchup 20261016;
+    - the report names its two cohorts;
+    - the baseline is called the live state at install, not a certified inventory.

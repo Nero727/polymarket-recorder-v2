@@ -31,12 +31,14 @@ Every run (root, cron every 5 min at minutes 2, 7, ...: the start times avoid qu
     Until then, a record `open` gives the conservative coverage from the start through this run (or through the new
     boundary once known), each time it grows or the new boundary becomes known; the interruption stays in the state.
     Stalls inside a running session are coverage.py's (receive gaps, timelines), not this watch's;
-  - recovery after the disk guard (QMS #147): when the unit is inactive because rv4prod-watch's aux disk guard stopped
-    it (an aux_disk_guard_stop record in its health log within 300 s before the unit became inactive), the watch
-    starts it again once the free space on / is at least RESUME_FREE_B (the guard's 6 GB plus 2 GB, so the two never
-    alternate), unless the operator's HOLD file exists.  It records `guard_resume_start` first, then `guard_resume`
-    (rc, resumed); the gap is the `inactive` interruption, resolved as usual.  A unit stopped any other way (by hand,
-    or failed) is never started;
+  - recovery after the disk guard (QMS #147, #148 R1): when the unit is `inactive` (never `failed`) and exactly one
+    successful aux_disk_guard_stop record of rv4prod-watch's health log falls inside its last lifecycle (after its
+    last activation, at most 302 s before it became inactive; see guard_stop()), and that record was not used
+    before, the watch starts it again once the free space on / is at least RESUME_FREE_B (the guard's 6 GB plus
+    2 GB, so the two never alternate), unless the operator's HOLD file exists (the operator's override).  The record
+    is marked used and `guard_resume_start` written before the start, then `guard_resume` (rc, resumed); the gap is
+    the `inactive` interruption, resolved as usual.  A stop that cannot be attributed this way -- by hand, failed,
+    ambiguous, or with the health log unreadable -- is never undone;
   - the main recorder is never touched; its headroom below MAIN_WARN_MIB is printed as a warning.
 Envelope times are the recorder's wall time t, descriptive only, never used for admission.  Every gap is a gap:
 nothing here makes namespace second complete for any window (the research reader refuses trades_tape_backup and
@@ -127,12 +129,17 @@ def journal_cause(run: Callable, since: float) -> str:
     return "restart (cause not in the journal)"
 
 
-def guard_stop_t(inactive_t: float, health_dir: Path = HEALTH_DIR) -> Optional[float]:
-    """The time of rv4prod-watch's aux disk-guard stop that explains an aux unit inactive since inactive_t: its record
-    lies within 300 s before (the stop is queued, TimeoutStopSec 3 min) or 5 s after.  None: not stopped by the guard
-    (e.g. by hand), which the watch never undoes."""
-    days = sorted({time.strftime("%Y%m%d", time.gmtime(x)) for x in (inactive_t - 300, inactive_t + 5)})
-    found = None
+def guard_stop(inactive_t: float, active_t: Optional[float], used: list, health_dir: Path = HEALTH_DIR) -> tuple:
+    """(guard record time or None, reason): the rv4prod-watch disk-guard stop that ended the aux lifecycle which became
+    active at active_t (systemd keeps the last ActiveEnterTimestamp) and inactive at inactive_t (#148 R1).  Accepted
+    only for exactly one record with "aux_guard": {"action": "aux_disk_guard_stop", "stop_rc": 0} and
+    active_t < t <= inactive_t + 2 <= t + 302 (the stop is queued; TimeoutStopSec 3 min), not consumed before.  So a
+    start after the guard stop (by anyone) makes ActiveEnterTimestamp later than the record and the stop is not the
+    guard's; a guard stop that failed, two candidate records, or a missing or unreadable log decline recovery."""
+    if active_t is None or inactive_t is None or inactive_t <= active_t:
+        return None, "no completed lifecycle"
+    days = sorted({time.strftime("%Y%m%d", time.gmtime(x)) for x in (inactive_t - 302, inactive_t + 2)})
+    cands, bad = [], []
     for d in days:
         try:
             with open(health_dir / f"health_{d}.jsonl", encoding="utf-8", errors="replace") as fh:
@@ -140,14 +147,23 @@ def guard_stop_t(inactive_t: float, health_dir: Path = HEALTH_DIR) -> Optional[f
                     if "aux_disk_guard_stop" not in ln:
                         continue
                     try:
-                        g = float(json.loads(ln)["t"])
+                        r = json.loads(ln)
+                        g, ag = float(r["t"]), r["aux_guard"]
                     except (ValueError, KeyError, TypeError):
                         continue
-                    if inactive_t - 300 <= g <= inactive_t + 5:
-                        found = g
+                    if not (isinstance(ag, dict) and ag.get("action") == "aux_disk_guard_stop"):
+                        continue
+                    if active_t < g <= inactive_t + 2 <= g + 302:
+                        (cands if ag.get("stop_rc") == 0 else bad).append(g)
         except OSError:
-            continue
-    return found
+            return None, f"health log {d} unreadable"
+    if bad:
+        return None, "a guard stop in this span did not succeed"
+    if len(cands) != 1:
+        return None, f"{len(cands)} guard stop records explain this stop"
+    if cands[0] in used:
+        return None, "the guard record was used before"
+    return cands[0], "the guard stopped this lifecycle"
 
 
 def sessions(raw: Path = RAW2) -> list:
@@ -366,8 +382,10 @@ def run_once(run: Callable = subprocess.run, now: Callable = time.time, wait: Ca
     if mmax is not None and mres is not None and (mmax - mres) < MAIN_WARN_MIB * MIB:
         print(f"WARN main recorder headroom {(mmax - mres) // MIB} MiB")
     line = f"aux {u.get('ActiveState')} resident={None if mem is None else mem // MIB} MiB"
-    g = (guard_stop_t(u["InactiveEnterTimestamp"], health_dir)
-         if u.get("ActiveState") in ("inactive", "failed") and u["InactiveEnterTimestamp"] else None)
+    g, gwhy = (guard_stop(u["InactiveEnterTimestamp"], u["ActiveEnterTimestamp"], st.setdefault("guard_used", []),
+                          health_dir) if u.get("ActiveState") == "inactive" else (None, None))   # never "failed"
+    if g is None and gwhy and gwhy != "no completed lifecycle" and not gwhy.startswith("0 guard"):
+        line += f"; inactive, not started ({gwhy})"
     if g is not None:                                                 # #147: recovery after a disk-guard stop
         free = free_b()
         if hold.exists():
@@ -376,8 +394,11 @@ def run_once(run: Callable = subprocess.run, now: Callable = time.time, wait: Ca
             line += f"; stopped by the disk guard, waiting for {RESUME_FREE_B / 1e9:.0f} GB free ({free / 1e9:.1f} GB)"
         else:
             old = st.get("session")
+            st["guard_used"] = (st["guard_used"] + [g])[-50:]        # single use, persisted before the start
             rec.add({"kind": "guard_resume_start", "t": t, "unit": UNIT, "free_b": free, "guard_stop_t": g,
-                     "inactive_t": u["InactiveEnterTimestamp"], "old_session": old})
+                     "active_t": u["ActiveEnterTimestamp"], "inactive_t": u["InactiveEnterTimestamp"],
+                     "old_session": old})
+            rec.save(st)
             try:
                 start_rc = run(["systemctl", "start", UNIT], capture_output=True, text=True, timeout=120).returncode
             except subprocess.TimeoutExpired:

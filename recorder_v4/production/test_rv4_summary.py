@@ -29,7 +29,7 @@ def test_a_day_is_summarized_once_with_every_denominator(tmp_path, monkeypatch):
     roots = build(tmp_path, monkeypatch)
     assert S.run(tmp_path / "labels", roots, now=NOW) == [DAY]
     s = json.loads((tmp_path / "labels" / f"summary_{DAY}.json").read_text())
-    assert s["day"] == DAY and s["read_mode"] == "current" and len(s["labels"]) == 24
+    assert s["day"] == DAY and s["read_mode"].startswith("current") and len(s["labels"]) == 24
     for use in ("book_m", "trades_tape_main"):
         u = s["uses"][use]
         assert u["windows"] == 96 and sum(u["windows_by_best_state"].values()) == 96
@@ -44,3 +44,13 @@ def test_an_incomplete_day_waits(tmp_path, monkeypatch):
     roots = build(tmp_path, monkeypatch, now=NOW - 3 * 3600)                     # the last hours have no label yet
     assert S.run(tmp_path / "labels", roots, now=NOW - 3 * 3600) == []
     assert not (tmp_path / "labels" / f"summary_{DAY}.json").exists()
+
+
+def test_the_observed_states_are_stored_and_the_semantics_stated(tmp_path, monkeypatch):
+    roots = build(tmp_path, monkeypatch)
+    S.run(tmp_path / "labels", roots, now=NOW)
+    s = json.loads((tmp_path / "labels" / f"summary_{DAY}.json").read_text())
+    assert "one-time observation" in s["read_mode"] and "not complete-window" in s["window_count_semantics"]
+    u = s["uses"]["book_m"]
+    assert len(u["observed_items"]) == u["items"] and u["stale_hours"] == []
+    assert sum(1 for x in u["observed_items"] if x["st"] == "eligible") == u["items_by_state"]["eligible"]

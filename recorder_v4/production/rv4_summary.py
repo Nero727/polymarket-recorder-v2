@@ -6,13 +6,16 @@ read through its select() in current mode (the same predicate, freshness check a
 research read):
   - items by state (eligible, not_eligible, unknown, stale, invalid, not_captured): the denominators, including the
     windows the producer never covered;
-  - windows: the 96 expected windows by their best state (a window with any eligible item counts as eligible), and
-    the number with no item of a session;
+  - windows: the 96 expected windows by the best state of their items (`windows_by_best_state`: a window with ANY
+    eligible item -- one session, one leg -- counts as eligible; this is not complete-window coverage across
+    sessions and legs), and the number with no item of a session;
   - trades_tape_main: the chain-check statements of the eligible items (checked_no_certain_misses_main / not_checked);
-  - the label (file, version, sha256) of each hour read, so the same counts can be reproduced with a historical read
-    (select(..., as_of={hour: sha256})).
-A summary made in current mode can count `stale` items when evidence changed after the label; it says so in its
-`read_mode`.  At most MAX_DAYS days per run, oldest first.
+  - the observed state of every item (`observed_items`: window, session, leg, state) and the hours whose items were
+    `stale` at this read;
+  - the label (file, version, sha256) of each hour read.
+It is a ONE-TIME CURRENT-MODE OBSERVATION at made_at (#148 R2): current mode re-checks freshness, a historical read
+(as_of=...) does not, so the freshness-dependent counts (stale) cannot be reconstructed from the label pins alone; the
+observed item states are therefore stored here.  At most MAX_DAYS days per run, oldest first.
 Usage: rv4_summary.py LABEL_DIR --seg SEG --cov COV --raw RAW --seals SEALS --chain CHAIN
 Exit 0 = ok; 1 = error.
 """
@@ -47,8 +50,12 @@ def complete(label_dir: Path, day: str) -> bool:
 
 def summarize(label_dir: Path, roots: dict, day: str, now: float) -> dict:
     t0 = day_start(day)
-    out = {"tool": "rv4_summary.py", "tool_sha256": R.sha256(Path(__file__)), "reader_sha256": R.sha256(Path(R.__file__)),
-           "rule_version": R.RULE, "day": day, "made_at": now, "read_mode": "current", "uses": {}}
+    out = {"tool": "rv4_summary.py", "tool_sha256": R.sha256(Path(__file__)),
+           "reader_sha256": R.sha256(Path(R.__file__)),
+           "rule_version": R.RULE, "day": day, "made_at": now,
+           "read_mode": "current (a one-time observation; stale counts are not reproducible from the label pins)",
+           "window_count_semantics": "best item state per window (any eligible session-leg); not complete-window "
+                                     "coverage", "uses": {}}
     for use in R.USES:
         items = R.select(label_dir, roots, t0, t0 + 86400, use=use)
         by_window: dict = {}
@@ -61,6 +68,9 @@ def summarize(label_dir: Path, roots: dict, day: str, now: float) -> dict:
                                                   if all(x.get("session") is None for x in its))}
         if use == "trades_tape_main":
             u["eligible_statements"] = dict(Counter(x.get("statement") for x in items if x["state"] == "eligible"))
+        u["stale_hours"] = sorted({x["hour"] for x in items if x["state"] == "stale"})
+        u["observed_items"] = [{"w": x["window_ts"], "s": x.get("session"), "l": x.get("leg"), "st": x["state"]}
+                               for x in items]
         out["uses"][use] = u
         labels = {}
         for it in items:
