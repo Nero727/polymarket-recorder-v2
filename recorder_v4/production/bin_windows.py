@@ -8,8 +8,10 @@ monotonic range [m0, m1) (the segments gate's validated UTC-to-m mapping):
     missing id ranges between first and last (contiguous when there are none);
   - the predecessor witness: id first - 1 received by S at some m < m0; the successor witness: id last + 1 received
     by S at some m >= m1 (read from the neighbouring hours' chunks too);
-  - conflicts: an id received twice with different payloads anywhere in the read range; malformed BIN_TRADE messages
-    received in W;
+  - conflicts: an id of W or of either edge witness received twice with different payloads anywhere in the read
+    range (#153 R1); malformed evidence: every line is parsed (#153 R3) -- an unparseable line, or a BIN_TRADE msg
+    without an exact integer m, cannot be placed in time and makes every window `invalid`; a BIN_TRADE msg in W
+    whose payload is not a valid BTCUSDT trade makes W `invalid`;
   - the delay t - T in ms (p50, p99, max; descriptive, never used).
 Trade-id semantics (Binance spot trade stream): one id per trade, consecutive per symbol, never reused.  The tool
 checks the symbol and the event type of every message it counts.
@@ -115,15 +117,21 @@ class Trades:
         self.malformed_m: list = []
 
     def add(self, line: bytes) -> None:
-        if b'"f":"BIN_TRADE"' not in line or b'"k":"msg"' not in line:
-            return
+        """Every line is parsed and classified structurally (#153 R3): an unparseable line could be a trade, so it is
+        malformed evidence that cannot be placed in time; a BIN_TRADE msg must carry an exact integer m."""
         try:
             e = json.loads(line)
-            m = int(e["m"])
-        except (ValueError, KeyError, TypeError):
-            self.malformed_m.append(None)                      # cannot even place it in time
+        except ValueError:
+            self.malformed_m.append(None)
+            return
+        if not isinstance(e, dict):
+            self.malformed_m.append(None)
             return
         if e.get("f") != "BIN_TRADE" or e.get("k") != "msg":
+            return
+        m = e.get("m")
+        if type(m) is not int:                                  # no lossy coercion (a float, string or bool m)
+            self.malformed_m.append(None)
             return
         try:
             p = json.loads(e["p"])
@@ -135,7 +143,8 @@ class Trades:
             self.malformed_m.append(m)
             return
         i, h = p["t"], hashlib.sha256(e["p"].encode()).hexdigest()
-        self.occ.append((m, i, p["T"], float(e.get("t", 0.0))))
+        wall = e.get("t")
+        self.occ.append((m, i, p["T"], float(wall) if type(wall) in (int, float) else None))
         s = self.span.get(i)
         if s is None:
             self.span[i] = [m, m, h]
@@ -145,7 +154,7 @@ class Trades:
                 self.conflicts.add(i)
 
     def finish(self) -> None:
-        self.occ.sort()
+        self.occ.sort(key=lambda o: (o[0], o[1]))
         self.ms = [o[0] for o in self.occ]
 
 
@@ -170,14 +179,16 @@ def evaluate(tr: Trades, m0: int, m1: int) -> dict:
     inw = tr.occ[a:b]
     bad = [x for x in tr.malformed_m if x is None or m0 <= x < m1]
     ids = sorted({o[1] for o in inw})
+    edges = {ids[0] - 1, ids[-1] + 1} if ids else set()
     r = {"m0": m0, "m1": m1, "count": len(inw), "unique": len(ids), "dups_in_window": len(inw) - len(ids),
          "first": ids[0] if ids else None, "last": ids[-1] if ids else None, "missing_ranges": [], "missing_ids": 0,
-         "predecessor": None, "successor": None, "conflicting_ids": sorted(set(ids) & tr.conflicts)[:RANGES_CAP],
+         "predecessor": None, "successor": None,
+         "conflicting_ids": sorted((set(ids) | edges) & tr.conflicts)[:RANGES_CAP],   # #153 R1: with the witnesses
          "malformed_in_window": len(bad),
          "delay_ms": None}
     if inw:
-        d = sorted(o[3] * 1000.0 - o[2] for o in inw)
-        r["delay_ms"] = {"p50": pct(d, 0.5), "p99": pct(d, 0.99), "max": round(d[-1], 1)}
+        d = sorted(o[3] * 1000.0 - o[2] for o in inw if o[3] is not None)
+        r["delay_ms"] = {"p50": pct(d, 0.5), "p99": pct(d, 0.99), "max": round(d[-1], 1)} if d else None
         miss = runs(ids, ids[0], ids[-1])
         r["missing_ranges"], r["missing_ids"] = miss[:RANGES_CAP], sum(y - x + 1 for x, y in miss)
         p, s = tr.span.get(ids[0] - 1), tr.span.get(ids[-1] + 1)

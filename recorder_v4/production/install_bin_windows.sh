@@ -15,8 +15,8 @@ I=/home/ubuntu/rv4_bin_windows_incoming; Q=/home/ubuntu/rv4_quality; L=/home/ubu
 CRON='32 * * * * /home/ubuntu/rv4_quality/bin_windows_hourly.sh >> /home/ubuntu/rv4_quality/bin_windows_hourly.log 2>&1'
 FILES="bin_windows.py bin_windows_hourly.sh"
 pin() { case $1 in
-  bin_windows.py) echo 8c757a1ed9eee9dd351601643cefd6a09c57ac3fdcca9734ca6cd3bc21936138;;
-  bin_windows_hourly.sh) echo 96e1cb3a3c2d01e8ef09d83a079ad933b4b53f9815d15aabdfba4b97129b0276;;
+  bin_windows.py) echo 1f4e42cf3d84e695eb22a65392d5b3f5349691916ce5e51af3d518129f500c50;;
+  bin_windows_hourly.sh) echo d0501741c2f19ca59ce5e419d02b6511e6b35e4ab1eebbd6c2e5b325d303d1c9;;
   esac; }
 
 restore() {                                    # undo the recorded changes, verified; restored.ok only when all held

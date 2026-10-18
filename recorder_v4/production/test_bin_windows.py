@@ -153,3 +153,30 @@ def test_a_file_vanishing_meanwhile_writes_nothing(tmp_path, monkeypatch):    # 
     monkeypatch.setattr(BW, "verify", gone)
     st, res = run(tmp_path)
     assert st == "inputs_changed" and res is None and not (tmp_path / "out").exists()
+
+
+def test_a_conflicting_edge_witness_is_rejected(tmp_path):              # #153 R1
+    other = trade(99_000, M0 - 3 * SEC + 5, 999, extra="9")           # the predecessor id 999 again, other content
+    ns, seg = world(tmp_path)
+    sd = ns / f"session_{SID}"
+    lines = gzip.decompress((sd / f"spot_{SID}_{H0}_001.jsonl.gz").read_bytes()).decode().splitlines(keepends=True)
+    for f in sd.glob(f"spot_{SID}_{H0}_001.*"):
+        f.unlink()
+    chunk(sd, H0, lines + [other])
+    st, res = BW.run(str(ns), str(seg), str(tmp_path / "out"))
+    w = res["windows"][0]
+    assert w["reason"] == "conflict" and w["conflicting_ids"] == [999] and res["windows"][1]["status"] == "contiguous"
+
+
+def test_unparseable_or_inexact_lines_make_every_window_invalid(tmp_path):    # #153 R3
+    st, res = run(tmp_path / "a", extra=["{not json\n"])
+    assert all(w["status"] == "invalid" for w in res["windows"])
+    bad_m = trade(99_000, M0 + 5 * SEC, 1005).replace(f'"m":{M0 + 5 * SEC},', f'"m":{M0 + 5 * SEC}.0,')
+    st, res = run(tmp_path / "b", extra=[bad_m])
+    assert all(w["status"] == "invalid" for w in res["windows"])
+
+
+def test_spacing_does_not_hide_a_trade(tmp_path):                       # #153 R3: structural classification
+    spaced = trade(99_000, M0 + 5 * SEC + 3, 1005).replace('"f":"BIN_TRADE"', '"f": "BIN_TRADE"')
+    st, res = run(tmp_path, extra=[spaced])
+    assert res["windows"][0]["dups_in_window"] == 1                   # seen, not silently skipped
