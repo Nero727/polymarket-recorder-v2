@@ -6,6 +6,11 @@
 # Run from recorder_v4/production:  bash test_install_pmb_2.sh
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd); PKG=$HERE/../package
+# install_pmb_2.sh is pinned to the stage 2 package (its manifest 98d791be...); QMS #149 changed the package, so
+# this harness can only pass at 4b79231.
+if [ "$(sha256sum $PKG/SHA256SUMS | cut -c1-64)" != 98d791be66e8e0ba32b9beab4e1b8a4bc2b9c7b4d0905dd2c7cc7e01a8879bca ]; then
+  echo "SKIP: the package is no longer the stage 2 package (check out 4b79231 to rerun this harness)"; exit 0
+fi
 fail=0
 check() { if eval "$2"; then echo "  ok   $1"; else echo "  FAIL $1"; fail=1; fi; }
 
