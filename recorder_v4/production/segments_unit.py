@@ -94,7 +94,17 @@ from typing import Optional
 FILE_RE = re.compile(r"^(?P<stream>[a-z]+)_(?P<session>.+)_(?P<hour>\d{10})_(?P<part>\d{3})\.(?P<rest>.+)$")
 RUN_MAX_S = 2400                                    # segments.py measured 16 min wall for a 3-hour view at half a core
 G10_MAX_S = 1800                                    # g10_bound.py measured 6.6 min CPU for a 3-hour view (one core)
-SEG_CAP_MIB, G10_CAP_MIB = 400, 500                 # segments.py 220 MB, g10_bound.py 426 MB measured peaks
+SEG_CAP_MIB, G10_CAP_MIB = 300, 500                 # segments.py 220 MB, g10_bound.py 426 MB measured peaks; segments
+                                                    # at 300 MiB without swap (QMS #144 Q3; DESIGN A7)
+G10_TRIAL_RAM_MIB, G10_TRIAL_SWAP_MIB = 300, 512    # the guarded G10 swap trial (QMS #144 R2-R4; DESIGN A7)
+SWAP_MARGIN_MIB = 256                               # free swap kept beyond the trial stage's swap cap
+TRIAL_FLAG, TRIAL_FAILED, TRIAL_LOG = "G10_SWAP_TRIAL", "G10_SWAP_TRIAL_FAILED", "g10_swap_trial.jsonl"
+IO_STALL_MAX_US, GUARD_WINDOW_S = 500_000, 10       # trial: either recorder's io "some" stall above 5 % over 10 s stops
+DEV_UTIL_MAX = 0.80                                 # trial: the root device busy above 80 % over 10 s stops the stage
+LIVE_MAX_AGE_S = 60                                 # trial: either recorder's newest open chunk older than this stops
+DEV_STAT = Path("/sys/block/nvme0n1/stat")          # the root device (/dev/nvme0n1p1), shared with the recorders
+RAWS = {"main": Path("/srv/rv4prod/raw/dev"), "aux": Path("/srv/rv4prod/raw/second")}
+RECORDER_UNITS = {"main": "recorder_v4.service", "aux": "recorder_v4_aux.service"}
 HOST_RESERVE_MIB = 300                              # the host and the small hourly jobs (QMS #133 R1)
 PSI_LIMIT = 5.0                                     # the recorder's memory PSI "some avg10" (%) that stops a stage (R2)
 OLD_HOUR_S = 18 * 3600                              # after this, an hour runs without G10 rather than wait longer
@@ -143,6 +153,15 @@ class Memory:
         except (OSError, ValueError, IndexError) as e:
             raise TelemetryError(f"MemAvailable unreadable: {type(e).__name__}")
         raise TelemetryError("no MemAvailable")
+
+    def swap_free(self) -> int:
+        try:
+            for ln in self.meminfo.read_text().splitlines():
+                if ln.startswith("SwapFree:"):
+                    return int(ln.split()[1]) // 1024
+        except (OSError, ValueError, IndexError) as e:
+            raise TelemetryError(f"SwapFree unreadable: {type(e).__name__}")
+        raise TelemetryError("no SwapFree")
 
     def headroom(self, d: Path, required: bool) -> int:
         """cap - current of a cgroup in MiB."""
@@ -205,10 +224,12 @@ class Memory:
             return f"monitor error: {type(e).__name__}: {str(e)[:120]}"
 
 
-def scope_cmd(name: str, cap_mib: int, max_s: int) -> list:
-    """A named, capped transient scope for one stage (it can be killed by name)."""
+def scope_cmd(name: str, cap_mib: int, max_s: int, swap_mib: int = 0) -> list:
+    """A named, capped transient scope for one stage (it can be killed by name).  swap_mib > 0 only for the guarded
+    G10 swap trial (QMS #144 R2)."""
     return ["sudo", "-n", "systemd-run", "--quiet", "--scope", "--unit", name, "-p", f"MemoryMax={cap_mib}M",
-            "-p", "MemorySwapMax=0", "-p", "CPUQuota=50%", "-p", f"RuntimeMaxSec={max_s}",
+            "-p", f"MemorySwapMax={swap_mib}M" if swap_mib else "MemorySwapMax=0", "-p", "CPUQuota=50%",
+            "-p", f"RuntimeMaxSec={max_s}",
             "sudo", "-n", "-u", "ubuntu", "nice", "-n", "19", "ionice", "-c3"]
 
 
@@ -297,6 +318,159 @@ def run_watched(cmd: list, name: str, max_s: int, mem: "Memory", on_stop, kill=s
     return (None if why else p.returncode), err, why, confirmed
 
 
+def psi_fields(p: Path, kind: str = "some") -> dict:
+    """The `kind` line of a PSI file as numbers (avg10 in %, total in us); a missing or invalid file raises."""
+    try:
+        ln = next(x for x in p.read_text().splitlines() if x.startswith(kind + " "))
+        d = {k: float(v) for k, v in (x.split("=") for x in ln.split()[1:])}
+    except (OSError, StopIteration, ValueError) as e:
+        raise TelemetryError(f"{p.parent.name}/{p.name} unreadable ({type(e).__name__})")
+    if not (math.isfinite(d.get("avg10", math.nan)) and 0.0 <= d["avg10"] <= 100.0
+            and math.isfinite(d.get("total", math.nan)) and d["total"] >= 0):
+        raise TelemetryError(f"{p.parent.name}/{p.name} out of range")
+    return d
+
+
+def dev_ticks(p: Path) -> int:
+    """io_ticks (ms the device was busy) of a block device's stat file."""
+    try:
+        return int(p.read_text().split()[9])
+    except (OSError, ValueError, IndexError) as e:
+        raise TelemetryError(f"{p} unreadable ({type(e).__name__})")
+
+
+def newest_part_age(raw: Path) -> float:
+    """Seconds since the newest open chunk of the newest session of a raw namespace was written (inf when none)."""
+    try:
+        sd = sorted(p for p in raw.glob("session_*") if p.is_dir())[-1]
+        return max(0.0, time.time() - max(p.stat().st_mtime for p in sd.glob("*.part")))
+    except (IndexError, ValueError):
+        return math.inf
+    except OSError as e:
+        raise TelemetryError(f"{raw} unreadable ({type(e).__name__})")
+
+
+def read_int(p: Path) -> Optional[int]:
+    try:
+        return int(p.read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+class StageWatch:
+    """The trial's guards and metrics (QMS #144 R2, R4), polled with the memory checks every 2 s of a G10 stage:
+    each recorder's io stall (its io.pressure "some" total) and the root device's busy fraction (io_ticks) over
+    GUARD_WINDOW_S, each recorder's memory PSI and liveness (its newest open chunk's age, every GUARD_WINDOW_S), and
+    the stage scope's memory and swap peaks.  enforce=True (the swap phase): a bound exceeded, or a reading missing,
+    stops the stage (fail closed).  enforce=False (the baseline phase): measured only; the memory checks act as in
+    every stage.  A recorder's io total that goes backwards (its cgroup was recreated by a restart) starts its window
+    again."""
+
+    def __init__(self, mem, scope: str, enforce: bool, cg: Path = CG, dev_stat: Path = DEV_STAT, raws: dict = RAWS,
+                 clock=time.monotonic) -> None:
+        self.mem, self.scope, self.enforce = mem, scope, enforce
+        self.cg, self.dev_stat, self.raws, self.clock = cg, dev_stat, raws, clock
+        self.hist, self.first, self.last_live = [], None, None
+        self.m = {"enforced": enforce, "polls": 0, "io_stall_us": {k: 0 for k in RECORDER_UNITS},
+                  "io_stall_max_window_us": {k: 0 for k in RECORDER_UNITS}, "dev_util_max": 0.0,
+                  "mem_psi_max": {k: 0.0 for k in RECORDER_UNITS}, "live_age_max_s": {k: 0.0 for k in RECORDER_UNITS},
+                  "scope_mem_peak_b": 0, "scope_swap_peak_b": 0, "breaches": []}
+
+    def check(self) -> Optional[str]:
+        why = self.mem.check()
+        try:
+            breach = self.sample()
+        except TelemetryError as e:
+            breach = f"trial telemetry unavailable: {e}"
+        if breach and len(self.m["breaches"]) < 20:
+            self.m["breaches"].append(breach[:200])
+        return why or (breach if self.enforce else None)
+
+    def sample(self) -> Optional[str]:
+        t = self.clock()
+        io = {k: psi_fields(self.cg / u / "io.pressure")["total"] for k, u in RECORDER_UNITS.items()}
+        psi = {k: psi_fields(self.cg / u / "memory.pressure")["avg10"] for k, u in RECORDER_UNITS.items()}
+        ticks = dev_ticks(self.dev_stat)
+        self.m["polls"] += 1
+        sc = self.cg / f"{self.scope}.scope"
+        for f, k in (("memory.peak", "scope_mem_peak_b"), ("memory.swap.peak", "scope_swap_peak_b")):
+            v = read_int(sc / f)                                      # absent before the scope starts or after it ends
+            if v is not None:
+                self.m[k] = max(self.m[k], v)
+        if self.first is None:
+            self.first = dict(io)
+        for k in io:
+            if self.hist and io[k] < self.hist[-1][1][k]:              # recreated cgroup: its window starts again
+                self.hist = [(a, {**b, k: io[k]}, c) for a, b, c in self.hist]
+                self.first[k] = io[k] - self.m["io_stall_us"][k]
+        self.m["io_stall_us"] = {k: io[k] - self.first[k] for k in io}
+        self.hist = [h for h in self.hist if h[0] >= t - GUARD_WINDOW_S] + [(t, io, ticks)]
+        reasons = []
+        t0, io0, ticks0 = self.hist[0]
+        span = t - t0
+        if span >= GUARD_WINDOW_S / 2:
+            for k in io:
+                d = io[k] - io0[k]
+                self.m["io_stall_max_window_us"][k] = max(self.m["io_stall_max_window_us"][k], d)
+                if d > IO_STALL_MAX_US * span / GUARD_WINDOW_S:
+                    reasons.append(f"{k} recorder io stall {d / 1000:.0f} ms in {span:.0f} s")
+            util = (ticks - ticks0) / 1000.0 / span
+            self.m["dev_util_max"] = max(self.m["dev_util_max"], round(util, 3))
+            if util > DEV_UTIL_MAX:
+                reasons.append(f"root device busy {util:.0%} over {span:.0f} s")
+        for k, v in psi.items():
+            self.m["mem_psi_max"][k] = max(self.m["mem_psi_max"][k], v)
+            if v >= PSI_LIMIT:
+                reasons.append(f"{k} recorder memory PSI some avg10 {v} %")
+        if self.last_live is None or t - self.last_live >= GUARD_WINDOW_S:
+            self.last_live = t
+            for k, raw in self.raws.items():
+                age = newest_part_age(raw)
+                self.m["live_age_max_s"][k] = max(self.m["live_age_max_s"][k], round(age, 1))
+                if age > LIVE_MAX_AGE_S:
+                    reasons.append(f"{k} recorder liveness: newest open chunk {age:.0f} s old")
+        return "; ".join(reasons) or None
+
+
+def trial_state(out_dir: Path) -> Optional[dict]:
+    """The trial phase in force, or None (QMS #144 R4): OUT_DIR/G10_SWAP_TRIAL = {"phase": "baseline" | "trial",
+    "units": n}, written by hand; it ends when OUT_DIR/G10_SWAP_TRIAL_FAILED exists or n stages of the phase are
+    logged in OUT_DIR/g10_swap_trial.jsonl.  A malformed flag is no trial (the normal caps)."""
+    f = out_dir / TRIAL_FLAG
+    if not f.exists() or (out_dir / TRIAL_FAILED).exists():
+        return None
+    try:
+        cfg = json.loads(f.read_text())
+        phase, n = cfg["phase"], int(cfg["units"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if phase not in ("baseline", "trial") or n < 1:
+        return None
+    done = 0
+    try:
+        for ln in open(out_dir / TRIAL_LOG, encoding="utf-8"):
+            try:
+                done += json.loads(ln).get("phase") == phase
+            except ValueError:
+                continue
+    except OSError:
+        pass
+    return {"phase": phase, "units": n, "done": done} if done < n else None
+
+
+def trial_log(out_dir: Path, rec: dict) -> dict:
+    """One line per trial or baseline stage in OUT_DIR/g10_swap_trial.jsonl (fsync); returns a short summary."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    with open(out_dir / TRIAL_LOG, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **rec}, default=str) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    m = rec.get("metrics") or {}
+    return {"phase": rec.get("phase"), "cap_mib": rec.get("cap_mib"), "swap_mib": rec.get("swap_mib"),
+            "stop_reason": rec.get("stop_reason"), "scope_swap_peak_mib": (m.get("scope_swap_peak_b") or 0) >> 20,
+            "breaches": len(m.get("breaches") or [])}
+
+
 def sha256_file(p: Path) -> str:
     h = hashlib.sha256()
     with open(p, "rb") as fh:
@@ -365,10 +539,11 @@ def fingerprint(sd: Path, names: list) -> dict:
 def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, registry: Optional[str],
          now: Optional[float] = None, clock: Optional[callable] = None, g10_py: Optional[str] = None,
          mem: Optional[Memory] = None, launcher=scope_cmd, runner=run_watched, alive=scope_alive,
-         sleep=time.sleep) -> str:
+         sleep=time.sleep, watch=None) -> str:
     """launcher(name, cap_mib, max_s) gives the capped scope put before each stage (systemd in production), so a
     killed or failed stage still leaves this unit able to record it; runner watches a stage for memory pressure;
-    alive(name) tells whether a stage's scope still has a process; sleep paces the post-G10 wait (QMS #137)."""
+    alive(name) tells whether a stage's scope still has a process; sleep paces the post-G10 wait (QMS #137); watch(mem,
+    name, enforce) gives the trial's stage monitor (StageWatch in production; QMS #144 R2-R4)."""
     now = time.time() if now is None else now
     mem = Memory() if mem is None else mem
     clock = time.time if clock is None else clock
@@ -463,6 +638,9 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
     def stopped(why: str) -> None:                                    # the fallback, persisted first
         off(g10_off, why, hour)
 
+    def trial_stop(why: str) -> None:                                 # the swap trial's fallback, persisted first
+        off(out_dir / TRIAL_FAILED, why, hour)
+
     def halt(stage: str, why: str, **kw) -> str:                      # persist the fallback, then defer
         try:
             stopped(why)
@@ -471,10 +649,22 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
             return "deferred_scope_alive"                             # cannot persist the fallback: stop all work
         dec(stage, "deferred", reason=why, fallback="G10_OFF written", **kw)
         return "deferred"
+    trial = trial_state(out_dir) if use_g10 else None                 # QMS #144 R2-R4: a baseline or swap phase
+    swap_trial = bool(trial) and trial["phase"] == "trial"
+    g10_cap = G10_TRIAL_RAM_MIB if swap_trial else G10_CAP_MIB
     try:
         if use_g10:
-            adm = mem.need(max(G10_CAP_MIB, SEG_CAP_MIB))
+            adm = mem.need(max(g10_cap, SEG_CAP_MIB))
+            if swap_trial:                                            # one swap stage at a time (the heavy lock)
+                sf = adm["swap_free_mib"] = mem.swap_free()
+                if sf < G10_TRIAL_SWAP_MIB + SWAP_MARGIN_MIB:          # not enough free swap: the normal caps
+                    swap_trial, g10_cap, trial = False, G10_CAP_MIB, None
+                    adm = mem.need(max(g10_cap, SEG_CAP_MIB))
+                    adm["trial_skipped"] = f"free swap {sf} MiB < {G10_TRIAL_SWAP_MIB + SWAP_MARGIN_MIB} MiB"
             res["g10"]["admission"] = st["admission"] = adm
+            if trial:
+                res["g10"]["trial"] = {"phase": trial["phase"], "cap_mib": g10_cap,
+                                       "swap_mib": G10_TRIAL_SWAP_MIB if swap_trial else 0}
             if adm["available_mib"] < adm["need_mib"]:
                 if not old:
                     dec("admission_g10", "deferred", admission=adm)
@@ -504,20 +694,47 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
         if use_g10:
             name = f"rv4-g10-{tag}"
             t0 = time.monotonic()
-            rc, err, why, gone = runner(launcher(name, G10_CAP_MIB, G10_MAX_S) +
-                                        [sys.executable, "-I", g10_py, package, str(view), str(evidence)],
-                                        name, G10_MAX_S, mem, stopped)
+            sw = (watch or StageWatch)(mem, name, swap_trial) if trial else mem
+            pre = (launcher(name, g10_cap, G10_MAX_S, G10_TRIAL_SWAP_MIB) if swap_trial
+                   else launcher(name, g10_cap, G10_MAX_S))
+            rc, err, why, gone = runner(pre + [sys.executable, "-I", g10_py, package, str(view), str(evidence)],
+                                        name, G10_MAX_S, sw, trial_stop if swap_trial else stopped)
             g10_s = round(time.monotonic() - t0, 1)
+            tkw = {}
+            if trial:                                                 # R3: bound to the unit and its configuration
+                tkw["trial"] = trial_log(out_dir, {"phase": trial["phase"], "session": sid, "hour": hour,
+                                                   "attempt": tag, "tool_sha256": res["tool_sha256"],
+                                                   "cap_mib": g10_cap, "swap_mib": G10_TRIAL_SWAP_MIB if swap_trial
+                                                   else 0, "rc": rc, "stop_reason": why, "wall_s": g10_s,
+                                                   "metrics": getattr(sw, "m", None)})
             if why:
-                dec("g10", "deferred" if gone else "deferred_scope_alive", reason=why, wall_s=g10_s)
+                dec("g10", "deferred" if gone else "deferred_scope_alive", reason=why, wall_s=g10_s, **tkw)
                 return "deferred" if gone else "deferred_scope_alive"
+            if swap_trial and not (rc == 0 and evidence.is_file()):  # R3: retried later with the normal caps
+                evidence.unlink(missing_ok=True)
+                try:
+                    trial_stop(f"G10 failed under the swap trial (exit {rc})")
+                except Exception:  # noqa: BLE001
+                    dec("g10", "deferred_scope_alive", reason="the swap trial's failure was not persisted",
+                        wall_s=g10_s, **tkw)
+                    return "deferred_scope_alive"
+                t_gone = time.monotonic() + SCOPE_GONE_S
+                while alive(name):
+                    if time.monotonic() > t_gone:
+                        dec("g10_scope", "deferred_scope_alive", reason="the failed trial stage's scope still has a "
+                            "process", **tkw)
+                        return "deferred_scope_alive"
+                    sleep(0.5)
+                dec("g10", "deferred", reason=f"swap trial: G10 exit {rc}; the trial is off, retried with the normal "
+                    "caps", wall_s=g10_s, **tkw)
+                return "deferred"
             if rc == 0 and evidence.is_file():
                 res["g10"]["status"] = "evidence produced"                 # "used" only with a result (#138 Q138-3)
                 st["held"] = True
             else:
                 res["g10"].update(status=f"G10 run failed: {rc}", error=err[-300:])
                 evidence.unlink(missing_ok=True)
-            dec("g10", "evidence" if evidence.is_file() else f"failed {rc}", wall_s=g10_s)
+            dec("g10", "evidence" if evidence.is_file() else f"failed {rc}", wall_s=g10_s, **tkw)
             t_gone = time.monotonic() + SCOPE_GONE_S                  # #137 R1: the stage's scope must be empty
             while alive(name):
                 if time.monotonic() > t_gone:

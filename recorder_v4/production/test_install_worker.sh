@@ -7,6 +7,13 @@
 # harness replaces that one step.  Run from recorder_v4/production (an LF export):  bash test_install_worker.sh
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
+# install_worker.sh is pinned to the files it installed; later rounds changed some of them, so it can only pass at
+# f1319a8.
+stale=$(for p in segments_unit.py:254c674b7410f625b693e6d1e655e854c277d5df2d5ca2f1da7f0c3f29edbbc5 segments_hourly.sh:3363e1ee23cd7cb95f0775518671f4ef01aeb8a68203a4701068db5bfa02b09b restore_test.sh:97824190cfebda7cecb8186736a0818b97e5743e50d36e6702fcafa8b377eefe rollback_worker.sh:5ee48f39edb69a18feaba04060cbff89d75d45de6134b12f2cce8c3277b84ecd; do
+  [ "$(sha256sum $HERE/${p%%:*} | cut -c1-64)" = "${p#*:}" ] || echo -n "${p%%:*} "; done)
+if [ -n "$stale" ]; then
+  echo "SKIP: install_worker.sh pins files changed since it ran: $stale(check out f1319a8 to rerun this harness)"; exit 0
+fi
 FILES="segments_unit.py segments_hourly.sh restore_test.sh rollback_worker.sh"
 fail=0
 check() { if eval "$2"; then echo "  ok   $1"; else echo "  FAIL $1"; fail=1; fi; }

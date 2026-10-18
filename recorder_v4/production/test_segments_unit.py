@@ -6,6 +6,7 @@ Run: python -m pytest -q test_segments_unit.py
 """
 import calendar
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -580,3 +581,195 @@ def test_the_command_line_validates_one_named_session(tmp_path):
     assert subprocess.run(base, capture_output=True).returncode == 2                     # --session is required
     p = subprocess.run(base + ["--session", "session_9_nope"], capture_output=True, text=True)
     assert p.returncode == 0 and "no chunks of this hour" in p.stdout
+
+
+# ---------------------------------------------------------------- the guarded G10 swap trial (QMS #144 R2-R4)
+class TrialMem(Mem):
+    def __init__(self, swap_free=2000, **kw):
+        super().__init__(**kw)
+        self.sf, self.caps = swap_free, []
+
+    def need(self, cap):
+        self.caps.append(cap)
+        return super().need(cap)
+
+    def swap_free(self):
+        return self.sf
+
+
+class Launch:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, name, cap, max_s, swap=None):
+        self.calls.append((name.split("-")[1], cap, swap))
+        return []
+
+
+def box(tmp, io_main=0, io_aux=0, psi=0.0, ticks=0, part_age=1):
+    cg = tmp / "cg"
+    for u, io in (("recorder_v4.service", io_main), ("recorder_v4_aux.service", io_aux)):
+        (cg / u).mkdir(parents=True, exist_ok=True)
+        (cg / u / "io.pressure").write_text(f"some avg10=0.00 avg60=0.00 avg300=0.00 total={io}\n"
+                                            f"full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
+        (cg / u / "memory.pressure").write_text(f"some avg10={psi:.2f} avg60=0.00 avg300=0.00 total=0\n"
+                                                f"full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
+    dev = tmp / "dev_stat"
+    dev.write_text(f"1 2 3 4 5 6 7 8 0 {ticks} 11\n")
+    raws = {}
+    for k in ("main", "aux"):
+        sd = tmp / "rawns" / f"ns_{k}" / "session_1_x"
+        sd.mkdir(parents=True, exist_ok=True)
+        part = sd / "pm_1_x_2026101514_001.jsonl.part"
+        part.write_text("x")
+        t = time.time() - part_age
+        os.utime(part, (t, t))
+        raws[k] = sd.parent
+    return cg, dev, raws
+
+
+def watch_for(tmp, clock=None, **kw):
+    cg, dev, raws = box(tmp, **kw)
+    return lambda mem, name, enforce: U.StageWatch(mem, name, enforce, cg=cg, dev_stat=dev, raws=raws,
+                                                   clock=clock or time.monotonic)
+
+
+def trial_run(tmp_path, phase, units=3, mem=None, watch=None, launch=None, g10=True, **kw):
+    sd = world(tmp_path, **kw)
+    out = tmp_path / "out"
+    out.mkdir(exist_ok=True)
+    (out / U.TRIAL_FLAG).write_text(json.dumps({"phase": phase, "units": units}))
+    launch = launch or Launch()
+    st = U.unit(sd, H, out, "PKG", str(tmp_path / "segments_stub.py"), str(tmp_path / "reg.json"), now=NOW,
+                clock=lambda: NOW, mem=mem or TrialMem(), launcher=launch, runner=FAST,
+                g10_py=str(tmp_path / "g10_stub.py"), alive=lambda n: False, sleep=lambda s: None,
+                watch=watch or watch_for(tmp_path))
+    log = [json.loads(x) for x in (out / U.TRIAL_LOG).read_text().splitlines()] if (out / U.TRIAL_LOG).exists() else []
+    return st, launch, log, out
+
+
+def test_the_swap_scope_command():
+    cmd = U.scope_cmd("rv4-g10-x", 300, 1800, 512)
+    assert "MemoryMax=300M" in cmd and "MemorySwapMax=512M" in cmd and "MemorySwapMax=0" not in cmd
+    assert "MemorySwapMax=0" in U.scope_cmd("rv4-g10-x", 500, 1800)
+
+
+def test_the_trial_state_comes_from_the_flag_and_the_log(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    assert U.trial_state(out) is None
+    (out / U.TRIAL_FLAG).write_text(json.dumps({"phase": "baseline", "units": 2}))
+    assert U.trial_state(out) == {"phase": "baseline", "units": 2, "done": 0}
+    (out / U.TRIAL_LOG).write_text(json.dumps({"phase": "baseline"}) + "\n" + json.dumps({"phase": "trial"}) + "\n")
+    assert U.trial_state(out)["done"] == 1
+    with open(out / U.TRIAL_LOG, "a") as fh:
+        fh.write(json.dumps({"phase": "baseline"}) + "\n")
+    assert U.trial_state(out) is None                                                 # two baseline stages logged
+    (out / U.TRIAL_FLAG).write_text(json.dumps({"phase": "trial", "units": 3}))
+    assert U.trial_state(out)["phase"] == "trial"
+    (out / U.TRIAL_FAILED).write_text("{}")
+    assert U.trial_state(out) is None                                                 # a failed trial ends it
+    (out / U.TRIAL_FAILED).unlink()
+    for bad in ("{", json.dumps({"phase": "x", "units": 1}), json.dumps({"phase": "trial", "units": 0})):
+        (out / U.TRIAL_FLAG).write_text(bad)
+        assert U.trial_state(out) is None
+
+
+def test_the_baseline_phase_measures_with_the_normal_caps(tmp_path):
+    st, launch, log, out = trial_run(tmp_path, "baseline", units=1, g10=True)
+    assert st == "validated" and launch.calls[0] == ("g10", U.G10_CAP_MIB, None)          # normal caps, no swap
+    assert len(log) == 1 and log[0]["phase"] == "baseline" and log[0]["cap_mib"] == 500 and log[0]["swap_mib"] == 0
+    assert log[0]["metrics"]["enforced"] is False and log[0]["metrics"]["polls"] >= 1 and log[0]["attempt"]
+    r = json.loads((out / f"session_{SID}" / f"segments_{SID}_{H}.json").read_text())
+    assert r["g10"]["status"] == "evidence used" and r["g10"]["trial"] == {"phase": "baseline", "cap_mib": 500,
+                                                                           "swap_mib": 0}
+    assert U.trial_state(out) is None                                                 # the one baseline stage is done
+
+
+def test_the_swap_phase_uses_the_lower_ram_cap_and_bounded_swap(tmp_path):
+    mem = TrialMem()
+    st, launch, log, out = trial_run(tmp_path, "trial", mem=mem, g10=True)
+    assert st == "validated" and launch.calls[0] == ("g10", 300, 512) and mem.caps[0] == 300
+    assert log[0]["phase"] == "trial" and log[0]["cap_mib"] == 300 and log[0]["swap_mib"] == 512
+    assert log[0]["metrics"]["enforced"] is True and log[0]["stop_reason"] is None
+    d = [json.loads(x) for x in (out / "decisions.jsonl").read_text().splitlines()]
+    assert next(x for x in d if x["stage"] == "g10")["trial"]["swap_mib"] == 512
+
+
+def test_too_little_free_swap_runs_the_normal_caps_and_does_not_count(tmp_path):
+    st, launch, log, out = trial_run(tmp_path, "trial", mem=TrialMem(swap_free=500), g10=True)
+    assert st == "validated" and launch.calls[0] == ("g10", U.G10_CAP_MIB, None) and log == []
+    r = json.loads((out / f"session_{SID}" / f"segments_{SID}_{H}.json").read_text())
+    assert "free swap 500 MiB" in r["g10"]["admission"]["trial_skipped"] and "trial" not in r["g10"]
+
+
+class BreachWatch:
+    def __init__(self, mem, name, enforce):
+        self.mem, self.n, self.m = mem, 0, {"breaches": ["main recorder io stall 900 ms in 10 s"]}
+
+    def check(self):
+        self.n += 1
+        return None if self.n == 1 else "main recorder io stall 900 ms in 10 s"
+
+
+def test_a_breach_stops_the_swap_stage_ends_the_trial_and_the_unit_is_retried(tmp_path):
+    (tmp_path / "slow.txt").write_text("")
+    st, launch, log, out = trial_run(tmp_path, "trial", watch=BreachWatch, g10=True)
+    assert st == "deferred" and (out / U.TRIAL_FAILED).exists() and not (out / "G10_OFF").exists()
+    assert "io stall" in json.loads((out / U.TRIAL_FAILED).read_text())["reason"]
+    assert log[0]["stop_reason"].startswith("main recorder io stall")
+    assert not (out / f"session_{SID}" / f"segments_{SID}_{H}.json").exists()           # no result: retried later
+    sd = tmp_path / "raw" / f"session_{SID}"
+    launch2 = Launch()
+    st = U.unit(sd, H, out, "PKG", str(tmp_path / "segments_stub.py"), None, now=NOW, clock=lambda: NOW,
+                mem=TrialMem(), launcher=launch2, runner=FAST, g10_py=str(tmp_path / "g10_stub.py"),
+                alive=lambda n: False, sleep=lambda s: None, watch=BreachWatch)
+    assert st == "validated" and launch2.calls[0] == ("g10", U.G10_CAP_MIB, None)         # the normal caps again
+
+
+def test_a_g10_failure_under_the_trial_ends_it_and_defers(tmp_path):
+    st, launch, log, out = trial_run(tmp_path, "trial", g10=True, g10_fail=True)
+    assert st == "deferred" and (out / U.TRIAL_FAILED).exists() and log[0]["rc"] == 1
+    assert "exit 1" in json.loads((out / U.TRIAL_FAILED).read_text())["reason"]
+    assert not (out / f"session_{SID}" / f"segments_{SID}_{H}.json").exists()
+
+
+def test_the_stage_watch_guards(tmp_path):
+    clock = [100.0]
+    cg, dev, raws = box(tmp_path / "a")
+    w = U.StageWatch(Mem(), "rv4-g10-x", True, cg=cg, dev_stat=dev, raws=raws, clock=lambda: clock[0])
+    assert w.check() is None
+    (cg / "recorder_v4.service" / "io.pressure").write_text("some avg10=1.00 avg60=0 avg300=0 total=900000\n")
+    clock[0] = 108.0
+    assert "main recorder io stall 900 ms" in w.check()                               # 900 ms in 8 s > 5 %
+    cg, dev, raws = box(tmp_path / "b")
+    w = U.StageWatch(Mem(), "rv4-g10-x", True, cg=cg, dev_stat=dev, raws=raws, clock=lambda: clock[0])
+    w.check()
+    dev.write_text("1 2 3 4 5 6 7 8 0 9000 11\n")
+    clock[0] += 10
+    assert "root device busy 90%" in w.check()
+    cg, dev, raws = box(tmp_path / "c", part_age=120)
+    w = U.StageWatch(Mem(), "rv4-g10-x", True, cg=cg, dev_stat=dev, raws=raws, clock=lambda: clock[0])
+    assert "liveness" in w.check()
+    cg, dev, raws = box(tmp_path / "d")
+    (cg / "recorder_v4_aux.service" / "io.pressure").unlink()
+    w = U.StageWatch(Mem(), "rv4-g10-x", True, cg=cg, dev_stat=dev, raws=raws, clock=lambda: clock[0])
+    assert w.check().startswith("trial telemetry unavailable")                        # fail closed when enforced
+    w = U.StageWatch(Mem(), "rv4-g10-x", False, cg=cg, dev_stat=dev, raws=raws, clock=lambda: clock[0])
+    assert w.check() is None and w.m["breaches"][0].startswith("trial telemetry")       # the baseline only records
+
+
+def test_a_recreated_recorder_cgroup_is_not_a_stall_and_the_scope_peaks_are_kept(tmp_path):
+    clock = [0.0]
+    cg, dev, raws = box(tmp_path, io_aux=5_000_000)
+    sc = cg / "rv4-g10-x.scope"
+    sc.mkdir()
+    (sc / "memory.peak").write_text(str(300 << 20))
+    (sc / "memory.swap.peak").write_text(str(40 << 20))
+    w = U.StageWatch(Mem(), "rv4-g10-x", True, cg=cg, dev_stat=dev, raws=raws, clock=lambda: clock[0])
+    assert w.check() is None
+    (cg / "recorder_v4_aux.service" / "io.pressure").write_text("some avg10=0 avg60=0 avg300=0 total=100\n")
+    clock[0] = 9.0
+    assert w.check() is None                                                          # the aux unit was restarted
+    assert w.m["scope_mem_peak_b"] == 300 << 20 and w.m["scope_swap_peak_b"] == 40 << 20
+

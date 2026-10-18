@@ -298,3 +298,49 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
   - R2: when the resolving session is not the newest, its own end is opened as a chained interruption in the same
     reconciliation, so sessions A -> B -> C between two checks give two interruptions, A->B and B->C.
   - Both are tested, and the box dry run repeated (15:42 UTC): the 14:33 OOM resolves, 8.8 s, nothing open.
+- **R2-R4, built for code review QMS #146: segments at 300 MiB, and the guarded G10 swap trial** (segments_unit.py;
+  install_worker_p2.sh replaces only that file, under the heavy lock).
+  - Segments: MemoryMax 400 -> 300 MiB, no swap (measured peak 220 MB).
+  - The trial is OFF until OUT_DIR/G10_SWAP_TRIAL is written by hand: {"phase": "baseline" | "trial", "units": n}.
+    It ends after n logged stages of that phase, or at once when G10_SWAP_TRIAL_FAILED exists.  A malformed flag
+    means no trial.
+  - **Baseline phase** (fresh baseline, R4): the normal caps (G10 500 MiB, no swap), with the trial's monitor measuring
+    only.
+  - **Trial phase:** G10 at MemoryMax 300 MiB with MemorySwapMax 512 MiB.
+    - Admission is the unchanged RAM formula at 300 MiB, plus SwapFree >= 512 + 256 MiB.  With less free swap the
+      unit runs the normal caps and does not count.
+    - One swap stage at a time: worker stages are serialized by the heavy lock, which the restore test also takes, so
+      no restore runs concurrently (R2).  No other job uses swap.
+  - **Monitor (StageWatch), polled with the memory checks every 2 s of the G10 stage.**  In the trial phase each
+    bound stops the stage (fail closed):
+    - either recorder's io stall (its cgroup io.pressure "some" total) > 500 ms over 10 s (5 %);
+    - the root device (nvme0n1, shared with the recorders) busy > 80 % over 10 s (io_ticks);
+    - either recorder's memory PSI some avg10 >= 5 %;
+    - either recorder's newest open chunk older than 60 s (liveness);
+    - any of these readings missing (e.g. a stopped aux unit).
+    A recorder cgroup recreated by a restart starts its io window again, so it is not read as a stall.  The scope's
+    memory.peak and memory.swap.peak are kept.  In the baseline phase, breaches are only recorded.
+  - **Stop, failure and rollback (R3, R4):** a stop persists G10_SWAP_TRIAL_FAILED first (not G10_OFF), then the
+    existing stop path kills the scope and confirms it empty.  The unit is deferred, with no result written, and is
+    retried later with the normal caps.  A G10 exit != 0 under the trial does the same.  So no later stage uses swap,
+    and the old caps and admission apply again.
+  - Every trial or baseline stage appends one line to OUT_DIR/g10_swap_trial.jsonl (fsync), bound to the session,
+    hour, attempt, tool sha256 and caps, with rc, stop reason, wall time and the metrics.  The decision record of the
+    stage carries a summary.  A stop reason on a deferred unit is recorded as before; stale G10 evidence cannot be
+    reused (the evidence path is the run's own temporary file).
+  - **Acceptance bounds, fixed before the trial:** compare the 3 trial stages with the 3 baseline stages.  Adopt only
+    if all of these hold:
+    1. no stop, no G10_SWAP_TRIAL_FAILED, and every trial stage produced evidence (rc 0) within G10_MAX_S;
+    2. for each recorder: io_stall_us per stage <= max(2 x the baseline maximum, 200 ms), and io_stall_max_window_us
+       <= 250 ms;
+    3. dev_util_max <= max(the baseline maximum + 0.20, 0.50);
+    4. both recorders' mem_psi_max < 1 %, and live_age_max_s <= 15 s;
+    5. no recorder restart or OOM during a trial stage (planned aux restarts are recorded by aux_mem_watch and are
+       excluded, with the stage repeated);
+    6. capture timing of the trial hours is not worse than the baseline hours:
+       - bin_continuity delay_ms p99 of dev and second <= baseline p99 x 1.25 + 20 ms, and max <= 2 s;
+       - coverage: no more unknown or disconnected spans in the trial hours than in the baseline hours.
+    Three swap stages are an initial experiment.  Adoption (making the trial caps the default) is a separate change
+    with its own review.
+  - **Read-only check on the box** (2026-10-18 ~16:15 UTC, no write, no stage): SwapFree 4022 MiB; need at 300 MiB =
+    846 vs MemAvailable 1148.  7 polls of StageWatch: no breach, device busy 0.1 %, liveness ages <= 0.1 s, PSI 0.
