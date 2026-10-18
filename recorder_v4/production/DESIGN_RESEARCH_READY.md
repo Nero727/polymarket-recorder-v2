@@ -271,3 +271,12 @@ and the window inside the input's scope.
     hourly validation and coverage started during 10-16.
   - 10-17 up to 13:00: 50 eligible, 42 not eligible (validation failed or unqualified 60 reasons; a leg fully
     quarantined by R3 10), 76 unknown (not due yet).
+- **#142 REVISE (R1-R3) fixed:**
+  - R1: as_of=None is current mode (freshness on); any dict, also {}, is historical; an unpinned hour gives
+    `unknown` (never the newest label).
+  - R2: freshness applies before `not_captured`; a stale hour never asserts no capture.
+  - R3: every evidence file is read once per build (Store.snap).  Its sha256 in G, every decision, the seal md5 and
+    the segments parse use those same bytes, and later reads in the build return them again, so G is never
+    overwritten.  Evidence replaced during a build is recorded with the bytes that were used, and the reader then
+    finds it stale.
+  - The reader likewise reads each raw chunk once and decompresses the bytes it verified.

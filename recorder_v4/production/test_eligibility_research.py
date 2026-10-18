@@ -282,3 +282,56 @@ def test_a_session_that_started_inside_the_window_span_is_not_invalid(tmp_path):
     w0 = next(x for x in label(tmp_path / "b")["windows"] if x["window_ts"] == W)
     prev = next(x for x in w0["inputs"] if x["kind"] == "coverage_dev" and x["hour"] == E.hname(H0 - 3600))
     assert prev["state"] == "invalid"
+
+
+def test_historical_reads_need_a_pin_for_every_hour(tmp_path):
+    roots, drive = world(tmp_path)
+    produce(tmp_path, roots, drive)
+    sha = get(items(tmp_path, roots), W, "UP")["label_sha256"]
+    (roots["cov"] / f"coverage_dev_{H}.json").write_text(json.dumps({"sessions": {f"session_{SID}": {"status": "ok",
+                                                                                                    "problems": [2]}}}))
+    empty = items(tmp_path, roots, as_of={})                                     # R1: {} is historical, not current
+    assert {x["state"] for x in empty} == {"unknown"} and {x["mode"] for x in empty} == {"historical"}
+    part = R.select(tmp_path / "labels", roots, W, W + 2 * 3600, as_of={H: sha})
+    assert get(part, W, "UP")["state"] == "eligible" and get(part, W, "UP")["mode"] == "historical"
+    later = [x for x in part if x["window_ts"] >= H0 + 3600]
+    assert later and all(x["state"] == "unknown" and x["label_file"] is None for x in later)   # never the newest label
+    assert get(items(tmp_path, roots), W, "UP")["state"] == "stale"                # current mode still checks
+
+
+def test_a_not_captured_hour_becomes_stale_when_capture_appears(tmp_path):
+    roots, drive = world(tmp_path)
+    for p in list((roots["raw"] / f"session_{SID}").iterdir()) + list((roots["seg"] / f"session_{SID}").iterdir()):
+        p.unlink()                                                                # no capture evidence at all
+    seal = roots["seals"] / f"{H[:8]}.json"
+    real = seal.read_text()
+    seal.write_text(json.dumps({"sessions": {}}))
+    produce(tmp_path, roots, {seal.name: hashlib.md5(seal.read_bytes()).hexdigest()})
+    assert {x["state"] for x in items(tmp_path, roots)} == {"not_captured"}
+    seal.write_text(real)                                                         # the seal now names a session
+    its = items(tmp_path, roots)
+    assert {x["state"] for x in its} == {"stale"} and all(x["reasons"] for x in its)   # R2
+
+
+def test_evidence_replaced_during_a_build_is_bound_to_the_bytes_used(tmp_path, monkeypatch):
+    roots, drive = world(tmp_path)
+    cov = roots["cov"] / f"coverage_dev_{H}.json"
+    original = cov.read_bytes()
+    calls = []
+    real = E.window_record
+
+    def racing(st, sid, hour, w):                                                # the file changes between windows
+        out = real(st, sid, hour, w)
+        calls.append(w)
+        if len(calls) == 1:
+            cov.write_text(json.dumps({"sessions": {f"session_{SID}": {"status": "unknown", "problems": ["x"]}}}))
+        return out
+    monkeypatch.setattr(E, "window_record", racing)
+    produce(tmp_path, roots, drive)
+    d = label(tmp_path)
+    g = d["evidence_generation"][f"cov:coverage_dev_{H}.json"]
+    assert g["sha256"] == hashlib.sha256(original).hexdigest()                    # R3: the bytes the decisions used
+    states = {x["window_ts"]: next(i["state"] for i in x["inputs"] if i["kind"] == "coverage_dev" and i["hour"] == H)
+              for x in d["windows"]}
+    assert set(states.values()) == {"passed"}                                    # every window saw the same snapshot
+    assert get(items(tmp_path, roots), W, "UP")["state"] == "stale"              # and the reader rejects it now

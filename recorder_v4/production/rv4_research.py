@@ -16,8 +16,11 @@ select(label_dir, roots, start_ts, end_ts, use="book_m", as_of=None) -> list of 
   - freshness (C5), current mode: every local evidence key of the label's generation is re-hashed.  A changed,
     vanished or newly present file, or a segments result of the hour that the generation lacks, makes the hour's items
     `stale`.  The Drive seal md5 is not re-checked (seals on Drive are uploaded with --immutable);
-  - historical mode (as_of={hour: label sha256}): that label is read without the freshness check, and every item
-    is marked mode `historical`, never `current`.
+  - historical mode (as_of is a dict {hour: label sha256}, possibly empty): every requested hour must be pinned; an
+    unpinned hour gives `unknown` items (never the newest label); a pinned label is read without the freshness check;
+    every item is marked mode `historical`, never `current` (QMS #142 R1).  as_of=None is current mode;
+  - freshness applies to every item of an hour, including `not_captured` windows: a changed seal or a new result can
+    reveal capture, so a stale hour never asserts `not_captured` (R2).
 events(item, roots, override=None) yields C2 blocks:
   - for every admitted segment of the leg intersecting W, in position order:
     {"kind": "reset"};
@@ -40,6 +43,7 @@ from __future__ import annotations
 import calendar
 import gzip
 import hashlib
+import io
 import json
 import math
 import re
@@ -206,24 +210,32 @@ def select(label_dir, roots: dict, start_ts: float, end_ts: float, use: str = "b
            as_of: Optional[dict] = None) -> list:
     if use not in USES:
         raise ValueError(f"use {use!r} is not supported in rule {RULE} (supported: {', '.join(USES)})")
+    historical = as_of is not None                                    # one mode decision (R1)
+    if historical and not isinstance(as_of, dict):
+        raise ValueError("as_of must be a dict {hour: label sha256}")
     items, cache = [], {}
     for w in windows_between(start_ts, end_ts):
         hour = hour_of(w)
         if hour not in cache:
-            st, doc, p, h = label_for(Path(label_dir), hour, (as_of or {}).get(hour))
-            stale = stale_keys(doc, roots, hour) if st == "ok" and as_of is None else []
-            cache[hour] = (st, doc, p, h, stale)
+            if historical and hour not in as_of:
+                cache[hour] = ("unpinned", {"reason": "historical read without a pin for this hour"}, None, None, [])
+            else:
+                st, doc, p, h = label_for(Path(label_dir), hour, as_of.get(hour) if historical else None)
+                stale = stale_keys(doc, roots, hour) if st == "ok" and not historical else []
+                cache[hour] = (st, doc, p, h, stale)
         st, doc, p, h, stale = cache[hour]
         base = {"window_ts": w, "hour": hour, "use": use, "label_file": p.name if p else None, "label_sha256": h,
                 "label_version": (doc or {}).get("version") if st == "ok" else None,
-                "mode": "historical" if as_of else "current"}
+                "mode": "historical" if historical else "current"}
         if st != "ok":
-            items.append({**base, "session": None, "leg": None, "state": "unknown" if st == "absent" else "invalid",
-                          "reasons": [{"label": st, "detail": doc}]})
+            items.append({**base, "session": None, "leg": None,
+                          "state": "invalid" if st == "invalid" else "unknown", "reasons": [{"label": st, "detail": doc}]})
             continue
+        fresh_reason = [{"freshness": "evidence changed since the label", "keys": stale[:20]}] if stale else []
         wins = [x for x in doc["windows"] if x.get("window_ts") == w]
         if w in (doc.get("not_captured_windows") or []) and not wins:
-            items.append({**base, "session": None, "leg": None, "state": "not_captured", "reasons": []})
+            items.append({**base, "session": None, "leg": None, "state": "stale" if stale else "not_captured",
+                          "reasons": fresh_reason})                    # R2: freshness before "no capture"
             continue
         if not wins:
             items.append({**base, "session": None, "leg": None, "state": "invalid",
@@ -234,7 +246,7 @@ def select(label_dir, roots: dict, start_ts: float, end_ts: float, use: str = "b
                 state, reasons = evaluate(win, leg)
                 if stale and PRECEDENCE.index("stale") < PRECEDENCE.index(state):
                     state = "stale"
-                    reasons = reasons + [{"freshness": "evidence changed since the label", "keys": stale[:20]}]
+                    reasons = reasons + fresh_reason
                 items.append({**base, "session": win.get("session"), "leg": leg, "state": state, "reasons": reasons,
                               "_win": win, "_doc": doc})
     return items
@@ -258,12 +270,14 @@ def feed_events(chunks: list, raw_session: Path, feed: str) -> Iterator[tuple]:
     import base64
     for c in sorted((c for c in chunks if str(c.get("file", "")).startswith("pm_")), key=lambda c: c["file"]):
         p = raw_session / c["file"]
-        if not p.exists():
+        try:
+            data = p.read_bytes()                                     # read once: verified and parsed bytes agree
+        except OSError:
             raise IntegrityError(f"chunk {c['file']} is missing")
-        if sha256(p) != c.get("gz_sha256"):
+        if hashlib.sha256(data).hexdigest() != c.get("gz_sha256"):
             raise IntegrityError(f"chunk {c['file']} does not match the label's bound gz_sha256")
         needle = f'"f":"{feed}"'
-        with gzip.open(p, "rt", encoding="utf-8") as fh:
+        with gzip.open(io.BytesIO(data), "rt", encoding="utf-8") as fh:
             for line in fh:
                 if needle not in line:
                     continue

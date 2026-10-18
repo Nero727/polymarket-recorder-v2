@@ -33,6 +33,7 @@ from __future__ import annotations
 import calendar
 import gzip
 import hashlib
+import io
 import json
 import os
 import re
@@ -79,6 +80,28 @@ class Store:
         self._drive, self._drive_loaded = drive_md5, not callable(drive_md5)
         self.roots = {"seg": seg, "cov": cov, "raw": raw, "seals": seals}
         self.g: dict = {}
+        self.snaps: dict = {}
+
+    def begin(self) -> None:
+        """A new build: no snapshot and no generation entry is carried over from another build."""
+        self.g, self.snaps = {}, {}
+
+    def snap(self, p: Path) -> Optional[bytes]:
+        """The bytes of p, read ONCE per build (QMS #142 R3): its sha256 in G, every decision and every parse use these
+        same bytes; a later read in the same build returns them again, so G is never overwritten by newer content."""
+        key = self.rel(p)
+        if key in self.snaps:
+            return self.snaps[key]
+        try:
+            with open(p, "rb") as fh:
+                data = fh.read()
+                stt = os.fstat(fh.fileno())
+        except OSError:
+            self.snaps[key], self.g[key] = None, None
+            return None
+        self.snaps[key] = data
+        self.g[key] = {"sha256": hashlib.sha256(data).hexdigest(), "size": stt.st_size, "mtime_ns": stt.st_mtime_ns}
+        return data
 
     @property
     def drive_md5(self) -> Optional[dict]:
@@ -99,24 +122,18 @@ class Store:
         return self.roots[name] / rel
 
     def see(self, p: Path) -> Optional[str]:
-        """sha256 of p (None when absent), recorded in G under its key."""
-        try:
-            st = p.stat()
-            h = sha256(p)
-        except OSError:
-            self.g[self.rel(p)] = None
-            return None
-        self.g[self.rel(p)] = {"sha256": h, "size": st.st_size, "mtime_ns": st.st_mtime_ns}
-        return h
+        """sha256 of p's snapshot (None when absent)."""
+        return None if self.snap(p) is None else self.g[self.rel(p)]["sha256"]
 
     def load(self, p: Path) -> tuple:
-        """(state, doc or None, sha256 or None): missing, invalid or passed (readable JSON)."""
-        h = self.see(p)
-        if h is None:
+        """(state, doc or None, sha256 or None), parsed from the snapshot: missing, invalid or passed (JSON)."""
+        data = self.snap(p)
+        if data is None:
             return "missing", None, None
+        h = self.g[self.rel(p)]["sha256"]
         try:
-            return "passed", json.loads(p.read_text(encoding="utf-8")), h
-        except (OSError, ValueError):
+            return "passed", json.loads(data.decode("utf-8")), h
+        except (ValueError, UnicodeDecodeError):
             return "invalid", None, h
 
 
@@ -138,11 +155,12 @@ def touched_hours(w: int) -> list:
     return sorted({hname(w - PRE_S), hname(w + WINDOW_S - 1)})
 
 
-def admitted_segments(seg_path: Path, slug: str, asset: str, quarantined: list, m0: int, m1: int) -> tuple:
-    """(state, segments): the admitted segments of a leg inside W's mapped range, in position order."""
+def admitted_segments(data: bytes, slug: str, asset: str, quarantined: list, m0: int, m1: int) -> tuple:
+    """(state, segments): the admitted segments of a leg inside W's mapped range, in position order, parsed from the
+    segments file's snapshot (the bytes whose sha256 the label records)."""
     out = []
     try:
-        with gzip.open(seg_path, "rt", encoding="utf-8") as fh:
+        with gzip.open(io.BytesIO(data), "rt", encoding="utf-8") as fh:
             for line in fh:
                 s = json.loads(line)
                 if s.get("feed") != f"PM:{slug}" or str(s.get("asset")) != asset or s.get("epoch") in quarantined:
@@ -210,7 +228,7 @@ def window_record(st: Store, sid: str, hour: str, w: int) -> dict:
         srec = {"kind": "seal", "day": day, "file": st.rel(p), "sha256": h, "state": state, "detail": None}
         if state == "passed":
             ses = ((seal or {}).get("sessions") or {}).get(sid)
-            md5 = hashlib.md5(p.read_bytes()).hexdigest()
+            md5 = hashlib.md5(st.snap(p)).hexdigest()                    # the same bytes as the recorded sha256
             if not isinstance(ses, dict):
                 srec.update(state="invalid", detail="the session is not in the seal")
             elif ses.get("status") != "complete":
@@ -230,7 +248,7 @@ def window_record(st: Store, sid: str, hour: str, w: int) -> dict:
             legs[name] = {"asset": asset, "admitted": {"state": "missing", "segments": []}}
             continue
         mp = win.get("mapped") or {}
-        a_state, segs = admitted_segments(seg_path, win.get("slug"), asset, lg.get("quarantined_epochs") or [],
+        a_state, segs = admitted_segments(st.snap(seg_path), win.get("slug"), asset, lg.get("quarantined_epochs") or [],
                                           int(mp.get("m0", 0)), int(mp.get("m1", 0)))
         legs[name] = {"asset": asset, "admitted_ns_by_segments_py": lg.get("admitted_ns"),
                       "admitted": {"state": a_state, "segments": segs}}
@@ -240,7 +258,7 @@ def window_record(st: Store, sid: str, hour: str, w: int) -> dict:
 
 
 def build(st: Store, hour: str, prev: Optional[tuple], now: float) -> dict:
-    st.g = {}
+    st.begin()
     sids = sessions_of_hour(st, hour)
     h0 = hstart(hour)
     wins, nc = [], []
