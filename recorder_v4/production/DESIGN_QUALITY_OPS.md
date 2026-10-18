@@ -548,3 +548,10 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
     - S4: a normal run's record carries G.
     The lock inode is the same throughout every scenario.  The installer harness passes cases A-J (J: a rerun after
     a rollback succeeds with a new generation).
+- **#151r2 APPROVE; INSTALLED 2026-10-18 21:43:45 UTC** (records rv4prod_records/install_ops_b2; generation
+  d9696e7a219b7bd68d80ec419e7b1776).
+  - First observation: boot d2137d07-1323-485e-946a-e008e7f6927a; main PID 655 with dev/session_1792238196_b6ad44f2;
+    aux PID 75599 with second/session_1792356012_87efad33.
+  - The cron runs at 21:44, 21:45 and 21:46 logged nothing (no change, no error), and the health copy is identical.
+  - Astra's qualifications: the real-process tests exercise a stand-in for the installer, not install_ops_b2.sh end
+    to end.  The Drive prefix replacement relies on the single-writer premise.
