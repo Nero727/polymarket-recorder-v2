@@ -579,3 +579,20 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
   - a light per-second CPU and run-queue sampler;
   - candidate mitigations to evaluate, not to adopt yet: the recorders' CPU weight or nice, the stages' CPU quota,
     and the socket receive buffer.
+
+## A12. coverage.py epoch-interval evidence (QMS #152, #152r1) -- INSTALLED 2026-10-18 22:03:23 UTC
+- coverage.py 7f020086... (records rv4prod_records/install_cov_m).  Hours run from 22:12 on carry the m fields;
+  every earlier coverage file stays as written, without them, and is not backfilled.
+- #152 Q1: the hourly evidence is sufficient.  The intervals themselves are the producer's job:
+  - require an open;
+  - carry the first close-or-error across hours;
+  - cap the interval at the epoch's own evidence;
+  - reject an epoch with m_missing;
+  - exclude input_incomplete hours.
+- #152 Q2: any error record ends admissibility, conservatively.  It must never be labeled a physical disconnect;
+  the connection may survive the error.
+- #152 R1 (fixed): the installer's parent no longer records "nothing changed" when a change was recorded.  A locked
+  phase that ended without an outcome is restored and verified under the lock again.
+  - My earlier installers share the old parent-side pattern.  All 17 of their record directories have `done`, none
+    has stopped.txt, and there is no .failed_ directory.  So no current record shows a false restoration; that is not
+    proof that none ever happened (#152r1).  New installers use the corrected pattern.
