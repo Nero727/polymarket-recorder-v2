@@ -365,3 +365,27 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
   - the view's temporary directory is cleaned with ignore_cleanup_errors;
   - so no cleanup failure can bypass the latch or the scope wait, or turn deferred_scope_alive into exit 1.
   Tested: a PermissionError on removal still latches, defers, and keeps the scope wait (deferred_scope_alive).
+
+## A8. Box services (operator 2026-10-18; QMS #147 Q3)
+- **Found:** an inventory taken before any further memory work showed services left over from before v4 still
+  running.  They had run since the 2026-10-17 power-offs (07:15, 11:54 UTC), because they were enabled at boot:
+  - recorder_v2.service: the old book recorder, writing /var/lib/polybot_recorder/raw at ~1.8 GB/day;
+  - trades_sidecar.service: Polymarket's public trades, to /var/lib/polybot_recorder/trades_raw, ~40 MB/day;
+  - idle docker/containerd (no containers), multipathd, ModemManager, udisks2 and fwupd.
+  In total ~110-120 MiB RSS.  I had relied on a note that v2 stayed stopped instead of checking.
+- **Done ~17:10 UTC** (operator yes):
+  - stopped and disabled recorder_v2, docker(.socket), containerd, multipathd(.socket), ModemManager and udisks2;
+    fwupd (a static, on-demand unit) stopped;
+  - deleted v2's raw/ (2.3 GB).
+  - MemAvailable +60 MiB at once; free disk 13.75 GB.
+- **Kept:**
+  - trades_sidecar: an independent record of venue trades.  It shares only v2's code directory (/opt/recorder_v2,
+    unchanged), with no unit dependency on recorder_v2;
+  - recorder_v4's legacy-format log in /var/lib/polybot_recorder/raw_v4;
+  - amazon-ssm-agent and snapd.
+- **Feed discontinued:** Drive "Task 7 GM Data" (sync_task7.sh) no longer receives v2 book files (recorder_*.jsonl.gz of
+  /var/lib/polybot_recorder/raw) from 2026-10-18 17:10 UTC.  The v4 legacy-format book files (raw_v4) and the venue
+  trades (trades_raw) continue unchanged.  The script skips absent files, so nothing fails.
+- **Verified:** no unit depends on the disabled ones; all of them stay disabled after a reboot; recorder_v4,
+  recorder_v4_aux, trades_sidecar and rv4prod-watch.timer are enabled.
+- **Next:** a check after every boot that flags unexpected services (QMS #147 Q2, item b).
