@@ -1,4 +1,4 @@
-"""Tests of segments_unit.py (DESIGN_QUALITY_OPS.md sections A, A5; QMS #129 R1, #130, #133 R1, R2).  Offline: stand-ins
+"""Tests of segments_unit.py (DESIGN_QUALITY_OPS.md sections A, A5, A6; QMS #129 R1, #130, #133 R1, R2, #137).  Offline: stand-ins
 for the approved segments.py and g10_bound.py, a session directory with the three hours of chunks, and a fake memory
 reading (no systemd scope).
 
@@ -25,23 +25,34 @@ FAST = lambda cmd, name, max_s, mem, on_stop: U.run_watched(cmd, name, max_s, me
 
 @pytest.fixture(autouse=True)
 def links(monkeypatch):
-    """The box makes the view of symlinks; Windows needs a privilege for them, so the workstation tests copy."""
+    """The box makes the view of symlinks; Windows needs a privilege for them, so the workstation tests copy.  The
+    free-disk reading is fixed, so no test depends on the host's disk."""
     if sys.platform == "win32":
         import shutil
         monkeypatch.setattr(U.os, "symlink", lambda src, dst: shutil.copyfile(src, dst))
+    monkeypatch.setattr(U, "free_bytes", lambda p: 10 ** 12)
 
 
 class Mem:
-    def __init__(self, available=4000, need=1000, pressure=None):
+    """seg_refusals: how many segments admissions (cap SEG_CAP_MIB) are refused; `waiting` is set by the first refusal,
+    and pressure_when_waiting is then reported (deterministic, unlike counting pressure calls)."""
+    def __init__(self, available=4000, need=1000, pressure=None, seg_refusals=0, pressure_when_waiting=None):
         self.a, self.n, self.p = available, need, pressure
+        self.seg_refusals, self.pw, self.waiting = seg_refusals, pressure_when_waiting, False
 
     def need(self, cap):
+        if cap == U.SEG_CAP_MIB and self.seg_refusals:
+            self.seg_refusals -= 1
+            self.waiting = True
+            return {"available_mib": 100, "need_mib": 900, "stage_cap_mib": cap}
         return {"available_mib": self.a, "need_mib": self.n, "stage_cap_mib": cap}
 
     def available(self):
         return self.a
 
     def pressure(self):
+        if self.waiting and self.pw:
+            return self.pw
         return self.p() if callable(self.p) else self.p
 
     def check(self):
@@ -65,6 +76,11 @@ Path(str(out) + ".json").write_text(json.dumps(res))
 G10 = '''import json, sys
 from pathlib import Path
 cfg = json.loads(Path(__file__).with_name("stub.json").read_text())
+with open(Path(__file__).with_name("g10_runs"), "a") as fh:
+    fh.write("x")
+if cfg.get("touch"):
+    with open(cfg["touch"], "ab") as fh:
+        fh.write(b"changed")
 if cfg.get("g10_fail"):
     sys.exit(1)
 Path(sys.argv[3]).write_text(json.dumps({"binding": {}, "evidence": {"mismatches": []}}))
@@ -72,7 +88,7 @@ Path(sys.argv[3]).write_text(json.dumps({"binding": {}, "evidence": {"mismatches
 
 
 def world(tmp_path, hours=("2026101513", "2026101514", "2026101515"), windows=None, crash=False, status="OK",
-          part=False, g10_fail=False):
+          part=False, g10_fail=False, touch=False):
     sd = tmp_path / "raw" / f"session_{SID}"
     sd.mkdir(parents=True)
     for h in hours:
@@ -88,15 +104,16 @@ def world(tmp_path, hours=("2026101513", "2026101514", "2026101515"), windows=No
         windows = [{"window_ts": w, "inside_view": True, "legs": [{"leg": "UP", "valid_unqualified_ns": 1}],
                     "unqualified_reasons": ["no G10 evidence"]} for w in range(H0 - 900, H0 + 4500, 900)]
     (tmp_path / "stub.json").write_text(json.dumps({"windows": windows, "crash": crash, "status": status,
-                                                    "g10_fail": g10_fail}))
+                                                    "g10_fail": g10_fail,
+                                                    "touch": str(sd / f"pm_{SID}_{H}_001.jsonl.gz") if touch else None}))
     return sd
 
 
-def run(tmp_path, now=NOW, mem=None, g10=False, **kw):
+def run(tmp_path, now=NOW, mem=None, g10=False, clock=None, alive=lambda n: False, **kw):
     sd = world(tmp_path, **kw)
     st = U.unit(sd, H, tmp_path / "out", "PKG", str(tmp_path / "segments_stub.py"), str(tmp_path / "reg.json"),
-                now=now, clock=lambda: NOW, mem=mem or Mem(), launcher=NO_SCOPE, runner=FAST,
-                g10_py=str(tmp_path / "g10_stub.py") if g10 else None)
+                now=now, clock=clock or (lambda: NOW), mem=mem or Mem(), launcher=NO_SCOPE, runner=FAST,
+                g10_py=str(tmp_path / "g10_stub.py") if g10 else None, alive=alive, sleep=lambda s: None)
     p = tmp_path / "out" / f"session_{SID}" / f"segments_{SID}_{H}.json"
     return st, (json.loads(p.read_text()) if p.exists() else None)
 
@@ -287,3 +304,108 @@ def test_every_window_carries_the_g10_status(tmp_path):
     assert all("g10" in w for w in r["windows"]) and r["windows"][0]["g10"] == "G10 not configured"
     st, r = run(tmp_path / "g", g10=True, crash=True)
     assert {w["g10"] for w in r["windows"]} == {"evidence used"}
+
+
+# ---------------------------------------------------------------- QMS #137: wait, logging, sweep
+def decisions(base):
+    p = base / "out" / "decisions.jsonl"
+    return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+
+
+def g10_runs(base):
+    p = base / "g10_runs"
+    return len(p.read_text()) if p.exists() else 0
+
+
+def test_a_refusal_after_g10_waits_and_keeps_the_evidence(tmp_path):
+    st, r = run(tmp_path, g10=True, mem=Mem(seg_refusals=3))
+    assert st == "validated" and r["g10"]["status"] == "evidence used" and g10_runs(tmp_path) == 1
+    assert r["segments"]["view"]["g10_evidence"].endswith("g10.json")                 # the same run's evidence
+    d = {x["stage"] + ":" + x["outcome"]: x for x in decisions(tmp_path)}
+    assert "admission_segments:waiting" in d and d["admission_segments:admitted_after_wait"]["waited_s"] == 3 * U.WAIT_POLL_S
+    assert d["g10:evidence"]["wall_s"] >= 0 and d["result:validated"]["attempt"] == d["g10:evidence"]["attempt"]
+
+
+def test_the_wait_is_bounded_and_then_defers_without_a_result(tmp_path):
+    st, r = run(tmp_path, g10=True, mem=Mem(seg_refusals=float("inf")))
+    assert st == "deferred" and r is None and not (tmp_path / "out" / "G10_OFF").exists()
+    last = decisions(tmp_path)[-1]
+    assert last["stage"] == "admission_segments" and last["outcome"] == "deferred"
+    assert last["waited_s"] == U.WAIT_MAX_S and last["g10_discarded"] is True and last["admission"]["need_mib"] == 900
+    st, r = run(tmp_path / "late", g10=True, mem=Mem(seg_refusals=float("inf")), now=H0 + 3600 + U.LAST_CHANCE_S + 60)
+    assert st == "unvalidated" and {w["reason"] for w in r["windows"]} == {"memory not admitted before the chunks age out"}
+
+
+def test_without_evidence_a_refusal_defers_at_once(tmp_path):
+    st, r = run(tmp_path, g10=True, g10_fail=True, mem=Mem(seg_refusals=float("inf")))
+    assert st == "deferred" and decisions(tmp_path)[-1]["waited_s"] == 0                # nothing kept: no wait
+
+
+def test_pressure_or_the_cutoff_during_the_wait_ends_it(tmp_path):
+    st, r = run(tmp_path / "p", g10=True, mem=Mem(seg_refusals=float("inf"),
+                                                 pressure_when_waiting="recorder memory pressure some avg10 8.0 % >= 5.0 %"))
+    assert st == "deferred" and r is None and (tmp_path / "p" / "out" / "G10_OFF").exists()
+    last = decisions(tmp_path / "p")[-1]
+    assert last["stage"] == "wait" and last["fallback"] == "G10_OFF written" and last["waited_s"] == U.WAIT_POLL_S
+    m = Mem(seg_refusals=float("inf"))
+    late = calendar.timegm((2026, 10, 15, 23, 50, 0))
+    st, r = run(tmp_path / "c", g10=True, mem=m, clock=lambda: late if m.waiting else NOW)
+    assert st == "deferred" and r is None and decisions(tmp_path / "c")[-1]["stage"] == "wait"
+    assert not (tmp_path / "c" / "out" / "G10_OFF").exists()                           # a cutoff is no fallback
+
+
+def test_changed_inputs_discard_the_evidence(tmp_path):
+    st, r = run(tmp_path, g10=True, touch=True)
+    last = decisions(tmp_path)[-1]
+    assert st == "deferred" and r is None and last["stage"] == "inputs" and last["g10_discarded"] is True
+    assert last["changed"] == [f"pm_{SID}_{H}_001.jsonl.gz"]
+    assert not list((tmp_path / "out").glob(f"session_{SID}/*.g10.json"))
+
+
+def test_a_lingering_g10_scope_blocks_the_segments_stage(tmp_path, monkeypatch):
+    monkeypatch.setattr(U, "SCOPE_GONE_S", 0)
+    st, r = run(tmp_path, g10=True, alive=lambda n: n.startswith("rv4-g10-"))
+    assert st == "deferred_scope_alive" and r is None and decisions(tmp_path)[-1]["stage"] == "g10_scope"
+
+
+def test_low_disk_defers_before_any_stage(tmp_path, monkeypatch):
+    monkeypatch.setattr(U, "free_bytes", lambda p: 10 ** 9)
+    st, r = run(tmp_path, g10=True)
+    assert st == "deferred" and r is None and g10_runs(tmp_path) == 0 and decisions(tmp_path)[-1]["stage"] == "disk"
+
+
+def test_decisions_name_the_competing_scopes_and_the_log_is_bounded(tmp_path, monkeypatch):
+    (tmp_path / "meminfo").write_text("MemAvailable: 1024000 kB\n")
+    cg = tmp_path / "cg"
+    for d, mx, cur in (("recorder_v4.service", 552599552, 500 * 2 ** 20), ("run-r1.scope", 300 * 2 ** 20, 20 * 2 ** 20),
+                       ("run-r2.scope", 250 * 2 ** 20, 250 * 2 ** 20)):
+        (cg / d).mkdir(parents=True)
+        (cg / d / "memory.max").write_text(f"{mx}\n")
+        (cg / d / "memory.current").write_text(f"{cur}\n")
+    n = U.Memory(tmp_path / "meminfo", cg).need(400)
+    assert n["running_scopes"] == [{"scope": "run-r1.scope", "headroom_mib": 280}] and n["running_scopes_headroom_mib"] == 280
+    monkeypatch.setattr(U, "LOG_MAX_B", 300)
+    for i in range(40):
+        U.note(tmp_path / "o", {"stage": "x", "i": i, "pad": "y" * 40})
+    files = sorted(p.name for p in (tmp_path / "o").iterdir())
+    assert files == ["decisions.1.jsonl", "decisions.jsonl"]
+    assert all(p.stat().st_size < 300 + 200 for p in (tmp_path / "o").iterdir())         # one rotation, bounded
+    U.note(tmp_path / "nofile" / "x\0bad", {"stage": "y"})                              # a failing log is ignored
+
+
+def test_the_sweep_records_hours_that_left_the_window(tmp_path):
+    sd = world(tmp_path)                                                              # hours 13, 14, 15
+    out = tmp_path / "out"
+    p14 = out / f"session_{SID}" / f"segments_{SID}_2026101514.json"
+    p14.parent.mkdir(parents=True)
+    p14.write_text('{"status": "validated"}')
+    end15 = calendar.timegm(time.strptime("2026101515", "%Y%m%d%H")) + 3600
+    assert U.sweep(sd.parent, out, now=end15 + U.LOOKBACK_S - 60) == [f"session_{SID} 2026101513"]
+    done = U.sweep(sd.parent, out, now=end15 + U.LOOKBACK_S + 60)
+    assert done == [f"session_{SID} 2026101515"] and json.loads(p14.read_text()) == {"status": "validated"}
+    r = json.loads((out / f"session_{SID}" / f"segments_{SID}_2026101515.json").read_text())
+    assert r["status"] == "unvalidated" and len(r["windows"]) == 4
+    assert {w["reason"] for w in r["windows"]} == {"not validated within the validation window (backlog or repeated deferral)"}
+    assert {w["g10"] for w in r["windows"]} == {"not run (aged out)"}
+    assert U.sweep(sd.parent, out, now=end15 + U.LOOKBACK_S + 60) == []                # written once
+    assert [x["stage"] for x in decisions(tmp_path)] == ["sweep", "sweep"]

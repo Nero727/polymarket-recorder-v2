@@ -41,7 +41,22 @@ the named scope (unique per launch) is killed and confirmed empty -- if it canno
 segments_hourly.sh starts no heavy work while a stage scope still runs.  Evidence is archived only with a completed
 result; every window carries the unit's G10 status.
 
+QMS #137 (validation throughput): every decision of a unit (not ready, deferred, waiting, admitted, stopped, written)
+is appended as one JSON line to OUT_DIR/decisions.jsonl with the session, hour, attempt, stage, reason, the admission
+components incl. the competing capped scopes, the pressure reading and the stage wall times (P3, R5; bounded: one
+rotation at LOG_MAX_B).  After a completed G10 stage the unit first confirms that stage's scope is gone; when the
+segments admission then fails, it waits (P2a, R3) up to WAIT_MAX_S, polling every WAIT_POLL_S, never with a stage
+running: every poll re-checks pressure and telemetry (a reason persists the fallback and defers, as before every
+launch) and the launch cutoff, and the admission is recomputed.  Before segments.py starts, the view's source files
+(size and mtime of every symlink target and the session manifest) must equal those taken when the view was built, and
+>= DISK_MIN_B must be free; otherwise the unit defers and the evidence is discarded (logged as g10_discarded).  The
+wait applies only when this run holds evidence; without it a refusal defers at once, as before.
+`segments_unit.py sweep RAW_NS_DIR OUT_DIR` (R4): every session-hour still on the box whose end lies more than
+LOOKBACK_S in the past and that has no result is written once as `unvalidated` ("not validated within the validation
+window"), because segments_hourly.sh never tries it again.
+
 Usage: segments_unit.py RAW_NS_DIR YYYYMMDDHH OUT_DIR PACKAGE_DIR SEGMENTS_PY [--registry FILE] [--g10 G10_BOUND_PY]
+       segments_unit.py sweep RAW_NS_DIR OUT_DIR
 Exit 0 = written or present for every session, 3 = not ready or deferred, 4 = a stopped stage not confirmed gone,
 1 = error.
 """
@@ -71,6 +86,11 @@ PSI_LIMIT = 5.0                                     # the recorder's memory PSI 
 OLD_HOUR_S = 18 * 3600                              # after this, an hour runs without G10 rather than wait longer
 LAST_CHANCE_S = 19.5 * 3600                         # after this, an hour never admitted is recorded as unvalidated
 MAINT_END_HOUR = 3                                  # 00:00-02:59 UTC: the nightly sync, seals, stage 3 (QMS #130 Q130-2)
+LOOKBACK_S = 20 * 3600                              # segments_hourly.sh tries hours that ended up to 20 h ago (#137 R4)
+WAIT_MAX_S, WAIT_POLL_S = 600, 15                   # after G10: wait at most 10 min for the segments admission (#137 R3)
+SCOPE_GONE_S = 30                                   # a finished stage's scope must be empty before the next (#137 R1)
+DISK_MIN_B = 6_500_000_000                          # free disk before every stage launch, as segments_hourly.sh (R1)
+LOG_MAX_B = 5_000_000                               # decisions.jsonl is rotated once at this size (#137 R5: bounded)
 CG = Path("/sys/fs/cgroup/system.slice")
 
 
@@ -132,11 +152,13 @@ class Memory:
         rec = self.headroom(self.cg / "recorder_v4.service", True)
         aux_d = self.cg / "recorder_v4_aux.service"
         aux = self.headroom(aux_d, True) if aux_d.is_dir() else 0          # a stopped aux unit cannot grow
-        scopes = sum(self.headroom(d, False) for d in self.cg.glob("*.scope"))
+        listed = [(d.name, self.headroom(d, False)) for d in sorted(self.cg.glob("*.scope"))]
+        scopes = sum(x for _, x in listed)
         need = cap_mib + rec + aux + scopes + HOST_RESERVE_MIB
         return {"available_mib": self.available(), "need_mib": need, "stage_cap_mib": cap_mib,
                 "recorder_headroom_mib": rec, "aux_headroom_mib": aux, "aux_running": aux_d.is_dir(),
-                "running_scopes_headroom_mib": scopes, "host_reserve_mib": HOST_RESERVE_MIB}
+                "running_scopes_headroom_mib": scopes, "host_reserve_mib": HOST_RESERVE_MIB,
+                "running_scopes": [{"scope": n, "headroom_mib": x} for n, x in listed if x]}   # #137 R5: who competes
 
     def pressure(self) -> Optional[str]:
         a = self.available()
@@ -291,11 +313,45 @@ def off(flag: Path, why: str, hour: str) -> None:
     flag.write_text(json.dumps({"at": time.time(), "hour": hour, "reason": why}))
 
 
+def free_bytes(p: Path) -> int:
+    return shutil.disk_usage(str(p)).free
+
+
+def note(out_dir: Path, rec: dict) -> None:
+    """One decision record appended to OUT_DIR/decisions.jsonl (QMS #137 P3, R5), rotated once at LOG_MAX_B (the
+    previous decisions.1.jsonl is replaced, so at most two files).  A failure to log never changes a decision."""
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        p = out_dir / "decisions.jsonl"
+        if p.exists() and p.stat().st_size > LOG_MAX_B:
+            os.replace(p, out_dir / "decisions.1.jsonl")
+        line = json.dumps({"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **rec}, default=str)
+        with open(p, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def fingerprint(sd: Path, names: list) -> dict:
+    """Size and mtime (ns) of each source file of the view -- the symlink targets -- or None when it is gone (QMS #137
+    R3: symlinks do not make a view immutable, so the sources are compared again before the evidence is used)."""
+    out = {}
+    for n in names:
+        try:
+            st = os.stat(sd / n)
+            out[n] = [st.st_size, st.st_mtime_ns]
+        except OSError:
+            out[n] = None
+    return out
+
+
 def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, registry: Optional[str],
          now: Optional[float] = None, clock: Optional[callable] = None, g10_py: Optional[str] = None,
-         mem: Optional[Memory] = None, launcher=scope_cmd, runner=run_watched) -> str:
+         mem: Optional[Memory] = None, launcher=scope_cmd, runner=run_watched, alive=scope_alive,
+         sleep=time.sleep) -> str:
     """launcher(name, cap_mib, max_s) gives the capped scope put before each stage (systemd in production), so a
-    killed or failed stage still leaves this unit able to record it; runner watches a stage for memory pressure."""
+    killed or failed stage still leaves this unit able to record it; runner watches a stage for memory pressure;
+    alive(name) tells whether a stage's scope still has a process; sleep paces the post-G10 wait (QMS #137)."""
     now = time.time() if now is None else now
     mem = Memory() if mem is None else mem
     clock = time.time if clock is None else clock
@@ -303,9 +359,16 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
     dest = out_dir / sd.name / f"segments_{sid}_{hour}.json"
     if dest.exists():
         return "exists"
+    tag = f"{sid.split('_')[-1]}-{hour}-{uuid.uuid4().hex[:12]}"      # unique per launch (a killed scope may linger)
+    t_unit = time.monotonic()
+
+    def dec(stage: str, outcome: str, **kw) -> None:                  # QMS #137 P3, R5: one record per decision
+        note(out_dir, {"session": sid, "hour": hour, "attempt": tag, "stage": stage, "outcome": outcome,
+                       "unit_wall_s": round(time.monotonic() - t_unit, 1), **kw})
     hb, h, ha = hours_around(hour)
     h0 = calendar.timegm(time.strptime(hour, "%Y%m%d%H"))
     if now < h0 + 2 * 3600 + 120:
+        dec("ready", "not_ready", reason="hour H+1 is not over")
         return "not_ready"
     names = sorted(os.listdir(sd))
     by_hour = {x: [] for x in (hb, h, ha)}
@@ -313,6 +376,7 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
         m = FILE_RE.match(n)
         if m and m.group("hour") in by_hour:
             if m.group("rest").endswith("jsonl.part"):
+                dec("ready", "not_ready", reason=f"open part {n}")
                 return "not_ready"
             by_hour[m.group("hour")].append(n)
     res = {"tool": "segments_unit.py", "tool_sha256": sha256_file(Path(__file__)), "session": sid, "hour": hour,
@@ -356,86 +420,146 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
         res["windows"] = [{"window_ts": w, "status": "unvalidated", "reason": f"context hour missing {missing}"}
                           for w in windows]
         write_once(dest, res)
+        dec("context", "unvalidated", reason=f"context hour missing {missing}")
         return res["status"]
     g10_off = out_dir / "G10_OFF"
     use_g10 = bool(g10_py) and not g10_off.exists()
     res["g10"] = {"enabled": use_g10, "off_reason": (g10_off.read_text()[:300] if g10_off.exists() else None)}
     old = now - (h0 + 3600) > OLD_HOUR_S
     last_chance = now - (h0 + 3600) > LAST_CHANCE_S
+    cutoff = "maintenance window, or the enforced end would pass 00:00 UTC"
     if not launch_allowed(clock(), RUN_MAX_S + (G10_MAX_S if use_g10 else 0)):
+        dec("launch", "deferred", reason=cutoff, need_s=RUN_MAX_S + (G10_MAX_S if use_g10 else 0))
         return "deferred"
+    free = free_bytes(sd)
+    if free < DISK_MIN_B:                                             # #137 R1: disk before every stage
+        dec("disk", "deferred", free_b=free)
+        return "deferred"
+
     def stopped(why: str) -> None:                                    # the fallback, persisted first
         off(g10_off, why, hour)
+
+    def halt(stage: str, why: str, **kw) -> str:                      # persist the fallback, then defer
+        try:
+            stopped(why)
+        except Exception:  # noqa: BLE001
+            dec(stage, "deferred_scope_alive", reason=why, fallback="not persisted", **kw)
+            return "deferred_scope_alive"                             # cannot persist the fallback: stop all work
+        dec(stage, "deferred", reason=why, fallback="G10_OFF written", **kw)
+        return "deferred"
     try:
         if use_g10:
             adm = mem.need(max(G10_CAP_MIB, SEG_CAP_MIB))
             res["g10"]["admission"] = adm
             if adm["available_mib"] < adm["need_mib"]:
                 if not old:
+                    dec("admission_g10", "deferred", admission=adm)
                     return "deferred"                                 # retried later (QMS #133 R1)
                 use_g10 = False
                 res["g10"]["status"] = "G10 deferred: memory"
+                dec("admission_g10", "g10_skipped_old_hour", admission=adm)
         why = mem.pressure()
     except TelemetryError as e:                                       # fail closed (QMS #134 Q134-2)
         why = f"telemetry unavailable: {e}"
     if why:                                                           # already under pressure: nothing starts
-        try:
-            stopped(why)
-        except Exception:  # noqa: BLE001
-            return "deferred_scope_alive"                             # cannot persist the fallback: stop all work
-        return "deferred"
+        return halt("pressure", why)
     out_dir.mkdir(parents=True, exist_ok=True)
-    tag = f"{sid.split('_')[-1]}-{hour}-{uuid.uuid4().hex[:12]}"      # unique per launch (a killed scope may linger)
+    seg_s = None
     with tempfile.TemporaryDirectory(prefix="segview_", dir=str(out_dir)) as tmp:
         view = Path(tmp) / sd.name
         view.mkdir()
         for x in (hb, h, ha):
             for n in by_hour[x]:
                 os.symlink(sd / n, view / n)
+        sources = [n for x in (hb, h, ha) for n in by_hour[x]]
         if (sd / "session_manifest.json").exists():
             os.symlink(sd / "session_manifest.json", view / "session_manifest.json")
+            sources.append("session_manifest.json")
+        fp = fingerprint(sd, sources)                                 # #137 R3: compared before the evidence is used
         evidence = Path(tmp) / "g10.json"                        # this run's own file: never stale evidence
         if use_g10:
             name = f"rv4-g10-{tag}"
+            t0 = time.monotonic()
             rc, err, why, gone = runner(launcher(name, G10_CAP_MIB, G10_MAX_S) +
                                         [sys.executable, "-I", g10_py, package, str(view), str(evidence)],
                                         name, G10_MAX_S, mem, stopped)
+            g10_s = round(time.monotonic() - t0, 1)
             if why:
+                dec("g10", "deferred" if gone else "deferred_scope_alive", reason=why, wall_s=g10_s)
                 return "deferred" if gone else "deferred_scope_alive"
             if rc == 0 and evidence.is_file():
                 res["g10"]["status"] = "evidence used"
             else:
                 res["g10"].update(status=f"G10 run failed: {rc}", error=err[-300:])
                 evidence.unlink(missing_ok=True)
+            dec("g10", "evidence" if evidence.is_file() else f"failed {rc}", wall_s=g10_s)
+            t_gone = time.monotonic() + SCOPE_GONE_S                  # #137 R1: the stage's scope must be empty
+            while alive(name):
+                if time.monotonic() > t_gone:
+                    dec("g10_scope", "deferred_scope_alive", reason="the finished G10 stage's scope still has a process",
+                        g10_discarded=evidence.is_file())
+                    return "deferred_scope_alive"
+                sleep(0.5)
         elif g10_py and "status" not in res["g10"]:
             res["g10"]["status"] = "G10 off (fallback C)" if g10_off.exists() else "G10 not run"
-        try:
-            adm = mem.need(SEG_CAP_MIB)
-        except TelemetryError as e:
+        kept = evidence.is_file()
+        polls = 0
+        while True:                                                   # #137 P2a: a bounded wait keeps the evidence
             try:
-                stopped(f"telemetry unavailable: {e}")
-            except Exception:  # noqa: BLE001
-                return "deferred_scope_alive"
-            return "deferred"
-        res["admission"] = adm
-        if adm["available_mib"] < adm["need_mib"]:                   # every hour, also without G10 (Q134-1)
-            if not last_chance:
+                adm = mem.need(SEG_CAP_MIB)
+            except TelemetryError as e:
+                return halt("admission_segments", f"telemetry unavailable: {e}", g10_discarded=kept)
+            res["admission"] = adm
+            if adm["available_mib"] >= adm["need_mib"]:               # every hour, also without G10 (Q134-1)
+                if polls:
+                    dec("admission_segments", "admitted_after_wait", waited_s=polls * WAIT_POLL_S, admission=adm)
+                break
+            if not kept or polls * WAIT_POLL_S >= WAIT_MAX_S:          # nothing to keep, or the wait is over
+                if not last_chance:
+                    dec("admission_segments", "deferred", admission=adm, waited_s=polls * WAIT_POLL_S,
+                        g10_discarded=kept)
+                    return "deferred"
+                res["status"] = "unvalidated"
+                res["windows"] = [{"window_ts": w, "status": "unvalidated",
+                                   "reason": "memory not admitted before the chunks age out"} for w in windows]
+                write_once(dest, res)
+                dec("admission_segments", "unvalidated", admission=adm, waited_s=polls * WAIT_POLL_S,
+                    reason="memory not admitted before the chunks age out")
+                return res["status"]
+            if not polls:
+                dec("admission_segments", "waiting", admission=adm, wait_max_s=WAIT_MAX_S)
+            sleep(WAIT_POLL_S)                                        # no stage runs while waiting
+            polls += 1
+            why = mem.check()
+            if why:                                                   # unsafe telemetry or pressure: stop waiting
+                return halt("wait", why, waited_s=polls * WAIT_POLL_S, g10_discarded=True)
+            if not launch_allowed(clock(), RUN_MAX_S):
+                dec("wait", "deferred", reason=cutoff, waited_s=polls * WAIT_POLL_S, g10_discarded=True)
                 return "deferred"
-            res["status"] = "unvalidated"
-            res["windows"] = [{"window_ts": w, "status": "unvalidated",
-                               "reason": "memory not admitted before the chunks age out"} for w in windows]
-            write_once(dest, res)
-            return res["status"]
+        now_fp = fingerprint(sd, sources)
+        if now_fp != fp:                                              # #137 R3: the view's sources changed
+            dec("inputs", "deferred", reason="the view's source files changed",
+                changed=[n for n in sources if now_fp.get(n) != fp.get(n)][:10], g10_discarded=kept)
+            return "deferred"
+        free = free_bytes(sd)
+        if free < DISK_MIN_B:
+            dec("disk", "deferred", free_b=free, g10_discarded=kept)
+            return "deferred"
         if not launch_allowed(clock(), RUN_MAX_S):          # immediately before this launch (#130r1 N1)
+            dec("launch_segments", "deferred", reason=cutoff, g10_discarded=kept)
             return "deferred"
         out_prefix = Path(tmp) / "out"
         name = f"rv4-seg-{tag}"
         cmd = launcher(name, SEG_CAP_MIB, RUN_MAX_S) + [sys.executable, "-I", segments_py, package, str(view),
                                                          registry or "", str(out_prefix)]
-        if evidence.is_file():
+        if kept:
             cmd += ["--g10-evidence", str(evidence)]
+        t0 = time.monotonic()
         rc, err, why, gone = runner(cmd, name, RUN_MAX_S, mem, stopped)   # pressure rechecked just before launch
+        seg_s = round(time.monotonic() - t0, 1)
         if why:
+            dec("segments", "deferred" if gone else "deferred_scope_alive", reason=why, wall_s=seg_s,
+                g10_discarded=kept)
             return "deferred" if gone else "deferred_scope_alive"
         seg = None
         try:
@@ -449,8 +573,9 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
             res["windows"] = [{"window_ts": w, "status": "unvalidated", "reason": "run failed",
                                "g10": res["g10"].get("status")} for w in windows]
             write_once(dest, res)
+            dec("result", "unvalidated", reason="run failed", segments_exit=rc, wall_s=seg_s)
             return res["status"]
-        if evidence.is_file():                                       # archived only with a completed result
+        if kept:                                                     # archived only with a completed result
             target = out_dir / sd.name / f"segments_{sid}_{hour}.g10.json"
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(evidence, target)
@@ -477,11 +602,46 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
             res["segments_file"] = {"file": target.name, "sha256": sha256_file(target)}
     res["status"] = "validated" if all(w["status"] == "validated" for w in res["windows"]) else "partly_unvalidated"
     write_once(dest, res)
+    dec("result", res["status"], wall_s=seg_s, g10=res["g10"].get("status"))
     return res["status"]
+
+
+def sweep(raw_ns_dir: Path, out_dir: Path, now: Optional[float] = None) -> list:
+    """QMS #137 R4: every session-hour whose chunks are still in RAW_NS_DIR, that ended more than LOOKBACK_S ago and has
+    no result, is written once as `unvalidated` -- segments_hourly.sh never tries it again, so it is never left
+    without a record.  Runs under the heavy lock (no unit runs meanwhile).  Returns "<session dir> <hour>" per record."""
+    now = time.time() if now is None else now
+    done = []
+    for sd in sorted(Path(raw_ns_dir).glob("session_*")):
+        if not sd.is_dir():
+            continue
+        sid = sd.name[len("session_"):]
+        for hour in sorted({m.group("hour") for m in map(FILE_RE.match, os.listdir(sd)) if m}):
+            h0 = calendar.timegm(time.strptime(hour, "%Y%m%d%H"))
+            dest = out_dir / sd.name / f"segments_{sid}_{hour}.json"
+            if h0 + 3600 > now - LOOKBACK_S or dest.exists():
+                continue
+            why = "not validated within the validation window (backlog or repeated deferral)"
+            write_once(dest, {"tool": "segments_unit.py", "tool_sha256": sha256_file(Path(__file__)), "session": sid,
+                              "hour": hour, "made_at": now, "status": "unvalidated",
+                              "g10": {"enabled": None, "status": "not run (aged out)"},
+                              "windows": [{"window_ts": h0 + k * 900, "status": "unvalidated", "reason": why}
+                                          for k in range(4)]})
+            note(out_dir, {"session": sid, "hour": hour, "stage": "sweep", "outcome": "unvalidated", "reason": why})
+            done.append(f"{sd.name} {hour}")
+    return done
 
 
 if __name__ == "__main__":
     import argparse
+    if len(sys.argv) == 4 and sys.argv[1] == "sweep":                # segments_unit.py sweep RAW_NS_DIR OUT_DIR
+        try:
+            for x in sweep(Path(sys.argv[2]), Path(sys.argv[3])):
+                print(f"aged out {x}")
+        except Exception as e:  # noqa: BLE001
+            print(f"sweep: ERROR {type(e).__name__}: {e}")
+            sys.exit(1)
+        sys.exit(0)
     ap = argparse.ArgumentParser()
     ap.add_argument("raw_ns_dir")
     ap.add_argument("hour")

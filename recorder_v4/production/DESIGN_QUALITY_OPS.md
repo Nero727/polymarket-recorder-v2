@@ -136,3 +136,42 @@ the operator chose to try G10 hourly on the t3.small behind a memory admission c
   immediately before every launch; on a stop the fallback is written first, the named scope (uuid-unique) is killed
   and confirmed empty, else exit 4 and segments_hourly.sh starts no heavy work while a stage scope still runs; the G10
   evidence is archived only with a completed result; every window carries the unit's G10 status.
+
+## A6. Validation worker (QMS #137; operator 2026-10-18)
+Context: with G10, one unit (G10 then segments) takes 29-31 min at half a core.  The hourly runner started units only
+in its first 25 min, so it did about one data hour per clock hour and the lag grew ~3 h/day.  Four of six runs on the
+morning of 2026-10-18 completed G10 and were then refused before segments, so their evidence was discarded.  In all four,
+G10 ended while the :07 timing job's capped scope was running; the deferral reason was not logged.  #137 approved
+P3 -> P2a -> P1 with conditions R1-R5.  Built:
+- **P3 / R5 (decision log):** every unit decision is one line in `segments/decisions.jsonl`: UTC time, session,
+  hour, attempt id, stage, outcome, reason, admission components incl. each competing capped scope with headroom,
+  the fallback state, wait seconds, stage wall times and `g10_discarded`.  It rotates once at 5 MB.
+  segments_hourly.log rotates once at 20 MB.
+- **P2a / R3 (bounded wait):** after a completed G10 stage the unit confirms that stage's scope is empty (30 s, else
+  exit 4).  If the segments admission is refused while this run holds evidence, it waits up to 10 min, polling every
+  15 s with no stage running.  Every poll re-checks pressure and telemetry (a reason persists G10_OFF and defers, as
+  before any launch) and the launch cutoff, and the admission is recomputed.  Before segments.py starts, the view's
+  source files (size and mtime of every symlink target and of the session manifest) must equal those taken when the
+  view was built, and >= 6.5 GB must be free; otherwise the unit defers and the evidence is discarded.  Without
+  evidence a refusal defers at once, as before.  The approved 18 h / 19.5 h branches are unchanged; they apply on
+  memory refusal only.
+- **P1 / R1, R2, R4 (worker):** cron every 10 min.  A run yields at once if a restore is waiting, takes the heavy lock
+  with -n, and starts new units only while it is younger than 40 min, at most 3 per run; then it releases the lock.
+  - Before every unit it re-checks: no waiting restore, >= 6.5 GB free, a successful scope query with no
+    rv4-g10/rv4-seg scope.  It then recomputes the oldest pending hour.
+  - A deferred, not-ready or failed hour backs off for 20 min; two consecutive deferrals, exit 4 or an error end the
+    batch.
+  - Restore handoff: restore_test.sh writes `.heavy.want` (its PID) while it waits up to 2 h for the lock and removes
+    only its own flag; a flag older than 3 h is ignored.  The worker starts nothing while the flag is fresh.  At most
+    the running unit remains (enforced limits 1800 + 30 + 600 + 2400 s) plus the upload (bounded to 600 s): ~92 min
+    of the restore's 2 h.
+  - Session-hours that left the 20 h window without a result get an explicit `unvalidated` record via
+    `segments_unit.py sweep`, under the lock.
+  - Uploads only when something new was written, or after a failed upload.
+  - Views of a killed unit older than 3 h are removed under the lock; backoff marks older than a day are deleted.
+- **Not built:** P2b (evidence kept across runs), P4 (scheduling coordination with the light jobs), P5 (CPUQuota 100 %,
+  fewer replays) and a shared admission budget for all quality jobs.  They wait until the decision log shows whether
+  they are needed.
+- **CPU (#137 correction):** during catch-up about two units per clock hour run, i.e. ~0.5 vCPU for validation alone,
+  above the t3.small's 0.4 vCPU host baseline (Unlimited credits).  At steady state it is one unit per data hour, the
+  same as before.
