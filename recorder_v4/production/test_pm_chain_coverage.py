@@ -74,3 +74,19 @@ def test_not_final_before_the_last_hour_is_enqueued_and_an_early_label_is_supers
     assert len(v2["supersedes"]["sha256"]) == 64 and str(sampled(23)) in v2["supersedes"]["reason"]
     assert json.loads((tmp_path / "pm_chain_coverage_20261015.json").read_text()) == old       # never changed
     assert V.write(str(tmp_path), "20261015") == "exists"
+
+
+def test_catchup_labels_and_supersedes_every_day_since_the_start(tmp_path, monkeypatch):
+    for h in range(24):
+        result(tmp_path, sampled(h))
+    (tmp_path / "state.json").write_text(json.dumps({"next_hour": D0 + 2 * 86400, "pending": {}}))
+    old = {"day": "20261015", "windows": [{"window_ts": sampled(23), "sampled": True, "checked": False,
+                                           "reason": "no result"}]}
+    (tmp_path / "pm_chain_coverage_20261015.json").write_text(json.dumps(old))
+    now = D0 + 2 * 86400 + 600
+    got = V.catchup(str(tmp_path), "20261014", now=now)
+    assert got == [("20261014", "written"), ("20261015", "superseded"), ("20261016", "written")]
+    assert V.catchup(str(tmp_path), "20261014", now=now) == []
+    monkeypatch.setattr(V, "CATCHUP_MAX", 0)
+    (tmp_path / "pm_chain_coverage_20261016.json").unlink()
+    assert V.catchup(str(tmp_path), "20261014", now=now)[-1] == ("20261016", "deferred to the next run")

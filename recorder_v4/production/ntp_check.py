@@ -26,7 +26,11 @@ indicator, version, mode, stratum, reference id, root delay, root dispersion and
               reported beside it, never merged.
 Output: OUT_DIR/ntp_<YYYYMMDDHH>.json (UTC hour of the run), written once (temporary file, fsync, hard link).
 
-Usage: ntp_check.py OUT_DIR        Exit 0 = written or present; 1 = error.
+A run that fails writes a failure record instead (status failed, with the error), and ntp_hourly.sh writes one with
+--record-failure HOUR RC when the process did not finish (e.g. killed by its scope).  Hours in which the job did not
+run at all have no file and are counted as missing by readers (report only).
+Usage: ntp_check.py OUT_DIR                              Exit 0 = written or present; 1 = error.
+       ntp_check.py OUT_DIR --record-failure YYYYMMDDHH RC
 """
 from __future__ import annotations
 
@@ -231,6 +235,17 @@ def write_once(p: Path, doc: dict) -> None:
     tmp.unlink()
 
 
+def record_failure(out_dir: Path, hour: str, why: str) -> str:
+    """A failure record for the hour, unless the hour already has a record."""
+    dest = out_dir / f"ntp_{hour}.json"
+    if dest.exists():
+        return "exists"
+    write_once(dest, {"tool": "ntp_check.py", "tool_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                      "design": "DESIGN_RESEARCH_READY.md F2 (QMS #139r2)", "wording": WORDING, "hour": hour,
+                      "result": {"status": "failed", "reasons": [why[:500]]}})
+    return "failed"
+
+
 def run(out_dir: Path, now: Callable = time.time, mono: Callable = time.monotonic_ns, q: Callable = query,
         tracking: Callable = chrony, leap: Callable = leap_problem) -> str:
     t0 = now()
@@ -256,13 +271,17 @@ def run(out_dir: Path, now: Callable = time.time, mono: Callable = time.monotoni
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 5 and sys.argv[2] == "--record-failure":
+        print(f"ntp_check: {record_failure(Path(sys.argv[1]), sys.argv[3], f'the run did not finish (exit {sys.argv[4]})')}")
+        sys.exit(0)
     if len(sys.argv) != 2:
         print(__doc__)
         sys.exit(1)
     try:
         st = run(Path(sys.argv[1]))
     except Exception as e:  # noqa: BLE001
-        print(f"ntp_check: ERROR {type(e).__name__}: {e}")
+        hour = time.strftime("%Y%m%d%H", time.gmtime())
+        print(f"ntp_check: ERROR {type(e).__name__}: {e}; {record_failure(Path(sys.argv[1]), hour, f'{type(e).__name__}: {e}')}")
         sys.exit(1)
     print(f"ntp_check: {st}")
     sys.exit(0)

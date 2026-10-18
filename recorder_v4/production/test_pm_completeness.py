@@ -93,12 +93,34 @@ def test_rolling_lists_days_that_are_not_final(tmp_path):
 def test_indicators_from_validation_results(tmp_path):
     seg = tmp_path / "seg" / "session_1_a"
     seg.mkdir(parents=True)
-    (seg / "segments_1_a_2026101705.json").write_text(json.dumps({"windows": [
+    (seg / "segments_1_a_2026101705.json").write_text(json.dumps({"g10": {"status": "evidence used"}, "windows": [
         {"status": "validated", "legs": [{"rebases": 10, "rebases_depth_changed": 1}, {"rebases": 5}]},
         {"status": "unvalidated"}]}))
+    (seg / "segments_1_a_2026101706.json").write_text(json.dumps({"g10": {"status": "evidence used"}, "windows": []}))
+    (seg / "segments_1_a_2026101707.json").write_text("{broken")
     (seg / "segments_1_a_2026101705.g10.json").write_text(json.dumps({"evidence": {"classes": {"pm": {
         "compatible": 1400, "mismatch": 12}}}}))
     i = P.indicators(tmp_path / "seg", "20261017")
     assert i["windows_by_status"] == {"validated": 1, "unvalidated": 1} and i["rebases"] == 15
     assert i["rebases_depth_changed"] == 1 and i["g10_comparable_polls"] == 1412 and i["g10_mismatches"] == 12
+    assert i["hours_with_results"] == 2 and i["hours_expected"] == 24 and i["results_unreadable"] == 1
+    assert i["g10_evidence_expected"] == 2 and i["g10_evidence_read"] == 1 and i["g10_evidence_missing_or_unreadable"] == 1
+    assert "PARTIAL" in i["status"]                                       # missing evidence is never read as zero
     assert P.indicators(None, "20261017")["status"].startswith("not available")
+
+
+def test_catchup_writes_every_final_day_since_the_start_and_resumes(tmp_path, monkeypatch):
+    days = [calendar.timegm((2026, 10, d, 0, 0, 0)) for d in (15, 16, 17)]
+    for d0 in days:
+        for h in range(24):
+            result(tmp_path, sampled(d0, h))
+    state(tmp_path, days[2] + 86400)
+    now = days[2] + 86400 + 3600                                         # 2026-10-18 01:00
+    monkeypatch.setattr(P, "CATCHUP_MAX", 2)
+    first = P.catchup(str(tmp_path), "20261015", now=now)
+    assert first == [("20261015", "written"), ("20261016", "written"), ("20261017", "deferred to the next run")]
+    assert P.catchup(str(tmp_path), "20261015", now=now) == [("20261017", "written")]
+    assert P.catchup(str(tmp_path), "20261015", now=now) == []
+    state(tmp_path, days[2] + 23 * 3600)                                 # an unfinished day is reported, not skipped
+    (tmp_path / "pm_completeness_20261017.json").unlink()
+    assert P.catchup(str(tmp_path), "20261015", now=now) == [("20261017", "pending")]

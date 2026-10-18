@@ -12,10 +12,10 @@ sudo -n systemd-run --quiet --scope -p MemoryMax=250M -p MemorySwapMax=0 -p CPUQ
   sudo -n -u ubuntu nice -n 19 /usr/bin/python3 -I $Q/pm_chain_check.py /srv/rv4prod/raw "$OUT"
 rc=$?
 echo "$(date -u +%FT%TZ) pm_chain exit $rc"
-for d in $(date -u -d '2 days ago' +%Y%m%d) $(date -u -d yesterday +%Y%m%d); do   # QMS #127r1: coverage labels,
-  nice -n 19 /usr/bin/python3 -I $Q/pm_chain_coverage.py "$OUT" $d                  # written once when final (#141:
-  nice -n 19 /usr/bin/python3 -I $Q/pm_completeness.py "$OUT" $d $Q/segments        # every hour enqueued); F1 report
-done
+# coverage labels (QMS #127r1) and F1 reports (QMS #141), each written once when final, for EVERY day since the chain
+# check started (catch-up: no day is skipped after an outage; at most 7 writes per run, the next run resumes)
+nice -n 19 /usr/bin/python3 -I $Q/pm_chain_coverage.py "$OUT" --catchup 20261015
+nice -n 19 /usr/bin/python3 -I $Q/pm_completeness.py "$OUT" --catchup 20261015 $Q/segments
 sudo -n systemd-run --quiet --scope -p MemoryMax=250M -p MemorySwapMax=0 -p CPUQuota=50% -p RuntimeMaxSec=1200 \
   sudo -n -u ubuntu nice -n 19 /usr/bin/python3 -I $Q/chain_recovered.py "$OUT" $Q/chain_recovered   # QMS #129 C
 rclone copy "$OUT" "drive:Recorder v4 quality/pm_chain" --immutable --include "pm_chain_*" --include "pm_completeness_*" -q \

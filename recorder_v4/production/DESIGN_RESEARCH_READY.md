@@ -224,3 +224,14 @@ and the window inside the input's scope.
   - An early label is superseded once, by pm_chain_coverage_<D>_v2.json naming the first label's sha256; the first
     label is never changed.
 - Installer install_f12.sh: the five files, plus the crontab line at :03.
+- **Before the #141 review finished** (the first dispatch stopped at model capacity, unanswered), its in-progress notes
+  named three gaps.  Fixed before re-sending:
+  - F1 and the coverage labels only revisited the last two days.  Both now catch up on every day since 20261015 with
+    no output (`--catchup`, at most 7 writes per run, resumed by the next run); a day that is not final is reported
+    as such.
+  - F2 left no file when a run failed.  An exception now writes a failure record for the hour; ntp_hourly.sh writes
+    one (`--record-failure HOUR RC`) when the process did not finish, e.g. killed by its scope.  Hours in which the
+    job did not run at all are counted as missing by readers.
+  - The book indicators could read missing evidence as zero.  They now report their denominators: hours with results
+    of 24, results unreadable, G10 evidence expected / read / missing; the status is `PARTIAL` unless all are
+    present.

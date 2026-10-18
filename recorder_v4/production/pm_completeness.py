@@ -18,8 +18,12 @@ the day is pending.  Every enqueued sampled window ends with a result (an expire
   indicators   descriptive book-message indicators of the day from the validation results: windows by status,
                rebases and rebases that changed the rebuilt book, G10 comparable and mismatching polls.  Detected loss
                intervals and backup-only messages are not available in this version (stated).
+Catch-up (no day without a report): `pm_completeness.py PM_DIR --catchup SINCE [SEGMENTS_DIR]` visits every day from
+SINCE to yesterday, oldest first, writes each final day that has no report (at most CATCHUP_MAX per call; the next call
+resumes) and reports each day that is still not final.
 Usage: pm_completeness.py PM_DIR YYYYMMDD [SEGMENTS_DIR]
-Exit 0 = written or present; 3 = not final yet; 1 = error.
+       pm_completeness.py PM_DIR --catchup SINCE [SEGMENTS_DIR]
+Exit 0 = written, present or caught up; 3 = not final yet (single day); 1 = error.
 """
 from __future__ import annotations
 
@@ -40,6 +44,7 @@ import pm_chain_check as C  # noqa: E402
 SOURCES = ("main", "backup", "union")
 DECIDED = ("MISSING", "NO_CERTAIN_MISS")
 ALPHA = 0.05
+CATCHUP_MAX = 7
 BINS = (("0", 0, 0), ("1-2", 1, 2), ("3-9", 3, 9), ("10-99", 10, 99), ("100+", 100, None))
 ASSUMPTIONS = [
     "(a) the hash selection behaves like a random sample of the frame; it is fixed in advance and independent of the "
@@ -137,34 +142,44 @@ def stats(rows: list) -> dict:
 
 
 def indicators(seg_dir: Optional[Path], day: str) -> dict:
+    """Descriptive.  Every count comes with its denominator, so missing evidence is never read as zero: the UTC hours
+    of the day with at least one result, the results read and unreadable, and the G10 evidence files expected (results
+    whose G10 status is "evidence used"), read and missing or unreadable."""
     if seg_dir is None or not seg_dir.is_dir():
         return {"status": "not available (no segments directory)"}
     by = {}
     reb = changed = comp = mism = 0
-    files = sorted(glob.glob(str(seg_dir / "session_*" / f"segments_*_{day}??.json")))
+    hours, read, unreadable, g_expected, g_read, g_bad = set(), 0, 0, 0, 0, 0
+    files = sorted(f for f in glob.glob(str(seg_dir / "session_*" / f"segments_*_{day}??.json"))
+                   if not f.endswith(".g10.json"))
     for f in files:
-        if f.endswith(".g10.json"):
-            continue
         try:
             r = json.load(open(f, encoding="utf-8"))
         except (OSError, ValueError):
-            by["unreadable result"] = by.get("unreadable result", 0) + 1
+            unreadable += 1
             continue
+        read += 1
+        hours.add(f[-len("HH.json"):-len(".json")])
         for w in r.get("windows") or []:
             by[w.get("status")] = by.get(w.get("status"), 0) + 1
             for lg in w.get("legs") or []:
                 reb += int(lg.get("rebases") or 0)
                 changed += int(lg.get("rebases_depth_changed") or 0)
-        g = Path(f[:-len(".json")] + ".g10.json")
-        if g.exists():
+        if (r.get("g10") or {}).get("status") == "evidence used":
+            g_expected += 1
+            g = Path(f[:-len(".json")] + ".g10.json")
             try:
                 cls = (json.loads(g.read_text()).get("evidence") or {}).get("classes", {}).get("pm", {})
                 comp += int(cls.get("compatible", 0)) + int(cls.get("mismatch", 0))
                 mism += int(cls.get("mismatch", 0))
+                g_read += 1
             except (OSError, ValueError, AttributeError):
-                pass
-    return {"status": "descriptive", "result_files": len([f for f in files if not f.endswith(".g10.json")]),
-            "windows_by_status": by, "rebases": reb, "rebases_depth_changed": changed,
+                g_bad += 1
+    complete = len(hours) == 24 and not unreadable and not g_bad
+    return {"status": "descriptive, complete" if complete else "descriptive, PARTIAL (see the denominators)",
+            "hours_with_results": len(hours), "hours_expected": 24, "results_read": read,
+            "results_unreadable": unreadable, "windows_by_status": by, "rebases": reb, "rebases_depth_changed": changed,
+            "g10_evidence_expected": g_expected, "g10_evidence_read": g_read, "g10_evidence_missing_or_unreadable": g_bad,
             "g10_comparable_polls": comp, "g10_mismatches": mism,
             "not_available": ["detected loss intervals", "backup-only messages"],
             "note": "views overlap (H-1..H+1), so G10 polls of an hour can also appear in its neighbours' evidence"}
@@ -203,6 +218,27 @@ def report(pm: Path, day: str, seg_dir: Optional[Path] = None) -> Optional[dict]
             "sources": stats(rows), "rolling": rolling, "indicators": indicators(seg_dir, day)}
 
 
+def catchup(pm_dir: str, since: str, seg_dir: Optional[str] = None, now: Optional[float] = None) -> list:
+    """(day, status) for every day from since to yesterday that has no report: written, pending (not final) or
+    deferred (over CATCHUP_MAX this call)."""
+    now = time.time() if now is None else now
+    d = calendar.timegm(time.strptime(since, "%Y%m%d"))
+    last = int(now // 86400) * 86400 - 86400
+    out, n = [], 0
+    while d <= last:
+        day = time.strftime("%Y%m%d", time.gmtime(d))
+        d += 86400
+        if (Path(pm_dir) / f"pm_completeness_{day}.json").exists():
+            continue
+        if n >= CATCHUP_MAX:
+            out.append((day, "deferred to the next run"))
+            continue
+        st = write(pm_dir, day, seg_dir)
+        n += st == "written"
+        out.append((day, st))
+    return out
+
+
 def write(pm_dir: str, day: str, seg_dir: Optional[str] = None) -> str:
     p = Path(pm_dir) / f"pm_completeness_{day}.json"
     if p.exists():
@@ -220,6 +256,14 @@ def write(pm_dir: str, day: str, seg_dir: Optional[str] = None) -> str:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) in (4, 5) and sys.argv[2] == "--catchup":
+        try:
+            for day, st in catchup(sys.argv[1], sys.argv[3], sys.argv[4] if len(sys.argv) == 5 else None):
+                print(f"pm_completeness {day}: {st}")
+        except Exception as e:  # noqa: BLE001
+            print(f"pm_completeness catch-up: ERROR {type(e).__name__}: {e}")
+            sys.exit(1)
+        sys.exit(0)
     if len(sys.argv) not in (3, 4):
         print(__doc__)
         sys.exit(1)

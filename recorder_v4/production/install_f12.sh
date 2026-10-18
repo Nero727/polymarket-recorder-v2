@@ -15,8 +15,8 @@ I=/home/ubuntu/rv4_f12_incoming; Q=/home/ubuntu/rv4_quality; L=/home/ubuntu/rv4p
 FILES="ntp_check.py ntp_hourly.sh pm_completeness.py pm_chain_coverage.py pm_chain_hourly.sh"
 CRON='3 * * * * /home/ubuntu/rv4_quality/ntp_hourly.sh >> /home/ubuntu/rv4_quality/ntp_hourly.log 2>&1'
 pin() { case $1 in
-  ntp_check.py) echo 3c386fe53aa81a30c9ffd6b7420a932e90f75186c91990497036638322cba5f7;; ntp_hourly.sh) echo d9980d09c8135347ac0f01afb89ac9b41b5d5d3adac9d1c12cd96776efbf62dd;; pm_completeness.py) echo 42a9bf75c7417bf5687245d5a1a3ee4460f7325294c7bcf3c0c46613baeb7aa0;;
-  pm_chain_coverage.py) echo f389acaf0a7ed58259119ac6ccb76a3a445f832a30069c8e6282c2a38aecb6df;; pm_chain_hourly.sh) echo eaa4e827007fb58c08d8b7f0274f327772d8e3193a23673bbf6f68dd2d4ccf27;; esac; }
+  ntp_check.py) echo 0af904ca365d78efde9dc75fd4aff2374d6042bccfb666572ca4de806e4ba08f;; ntp_hourly.sh) echo f3455d8ba33c6e8eef4feaac90d5e47e3ebc69193159b3eff3713af32b12f187;; pm_completeness.py) echo 29685758ec69e3fca43dd7fa780ec3b5f340ea582c8b3dd3f6e1e01a4d4e2c40;;
+  pm_chain_coverage.py) echo 2d2dbf314cd6ecbc8c6e9dc84055a2ffd523cb0c76b8832dc8d3ae5b5c65b554;; pm_chain_hourly.sh) echo 41ef6422dbebeab4504b62692c8c2a58a44befb1e70c200d1d70c2710c67adb1;; esac; }
 ts=$(date -u +%Y%m%dT%H%M%SZ)
 if [ -e $L ]; then
   [ -e $L/restored.ok ] && [ ! -e $L/done ] || { echo "STOP: $L exists and is not a restored failed run" >&2; exit 1; }

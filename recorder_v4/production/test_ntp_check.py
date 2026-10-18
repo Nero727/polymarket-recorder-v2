@@ -177,3 +177,10 @@ def test_run_writes_once_with_the_assumptions(tmp_path):
     assert d["result"]["status"] == "consistent" and d["chrony_before"] and d["servers"]
     t["v"] = 1792324800.0
     assert N.run(tmp_path, now=now, mono=mono, q=lambda h: next(it), tracking=chrony_ok, leap=lambda x: None) == "exists"
+
+
+def test_a_failed_run_leaves_a_failure_record(tmp_path):
+    assert N.record_failure(tmp_path, "2026101812", "the run did not finish (exit 137)") == "failed"
+    d = json.loads((tmp_path / "ntp_2026101812.json").read_text())
+    assert d["result"]["status"] == "failed" and "137" in d["result"]["reasons"][0] and d["hour"] == "2026101812"
+    assert N.record_failure(tmp_path, "2026101812", "again") == "exists"           # an existing record is kept

@@ -16,8 +16,10 @@ for good.  A label written that early is superseded ONCE: when the day is final 
 has a result, pm_chain_coverage_<YYYYMMDD>_v2.json is written, naming the sha256 of the label it supersedes.  The first
 label is never changed; a reader takes the v2 file when it exists.
 
-Usage: pm_chain_coverage.py OUT_DIR (YYYYMMDD | --yesterday)
-Exit 0 = written, superseded or already present; 3 = not final yet; 1 = error.
+Catch-up (no day without a label): `pm_chain_coverage.py OUT_DIR --catchup SINCE` visits every day from SINCE to
+yesterday, oldest first (write() for each: written, superseded, pending or exists), at most CATCHUP_MAX writes per call.
+Usage: pm_chain_coverage.py OUT_DIR (YYYYMMDD | --yesterday | --catchup SINCE)
+Exit 0 = written, superseded, already present or caught up; 3 = not final yet (single day); 1 = error.
 """
 from __future__ import annotations
 
@@ -34,6 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pm_chain_check as C  # noqa: E402
 
 SOURCES = ("main", "backup", "union")
+CATCHUP_MAX = 7
 FIELDS = ("outcome", "reasons", "core_groups", "missing_certain_groups", "missing_certain_buckets",
           "notified_undecided_buckets", "boundary_groups", "ws_only")
 NOTE = ("Certain-miss counts are lower bounds within the checked windows only; no rate is stated for unsampled "
@@ -114,7 +117,33 @@ def write(out_dir: str, day: str) -> str:
     return "written"
 
 
+def catchup(out_dir: str, since: str, now: Optional[float] = None) -> list:
+    now = time.time() if now is None else now
+    d = calendar.timegm(time.strptime(since, "%Y%m%d"))
+    last = int(now // 86400) * 86400 - 86400
+    out, n = [], 0
+    while d <= last:
+        day = time.strftime("%Y%m%d", time.gmtime(d))
+        d += 86400
+        if n >= CATCHUP_MAX:
+            out.append((day, "deferred to the next run"))
+            continue
+        st = write(out_dir, day)
+        n += st in ("written", "superseded")
+        if st != "exists":
+            out.append((day, st))
+    return out
+
+
 if __name__ == "__main__":
+    if len(sys.argv) == 4 and sys.argv[2] == "--catchup":
+        try:
+            for day, st in catchup(sys.argv[1], sys.argv[3]):
+                print(f"pm_chain_coverage {day}: {st}")
+        except Exception as e:  # noqa: BLE001
+            print(f"pm_chain_coverage catch-up: ERROR {type(e).__name__}: {e}")
+            sys.exit(1)
+        sys.exit(0)
     if len(sys.argv) != 3:
         print(__doc__)
         sys.exit(1)
