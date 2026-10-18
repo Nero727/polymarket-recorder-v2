@@ -358,118 +358,143 @@ and the window inside the input's scope.
     completeness certificate, not proof that the session was notified of every trade in W;
   - the chain counts must be non-negative integers, not booleans (tested).
 
-## H. Part 3 design (r3, for design review QMS #150; your #147 Q2 c, e and the added items)
-Unchanged: C1-C5, E1-E4 and the r2 uses.  Every new use stays in D_m (the receive monotonic clock, shared by both
-recorders on one boot).  Operator scope: Binance trades are in scope.
+## H. Part 3 design (r3 revision 1, for QMS #150r1; answers #150 R1-R4)
+- Unchanged: C1-C5, E1-E4 and the r2 uses.  Every new use stays in D_m, the receive monotonic clock (the epoch of
+  CLOCK_MONOTONIC is one boot).
+- Binance trades are in scope (operator).
+- Changes from r3 are marked with the finding they answer.
 
-**H1. trades_tape_union: main + backup** (your #147 Q2 c: verified reads, deduplication, provenance, admission,
-completeness checks).
-- Sources for (W, L):
-  - main: the dev session S of the label (PM:<slug>);
-  - backup: every second-namespace session B with pmb chunks overlapping W (PMB:<slug>, the same subscription).
-- Verified backup reads.  Per backup chunk the binding is its SOURCE manifest (gz_sha256, raw_sha256, lines), bound
-  in the label.
-  - The reader takes the local full chunk if its gz_sha256 matches.
-  - Else it rebuilds the chunk from its reference pair and the dev witnesses (pmb_ref.py, the same rebuild stage 3
-    proves nightly) and requires raw_sha256 and lines equal to the source manifest.
-  - Else it raises IntegrityError: the read refuses, nothing is assumed.
-  - The producer (no chunk reads) records per chunk which path is available (full, reference pair, neither).
-    Neither makes the backup input `missing`.
-- Coverage in D_m.  Per (W, L), the main gaps are the intervals of [m0, m1) where no main epoch is open, or inside a
-  main loss bracket (segments.py).  The backup gaps are the intervals with no backup epoch open.
-  - Needed: epoch intervals in m for both namespaces, from an evidence file.  coverage.py already reads every chunk
-    and every open/close/reconnect/error record; it gains, per session and feed, the m of each epoch's open, of its
-    last message and of its close or error (new fields only; its existing outputs unchanged).
-  - The union covers W when (main gaps) intersected with (backup gaps) is empty.  The label records both gap lists
-    and the union's residual gaps.
-  - Stated limit: the backup has no loss detection (no validation of namespace second).  An undetected loss inside an
-    open backup epoch is not seen; the union claim is "at every instant one connection had an open epoch (main also
-    without a detected loss)".
-- Deduplication, a multiset union of identical events.  Identity of an event = its canonical JSON (sorted keys) as
-  received; payloads are byte-identical across the two connections (stage 3: ~99.9 %).
-  - Per identity, count = max(count in main, count in backup) over [m0, m1).  Two genuine trades with identical
-    events stay two, if either connection saw both.
-  - Each yielded event carries its provenance: main, backup or both; its m is the first receipt, its o that
-    receipt's.
-- Admission (C3 states, C4 predicate, recomputed by the reader):
-  - main-side inputs as trades_tape_main, except the epochs part, which is replaced by union coverage;
-  - backup-side inputs: coverage_second of each hour touched with B status ok; the second-namespace day seal complete
-    and on Drive; every backup chunk's binding available;
-  - union coverage passes;
-  - chain check, union outcome: NO_CERTAIN_MISS gives `checked_no_certain_misses_union`; MISSING fails; INCONCLUSIVE
-    or unchecked gives `not_checked`.
-  - trades_tape_main stays unchanged and separate.
+**H1. trades_tape_union: main + backup.**
+- **Sources.**
+  - Main: the dev session S.
+  - Backup: the second-namespace sessions B1..Bk with pmb chunks overlapping the context range (below).
+  - Overlapping backup sessions in m (two at once) make the window `invalid`: the counting rule assumes the backup
+    sessions follow each other in time (#150 R1).
+- **One boot (#150 R2).**
+  - A union is admitted only if S and every Bi lie in the same boot.  Each session's start (its id) must lie after
+    the same boot time and before the next boot.  The boot times come from service_check.jsonl's boot_t records,
+    bound as evidence.
+  - Each session's wall-minus-monotonic offset (from its first and last envelopes) must agree with S's to within
+    1 s.
+  - Otherwise the window is `not_eligible` for the union.
+- **Verified backup reads.**  Per backup chunk the binding is its source manifest (gz_sha256, raw_sha256, lines).
+  - Read the full local chunk if its gz_sha256 matches.
+  - Else rebuild it from its reference pair and the dev witnesses (pmb_ref.py) and require raw_sha256 and lines equal
+    to the source manifest.
+  - Else IntegrityError.
+  - The producer records which path is available per chunk; neither path makes the input `missing`.
+- **Epoch intervals (#150 R2).**  coverage.py gains, per session and feed, every epoch's half-open interval in m:
+  - start: the m of the epoch's `open` record;
+  - end: the m of its `close` or `error` record, whichever comes first.  When there is no terminating record (a
+    crash, or the session's last hour), the end is the m of the epoch's last envelope of any kind: an epoch is never
+    extended past its own evidence;
+  - a reconnect starts a new epoch at its open;
+  - an hour whose coverage is input_incomplete gives no intervals for that hour (its feeds are `unknown`).
+  - The coverage files are evidence keys (C5), with the source manifests they verified.
+- **Coverage.**
+  - main gaps = [m0, m1) minus the main epochs, plus main's loss brackets (segments file);
+  - backup gaps = [m0, m1) minus the backup epochs.
+  - The union covers W only if main gaps intersected with backup gaps is empty.  The label lists both and the
+    residue.
+  - Stated limit: an open backup epoch is availability, not proof of loss-free delivery (namespace second has no
+    loss detection).
+- **Occurrence matching and time assignment (#150 R1).**
+  - An occurrence = one received notification (event index i of envelope o) on one connection, with its receipt m.
+    Its identity = its canonical JSON (sorted keys).
+  - Context: occurrences are read over [m0 - D, m1 + D] with D = 5 s, so copies straddling a boundary are seen
+    together.  The backup sessions are concatenated in time.
+  - Matching, deterministic: per identity, take main's occurrences and the backup's occurrences, each in m order, and
+    pair them greedily in order while |m_main - m_backup| <= DELTA.  DELTA is fixed before the build from the measured
+    main-to-backup delay of byte-identical notifications (stage-3's witness matching), at its p99.9 plus margin, and
+    recorded.  Unpaired occurrences stay single-source.
+  - Each output occurrence (a pair, or a single) is assigned its FIRST receipt m.  Only then is it filtered into W by
+    m0 <= first m < m1.  A pair straddling m1 belongs to W if its first receipt is in W, and to the next window
+    otherwise, never both.
+  - Provenance per output occurrence: main, backup or both, with both receipts.
+  - What this is: the multiset of observed notifications under this matching rule.  It is not a reconstruction of
+    uniquely identified trades: identical payloads do not prove one trade, and two genuine identical trades seen one
+    per connection within DELTA would be merged.
+  - The label and the manifest report, per window, the counts of pairs, main-only and backup-only occurrences, and
+    of "near" pairs (|delta m| > DELTA/2), so the merging risk is visible.
+- **Admission.**
+  - Main-side inputs as trades_tape_main, except that its epochs part is replaced by union coverage.
+  - Backup-side inputs: coverage_second for each touched hour, status ok for each Bi; the second-namespace day seal
+    complete and on Drive; every backup chunk binding available.
+  - The one-boot rule and union coverage pass.
+  - The chain statement as in H3.
 
-**H2. Interval timing evidence** (your #147 gap 4: one conditional NTP bound is not continuous timing evidence).
-- What D_m needs: durations and order come from m, with no wall clock.  The wall clock enters only where a window's
-  UTC boundaries are mapped to [m0, m1).  A clock error e at a boundary moves events within e of it into the
-  neighbouring window.
-- Per window, the label records `boundary_clock` at m0 and at m1:
-  - chrony's own estimate from the per-minute samples of the day's extract (health/chrony_<D>.jsonl):
-    |system time offset| + root delay/2 + root dispersion, from the samples at most 60 s on either side of the
-    boundary.  Missing samples make it `unknown`;
-  - the nearest hourly F2 run (ntp_<H>.json): `consistent` with its bound, or not, as a separate, independent figure;
-  - both are labelled as what they are: chrony's model of its error (conditional on Amazon Time Sync), and F2's
-    conditional consistency.  Neither is a certified UTC bound.
-- Use: a statement on every item (`boundary_clock_ms`), not an admission gate in r3.  A study can require, say,
-  <= 10 ms to treat window membership as exact to 10 ms.  Observed today: chrony ~0.4 ms, F2 bound ~11 ms.
-- Freshness: the chrony extract and the ntp files are evidence keys (C5).  The extract of day D exists from
-  D+1 00:20, so early hours of a day get `unknown` timing until the label is rebuilt.
+**H2. Boundary clock evidence (#150 R3: descriptive, never a certified tolerance).**
+- The wall clock enters D_m only where a window's UTC boundaries are mapped to [m0, m1).  Whether that mapping is
+  valid (no clock step or reversal in the window's span) is decided by the segments gate, as today.
+- boundary_clock is separate, descriptive evidence.  Per boundary (m0, m1):
+  - the chrony samples nearest before and nearest after it, each within 60 s, from health/chrony_<D>.jsonl, with
+    their times kept;
+  - per sample, |system time offset| + root delay/2 + root dispersion; the boundary figure is the larger of the two;
+  - `unknown` when a sample is missing, the leap status is not Normal, or chrony's last offset differs between the
+    two samples by more than the figure (a possible step between samples);
+  - the nearest F2 run within 1 h: its result and bound, as a second figure, with its assumptions.
+- Wording, in the label and the manifest: "conditional estimates of the wall-clock error near the boundary
+  (chrony's own model; F2's conditional consistency).  Not a certified tolerance, and not a validation of the
+  UTC-to-m mapping."
+- A study may SELECT windows by these figures as a stated condition.  Nothing calls membership exact.
 
-**H3. The explicit scientific completeness claim** (your #147 Q2: an explicit claim), written per use into the
-reader's manifest and DESIGN.  Also stated always: only messages Polymarket sent and our connection received can be
-recorded; venue-side non-publication is outside any claim.
+**H3. The explicit scientific completeness claim (#150 R4 on scope; R1 on identity).**  Stated always: only messages
+Polymarket sent and our connections received can be recorded; venue-side non-publication is outside every claim.
 - **book_m, eligible (W, L):**
-  - What it means: every book and price_change message of L's asset that the main connection received inside each
-    admitted segment is yielded once, in received order, each block starting from an anchoring snapshot.
-  - Also: book state never crosses a gap, the hour was cross-checked against REST snapshots (G10 floors met), and
-    detected losses end segments.
-  - Not claimed: messages lost without detection between G10 samples; the book outside admitted segments.
+  - every book and price_change message of L's asset that the main connection received inside each admitted
+    segment, once, in received order, each block from an anchoring snapshot;
+  - book state never crosses a gap;
+  - the hour was cross-checked against REST snapshots (G10 floors met); detected losses end segments.
+  - Not claimed: losses undetected between G10 samples; the book outside admitted segments.
 - **trades_tape_main, eligible (W, L):**
-  - What it means: every last_trade_price notification of L's asset that the main connection received in [m0, m1),
-    with an epoch open throughout and no detected loss.
-  - With `checked_no_certain_misses_main`: no sampled core settlement of the window was certainly missed (a lower
-    bound only).
-  - With `not_checked`: no window-level statement.
-  - Not claimed: notifications Polymarket did not publish.  Certain misses on BOTH connections occur (e.g. 10-17
-    20:00, 93 of 5564).
-- **trades_tape_union:** the same, over the union, with the union statement and H1's backup limit.
-- **binance_trades:** H4's claim.
-- Denominators: always the E1 daily summary (a one-time observation).  Eligibility is never completeness of the
-  whole window across sessions and legs.
+  - the multiset of last_trade_price notifications of L's asset that the main connection received in [m0, m1), with
+    an epoch open throughout and no detected loss.  These are notifications, not uniquely identified trades.
+- **trades_tape_union:** H1's observed-notification multiset under the matching rule, with H1's backup limit.
+- **binance_trades:** H4.
+- **Chain statements (#150 R4).**
+  - checked_no_certain_misses_main / _union mean only this: the chain check of the window found no certain miss
+    among the sampled core settlements of the window's tokens.  The check covers notifications of the namespace
+    (main: every dev session; union: dev and second) over its receive interval [W - 120 s, W + 2700 s].
+  - That scope is recorded with the statement.  It never proves that S, or the admitted backup sessions, received
+    every notification within W.
+  - not_checked means no window-level statement.
+- Denominators: the E1 daily summary, a one-time observation.  Eligibility is never complete-window coverage across
+  sessions and legs.
 
-**H4. binance_trades r3** (your #143 R1 and #147: id contiguity proves internal continuity, not edges or timing).
-- The tape: S's BIN_TRADE trade events received in [m0, m1) (a receive-time tape in D_m; trade time T is carried as
-  received, never used).
-- Evidence, a new hourly tool bin_windows.py.  It runs after the hour's segments result exists, so the mapping
-  [m0, m1) is the validated one.  It reads S's spot chunks of the window's hours, which are verified against their
-  manifests.  Per window it writes:
-  - the trade ids received in [m0, m1): first, last, count, duplicates;
+**H4. binance_trades (Q4 approved in principle; #150 notes).**
+- The tape: S's BIN_TRADE trade events received in [m0, m1), a receive-time tape in D_m; trade time T is carried
+  and never used.
+- Evidence, bin_windows.py, hourly after the hour's segments result exists, so the mapping is the validated one.
+  It reads S's spot chunks of the hours needed, including neighbouring hours for the edge witnesses, each verified
+  against its manifest.  Per window it writes:
+  - the ids received in [m0, m1): first, last, count, duplicates (same id; differing content flagged);
   - whether they are contiguous;
-  - the predecessor (first - 1): received by S, with its m, which must be < m0;
-  - the successor (last + 1): received by S, with its m, which must be >= m1;
-  - the receive-delay figures (t - T, descriptive).
-- Predicate:
-  - the segments gate (mapping), coverage_dev and seal as now;
-  - bin_windows says contiguous, the predecessor received before m0, the successor received at or after m1, and no
-    duplicate id with different content.
-  - Then no trade id between the predecessor and the successor is missing from S's capture, and the window's tape is
-    exactly the ids S received in [m0, m1).
-  - Edge semantics by construction: a trade received after m1 belongs to the next window; T is not used.
-- The reader verifies the same facts from the chunks while it reads.  A mismatch raises IntegrityError.
-- Not claimed: correct time assignment by trade time; bounds on receive delay.  The tape is by receive time.
-- bin_continuity stays as the namespace-level cross-check (descriptive in the label).
+  - the predecessor (first - 1), received by S at m < m0;
+  - the successor (last + 1), received by S at m >= m1;
+  - the delay figures (t - T, descriptive).
+  The file is bound to S, the segments result's sha256 and the chunks' gz_sha256, and is an evidence key (C5).
+- Trade-ID semantics: Binance's trade stream id `t` per symbol (BTCUSDT) is the trade id: one per trade,
+  consecutive, never reused.  The tool checks that the symbol is BTCUSDT and every event is a `trade` event.
+- Predicate, fail closed:
+  - the segments gate, coverage_dev and seal as now;
+  - bin_windows contiguous, with both edge witnesses received in their required ranges, no conflicting duplicate,
+    and at least one trade in W.
+  - A missing witness, an empty window, a missing or unreadable evidence file, or a chunk not verified is
+    `not_eligible` or `unknown` (C3), never eligible.
+- The reader verifies the same facts while it reads; a mismatch raises IntegrityError.
+- Claim: no trade id between the received predecessor and the received successor is missing from S's capture, and
+  the tape is exactly the ids S received in [m0, m1).  Not claimed: trade-time completeness or delay bounds.  This
+  supersedes the trade-time containment of #143 for this receive-time use only.
 
 **H5. Order of work after approval:**
-1. coverage.py m-intervals and bin_windows.py (evidence first);
+1. coverage.py epoch intervals, bin_windows.py, and the DELTA measurement (evidence first);
 2. then the producer and reader for trades_tape_union and binance_trades;
 3. boundary_clock;
 4. the claim text in the reader's manifest.
 Each with a code review.
 
-**Questions:**
-- Q1 H1: are the verified backup read path, the epoch-coverage rule and the multiset union sound?
-- Q2 H2: is per-window boundary_clock (chrony + F2, as a statement, not a gate) the right timing evidence for D_m?
-- Q3 H3: is the claim text right, and is anything over- or under-claimed?
-- Q4 H4: does contiguity plus received predecessor and successor, in the receive-time domain, close #143 R1?
-- Q5 anything missing for the goal under the stopping rule?
+**Questions (r3 revision 1):**
+- Q1 Do the occurrence matching, first-receipt assignment, multi-session rule and the one-boot rule close R1 and R2?
+- Q2 Does H2's wording and sample rule close R3?
+- Q3 Do H3's statements close R4?
+- Q4 Are H4's fail-closed details acceptable?
