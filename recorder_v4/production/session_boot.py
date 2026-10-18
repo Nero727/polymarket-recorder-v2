@@ -21,14 +21,21 @@ Every run (root, cron every minute; reads /proc and `systemctl show` only, never
     and sessions) and at least every HEARTBEAT_S otherwise.
 Records: STATE_DIR/session_boot_<YYYYMMDD>.jsonl (root, fsync; the UTC day of the run); after each append the day file
 is copied atomically to HEALTH_DIR (health_upload.py keeps Drive current).  State: STATE_DIR/state.json.
-A run holds LOCK (outside STATE_DIR) and never creates STATE_DIR: without it (not installed, or rolled back) a run
-writes nothing (#151 R4; the installer creates the directory and its rollback moves it under the same lock).
+Lifecycle fence (#151 R4, #151r1 R4): every installation has a generation id, carried on its cron line
+(--generation G) and stored in STATE_DIR/generation by the installer.  A run takes LOCK -- a permanent file outside
+STATE_DIR that is never removed, so every run, install and rollback locks the same inode -- and only then reads
+STATE_DIR/generation.  It writes only when that file exists and holds its own G.  So an invocation of an older
+installation, however long it was delayed, writes nothing after its rollback (no directory) or into a later
+installation (another generation).  Its writes before a rollback happen under the lock, which the rollback holds
+while it moves the state away.  A run never creates STATE_DIR.  Every record carries its generation.
 Attribution, the consumer's rule (H1; attribute() below): a session is attributed to boot X only by an `observed`
 record listing it under boot X.  Every complete line must be a valid record of FORMAT with a valid boot id, exactly
-the units of ENTRY, a known status and, when observed, a positive PID, a start time and valid session names;
+the units of ENTRY, a generation id, a known status and, when observed, a positive PID, a start time and valid
+session names;
 anything else raises EvidenceError (#151 R2).  The same session under two boots, or under two processes (unit, PID,
 start time), is a conflict -- never an attribution -- and a session that no record lists is not attributed.
-Usage: session_boot.py      Exit 0 = ok (a record written, nothing changed, or not installed); 1 = error.
+Usage: session_boot.py --generation G
+Exit 0 = ok (a record written, nothing changed, or not this installation: nothing written); 1 = error.
 """
 from __future__ import annotations
 
@@ -52,6 +59,7 @@ ENTRY = {"recorder_v4": ("/home/ubuntu/rv4/.venv/bin/python", "-B", "/home/ubunt
          "recorder_v4_aux": ("/home/ubuntu/rv4/.venv/bin/python", "-B", "/home/ubuntu/rv4_7b/rv4_aux.py")}
 HEARTBEAT_S = 3600
 FORMAT = 2
+GEN_RE = re.compile(r"^[0-9a-f]{32}$")
 STATUSES = ("observed", "raced", "unreadable", "inactive")
 BOOT_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 SESSION_RE = re.compile(r"^[a-z0-9_]+/session_[0-9]+_[0-9a-f]+$")
@@ -117,7 +125,7 @@ def observe_unit(unit: str, entry: tuple, proc: Path, pid_of: Callable, raw: str
     except Exception as e:  # noqa: BLE001
         return {"status": "unreadable", "pid": pid, "err": repr(e)[:200]}
     if a != b or pid2 != pid:
-        return {"status": "raced", "pid": pid, "err": "the process or the unit's MainPID changed during the observation"}
+        return {"status": "raced", "pid": pid, "err": "the process or the unit's MainPID changed meanwhile"}
     if tuple(a[2][:len(entry)]) != tuple(entry):
         return {"status": "unreadable", "pid": pid, "err": "the command line is not the unit's entrypoint"}
     if a[1] != _realpath(entry[0]):
@@ -144,7 +152,7 @@ def copy_atomic(src: Path, dst_dir: Path) -> None:
     os.replace(tmp, dst_dir / src.name)
 
 
-def run_once(now: Callable = time.time, state_dir: Path = STATE_DIR, health_dir: Path = HEALTH_DIR,
+def run_once(generation: str, now: Callable = time.time, state_dir: Path = STATE_DIR, health_dir: Path = HEALTH_DIR,
              observer: Callable = observe) -> Optional[dict]:
     """The record written, or None when nothing changed.  Raises on any failure (the cron line logs it)."""
     t = now()
@@ -155,7 +163,8 @@ def run_once(now: Callable = time.time, state_dir: Path = STATE_DIR, health_dir:
     rec = None
     if state.get("key") != k or not (0 <= t - state.get("t", -1e18) < HEARTBEAT_S):
         reason = "first" if not state else ("change" if state.get("key") != k else "heartbeat")
-        rec = {"format": FORMAT, "t": round(t, 3), "m_ns": time.monotonic_ns(), "reason": reason, **obs}
+        rec = {"format": FORMAT, "generation": generation, "t": round(t, 3), "m_ns": time.monotonic_ns(),
+               "reason": reason, **obs}
         day = state_dir / f"session_boot_{time.strftime('%Y%m%d', time.gmtime(t))}.jsonl"
         with open(day, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, sort_keys=True, separators=(",", ":")) + "\n")
@@ -179,6 +188,8 @@ def check_record(rec) -> None:
     """Raises EvidenceError unless rec is a valid record of FORMAT (#151 R2)."""
     if not isinstance(rec, dict) or rec.get("format") != FORMAT:
         raise EvidenceError("not a record of the supported format")
+    if not isinstance(rec.get("generation"), str) or not GEN_RE.match(rec["generation"]):
+        raise EvidenceError("no valid generation")
     if not isinstance(rec.get("boot_id"), str) or not BOOT_RE.match(rec["boot_id"]):
         raise EvidenceError("no valid boot id")
     units = rec.get("units")
@@ -234,10 +245,14 @@ def attribute(paths: list) -> dict:
             "conflicts": conflicts}
 
 
-def try_lock(path: Path):
-    """The open file holding an exclusive lock on path, or None when another holder has it."""
+def try_lock(path: Path, between: Optional[Callable] = None):
+    """The open file holding an exclusive lock on path, or None when another holder has it.  The file is opened for
+    append (created if absent, never truncated or replaced).  `between` runs after the open and before the lock (the
+    lifecycle test pauses a run there)."""
     import fcntl
-    fh = open(path, "w")
+    fh = open(path, "a")
+    if between is not None:
+        between()
     try:
         fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -246,17 +261,30 @@ def try_lock(path: Path):
     return fh
 
 
-def main(state_dir: Optional[Path] = None, lock_path: Optional[Path] = None, locker: Callable = try_lock,
-         runner: Callable = run_once) -> int:
+def installed_generation(state_dir: Path) -> Optional[str]:
+    """STATE_DIR/generation, or None when there is no state directory or no generation file."""
+    try:
+        return (state_dir / "generation").read_text().strip()
+    except FileNotFoundError:
+        return None
+
+
+def main(argv: Optional[list] = None, state_dir: Optional[Path] = None, lock_path: Optional[Path] = None,
+         locker: Callable = try_lock, runner: Callable = run_once) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    if len(argv) != 2 or argv[0] != "--generation" or not GEN_RE.match(argv[1]):
+        print(f"{stamp} session_boot: usage: session_boot.py --generation G (32 hex)", flush=True)
+        return 1
+    gen = argv[1]
     state_dir, lock_path = state_dir or STATE_DIR, lock_path or LOCK
     held = locker(lock_path)
     if held is None:
-        return 0                                                       # another run (or a rollback) holds the lock
-    if not state_dir.is_dir():
-        return 0                                                       # not installed, or rolled back: write nothing
-    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        return 0                                                       # another run (or an install step) holds it
+    if installed_generation(state_dir) != gen:
+        return 0                                                       # not this installation: write nothing
     try:
-        rec = runner(state_dir=state_dir)
+        rec = runner(gen, state_dir=state_dir)
     except Exception as e:  # noqa: BLE001
         print(f"{stamp} session_boot failed: {e!r}", flush=True)
         return 1

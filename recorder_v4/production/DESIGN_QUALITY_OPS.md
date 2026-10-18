@@ -528,3 +528,23 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
     preserves the original result.  The heavy-lock rule holds only if every package change and its rollback hold
     the lock throughout and the package-reading stages have quiesced.  It does not by itself make a change safe for
     the live aux recorder or for other package readers.
+- **#151r1 REVISE (R4 only; R1-R3 resolved), fixed (for #151r2).**  A timed wait cannot fence a delayed cron child,
+  and an unlinked lock inode splits serialization.  Now a lifecycle fence instead:
+  - each install draws a generation id G.  The cron line passes `--generation G`; STATE/generation = G is created
+    under the lock, and every record carries G;
+  - the lock file /var/lib/rv4_sessionboot.lock is permanent and never removed, so every run, install step and
+    rollback locks one inode;
+  - a run writes only under the lock, and only when STATE/generation is its own G.  A rollback moves the state
+    under the lock; no timed wait.
+  - Restored-state contract: all changes undone except two retained artifacts without evidence, the lock file and
+    the cron log, which a delayed cron shell may still create or append to.  The first run's records go into the
+    run's records.
+  - Tests: test_session_boot_lifecycle.py ran on the box with real processes and flock(1), in a scratch directory
+    (removed): ALL PASS for 4 scenarios:
+    - S1: a run paused between the lock open and the lock, across a rollback plus a reinstall with a new
+      generation, writes nothing;
+    - S2: the rollback waits for a run that holds the lock, and moves its writes away;
+    - S3: a run started after the rollback writes and creates nothing;
+    - S4: a normal run's record carries G.
+    The lock inode is the same throughout every scenario.  The installer harness passes cases A-J (J: a rerun after
+    a rollback succeeds with a new generation).

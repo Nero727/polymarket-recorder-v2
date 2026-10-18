@@ -16,6 +16,8 @@ BOOT = "d2137d07-1323-485e-946a-e008e7f6927a"
 BOOT2 = "26162bc3-ef04-4e52-8d30-d9292c8475ef"
 PY = "/home/ubuntu/rv4/.venv/bin/python"
 PY_REAL = "/usr/bin/python3.12"
+GEN = "0123456789abcdef0123456789abcdef"
+GEN2 = "fedcba9876543210fedcba9876543210"
 
 
 def stat_line(pid, start, comm="python"):
@@ -154,7 +156,7 @@ def test_run_once_writes_on_change_and_heartbeat(tmp_path):
     st.mkdir(); hl.mkdir()
     cur = {"o": obs([f"dev/{S1}"])}
     t = {"v": 1792360000.0}
-    run = lambda: SB.run_once(lambda: t["v"], st, hl, lambda: cur["o"])  # noqa: E731
+    run = lambda: SB.run_once(GEN, lambda: t["v"], st, hl, lambda: cur["o"])  # noqa: E731
     assert run()["reason"] == "first"
     t["v"] += 60
     assert run() is None                                            # unchanged
@@ -172,25 +174,34 @@ def test_run_once_writes_on_change_and_heartbeat(tmp_path):
 def test_health_copy_heals_after_a_failed_copy(tmp_path):
     st, hl = tmp_path / "st", tmp_path / "health"
     st.mkdir(); hl.mkdir()
-    SB.run_once(lambda: 1792360000.0, st, hl, lambda: obs([f"dev/{S1}"]))
+    SB.run_once(GEN, lambda: 1792360000.0, st, hl, lambda: obs([f"dev/{S1}"]))
     day = st / "session_boot_20261018.jsonl"
     (hl / day.name).write_text("")                                  # a copy that failed half-way
-    assert SB.run_once(lambda: 1792360060.0, st, hl, lambda: obs([f"dev/{S1}"])) is None
+    assert SB.run_once(GEN, lambda: 1792360060.0, st, hl, lambda: obs([f"dev/{S1}"])) is None
     assert (hl / day.name).read_bytes() == day.read_bytes()
 
 
-def test_main_never_recreates_state_and_yields_to_the_lock(tmp_path):    # #151 R4
+def test_main_writes_only_for_its_own_generation(tmp_path):        # #151 R4, #151r1 R4
     ran = []
-    runner = lambda state_dir: ran.append(state_dir)                 # noqa: E731
-    assert SB.main(tmp_path / "absent", tmp_path / "l", lambda p: object(), runner) == 0
-    assert ran == [] and not (tmp_path / "absent").exists()
-    (tmp_path / "st").mkdir()
-    assert SB.main(tmp_path / "st", tmp_path / "l", lambda p: None, runner) == 0 and ran == []   # lock held
-    assert SB.main(tmp_path / "st", tmp_path / "l", lambda p: object(), runner) == 0 and ran == [tmp_path / "st"]
+    runner = lambda g, state_dir: ran.append((g, state_dir))         # noqa: E731
+    lock = lambda p: object()                                        # noqa: E731
+    args = ["--generation", GEN]
+    assert SB.main(args, tmp_path / "absent", tmp_path / "l", lock, runner) == 0
+    assert ran == [] and not (tmp_path / "absent").exists()           # never creates the state directory
+    st = tmp_path / "st"
+    st.mkdir()
+    assert SB.main(args, st, tmp_path / "l", lock, runner) == 0 and ran == []      # no generation file
+    (st / "generation").write_text(GEN2)
+    assert SB.main(args, st, tmp_path / "l", lock, runner) == 0 and ran == []      # another installation
+    (st / "generation").write_text(GEN)
+    assert SB.main(args, st, tmp_path / "l", lambda p: None, runner) == 0 and ran == []   # lock held
+    assert SB.main(args, st, tmp_path / "l", lock, runner) == 0 and ran == [(GEN, st)]
+    assert SB.main([], st, tmp_path / "l", lock, runner) == 1                      # no generation argument
+    assert SB.main(["--generation", "x"], st, tmp_path / "l", lock, runner) == 1 and len(ran) == 1
 
 
 def rec(o, fmt=SB.FORMAT):
-    return {"format": fmt, "t": 1792360000.0, "m_ns": 1, "reason": "change", **o}
+    return {"format": fmt, "generation": GEN, "t": 1792360000.0, "m_ns": 1, "reason": "change", **o}
 
 
 def write_day(p: Path, recs):
@@ -220,6 +231,8 @@ def test_attribute_conflicts_fail_closed(tmp_path):
 
 @pytest.mark.parametrize("bad", [
     lambda r: r.pop("boot_id"),
+    lambda r: r.pop("generation"),
+    lambda r: r.update(generation="g1"),
     lambda r: r.update(boot_id="b-1"),
     lambda r: r.update(format=1),
     lambda r: r["units"]["recorder_v4"].pop("pid"),
