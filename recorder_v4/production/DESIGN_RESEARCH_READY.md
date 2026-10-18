@@ -358,7 +358,7 @@ and the window inside the input's scope.
     completeness certificate, not proof that the session was notified of every trade in W;
   - the chain counts must be non-negative integers, not booleans (tested).
 
-## H. Part 3 design (r3 revision 1, for QMS #150r1; answers #150 R1-R4)
+## H. Part 3 design (r3 revision 2, for QMS #150r2; answers #150 R1-R4 and #150r1 R1-R2)
 - Unchanged: C1-C5, E1-E4 and the r2 uses.  Every new use stays in D_m, the receive monotonic clock (the epoch of
   CLOCK_MONOTONIC is one boot).
 - Binance trades are in scope (operator).
@@ -370,13 +370,23 @@ and the window inside the input's scope.
   - Backup: the second-namespace sessions B1..Bk with pmb chunks overlapping the context range (below).
   - Overlapping backup sessions in m (two at once) make the window `invalid`: the counting rule assumes the backup
     sessions follow each other in time (#150 R1).
-- **One boot (#150 R2).**
-  - A union is admitted only if S and every Bi lie in the same boot.  Each session's start (its id) must lie after
-    the same boot time and before the next boot.  The boot times come from service_check.jsonl's boot_t records,
-    bound as evidence.
-  - Each session's wall-minus-monotonic offset (from its first and last envelopes) must agree with S's to within
-    1 s.
-  - Otherwise the window is `not_eligible` for the union.
+- **One boot, affirmatively (#150 R2; #150r1 R2).**
+  - Fact used: a recorder process creates exactly one raw session, once, at start (raw_session = start second plus
+    a random token), and only that process writes into it.  A process runs within one boot.  So one observation of
+    a session's directory held open by a live recorder process in boot X proves that every envelope of the session
+    was written in boot X.
+  - New evidence, session_boot.py (root cron every minute; read-only /proc): per run, the kernel boot id
+    (/proc/sys/kernel/random/boot_id) and, per recorder unit, its MainPID, the process start time and the raw
+    session directories it holds open (/proc/PID/fd).  Appended to /var/lib/rv4_sessionboot/session_boot_<D>.jsonl
+    when anything changes and hourly otherwise; copied to health/ with the health files.
+  - A session is attributed to boot X only by such a record.  A union is admitted only if S and every Bi are
+    attributed to the same boot id.  A missing, unreadable or conflicting attribution (a session seen in two boots,
+    which would be an integrity failure) makes the window `unknown` or `invalid` for the union (C3).
+  - Not used as proof: boot_t from service_check, session-id timestamps between boots, or agreement of wall minus
+    monotonic offsets.  Sessions that ended before session_boot.py ran, or that lived less than a minute unseen, are
+    never attributed: their windows are not union-eligible.  No recorder restart is needed.
+  - Binding (C5): the attributing record lines (file, byte offset, sha256 of the line).  The file is append-only,
+    and a later line cannot revoke an earlier observation.
 - **Verified backup reads.**  Per backup chunk the binding is its source manifest (gz_sha256, raw_sha256, lines).
   - Read the full local chunk if its gz_sha256 matches.
   - Else rebuild it from its reference pair and the dev witnesses (pmb_ref.py) and require raw_sha256 and lines equal
@@ -398,18 +408,34 @@ and the window inside the input's scope.
     residue.
   - Stated limit: an open backup epoch is availability, not proof of loss-free delivery (namespace second has no
     loss detection).
-- **Occurrence matching and time assignment (#150 R1).**
+- **Occurrence matching and time assignment (#150 R1; #150r1 R1: one canonical matching, independent of W).**
   - An occurrence = one received notification (event index i of envelope o) on one connection, with its receipt m.
-    Its identity = its canonical JSON (sorted keys).
-  - Context: occurrences are read over [m0 - D, m1 + D] with D = 5 s, so copies straddling a boundary are seen
-    together.  The backup sessions are concatenated in time.
-  - Matching, deterministic: per identity, take main's occurrences and the backup's occurrences, each in m order, and
-    pair them greedily in order while |m_main - m_backup| <= DELTA.  DELTA is fixed before the build from the measured
-    main-to-backup delay of byte-identical notifications (stage-3's witness matching), at its p99.9 plus margin, and
-    recorded.  Unpaired occurrences stay single-source.
-  - Each output occurrence (a pair, or a single) is assigned its FIRST receipt m.  Only then is it filtered into W by
-    m0 <= first m < m1.  A pair straddling m1 belongs to W if its first receipt is in W, and to the next window
-    otherwise, never both.
+    Its identity = its canonical JSON (sorted keys).  Its stable coordinates = (m, source: main 0 / backup 1,
+    session id, chunk sequence, line, event index); all orders below are by these coordinates.
+  - The universe U, fixed per boot and never per window: every occurrence of S and of every backup session
+    attributed to S's boot.
+  - The canonical matching on U, per identity X: the two-pointer greedy over X's main list and X's backup list.  With
+    heads a (main) and b (backup): pair them if |m_a - m_b| <= DELTA, else the head with the smaller coordinates is
+    unmatched; an exhausted list leaves the other's rest unmatched.
+  - Reset gaps make it local without changing it: merge X's occurrences of both sources in order; a reset gap is
+    two consecutive merged occurrences more than DELTA apart.  Greedy never pairs across a reset gap.  Before it
+    touches the first occurrence after the gap, it resolves every occurrence before the gap, because a head before
+    the gap and a head after it differ by more than DELTA.  So greedy over one segment (the occurrences between two
+    reset gaps) gives exactly the pairs that greedy over all of U gives.
+  - The producer reads, per identity with an occurrence in [m0 - DELTA, m1 + DELTA], the whole segments that
+    intersect that range.  It reads backward and forward through the contributing sessions' chunks until it finds a
+    reset gap, or the first or last occurrence of X in U.  Every chunk it reads is verified and bound (C5), together
+    with DELTA, the coordinate order and the matching version.
+  - Fail closed: a segment that needs a chunk that is unreadable or not verified, or an hour of a contributing
+    session that is input_incomplete, makes the window `unknown` for the union.  A segment longer than 600 s makes
+    it `not_eligible`, with the reason recorded.
+  - DELTA is measured before the build from byte-identical notifications in main and backup (H5 step 1), and is
+    recorded: p99.9 of |m_main - m_backup| plus margin.
+  - Each output occurrence (a pair or a single) is assigned its FIRST receipt m.  Only then is it filtered into W by
+    m0 <= first m < m1.  Adjacent windows read the same segments, so each occurrence and each pair lands in exactly
+    one window.  Reading W1 and W2 apart gives the same as reading them together.
+  - Tests include #150r1's example: main receipts [-5.2, -4.4, ..., 0.4] and backup receipts [-4.8, -4.0, ..., 0.8],
+    DELTA = 1, a boundary at 0.  Also asymmetric reception and boundary-straddling copies.
   - Provenance per output occurrence: main, backup or both, with both receipts.
   - What this is: the multiset of observed notifications under this matching rule.  It is not a reconstruction of
     uniquely identified trades: identical payloads do not prove one trade, and two genuine identical trades seen one
@@ -420,7 +446,7 @@ and the window inside the input's scope.
   - Main-side inputs as trades_tape_main, except that its epochs part is replaced by union coverage.
   - Backup-side inputs: coverage_second for each touched hour, status ok for each Bi; the second-namespace day seal
     complete and on Drive; every backup chunk binding available.
-  - The one-boot rule and union coverage pass.
+  - The boot attribution and union coverage pass, and every needed segment was read.
   - The chain statement as in H3.
 
 **H2. Boundary clock evidence (#150 R3: descriptive, never a certified tolerance).**
@@ -479,22 +505,23 @@ Polymarket sent and our connections received can be recorded; venue-side non-pub
   - the segments gate, coverage_dev and seal as now;
   - bin_windows contiguous, with both edge witnesses received in their required ranges, no conflicting duplicate,
     and at least one trade in W.
-  - A missing witness, an empty window, a missing or unreadable evidence file, or a chunk not verified is
-    `not_eligible` or `unknown` (C3), never eligible.
+  - Never eligible otherwise, with C3's precedence: unreadable or mismatched evidence (a chunk that does not verify,
+    a file that does not parse) is `invalid`; absent evidence is `unknown`; a failed predicate (a missing witness, an
+    empty window, a gap in the ids) is `not_eligible`.
 - The reader verifies the same facts while it reads; a mismatch raises IntegrityError.
 - Claim: no trade id between the received predecessor and the received successor is missing from S's capture, and
   the tape is exactly the ids S received in [m0, m1).  Not claimed: trade-time completeness or delay bounds.  This
   supersedes the trade-time containment of #143 for this receive-time use only.
 
 **H5. Order of work after approval:**
-1. coverage.py epoch intervals, bin_windows.py, and the DELTA measurement (evidence first);
+1. session_boot.py (first, since attribution starts only once it runs), coverage.py epoch intervals, bin_windows.py,
+   and the DELTA measurement (evidence first);
 2. then the producer and reader for trades_tape_union and binance_trades;
 3. boundary_clock;
 4. the claim text in the reader's manifest.
 Each with a code review.
 
-**Questions (r3 revision 1):**
-- Q1 Do the occurrence matching, first-receipt assignment, multi-session rule and the one-boot rule close R1 and R2?
-- Q2 Does H2's wording and sample rule close R3?
-- Q3 Do H3's statements close R4?
-- Q4 Are H4's fail-closed details acceptable?
+**Questions (r3 revision 2):**
+- Q1 Do the canonical matching on U and the reset-gap locality argument close #150r1 R1?
+- Q2 Does session_boot attribution close #150r1 R2?
+- (#150r1 approved the design of H2-H4: Q2-Q4 YES; H4 now states C3's precedence, as noted.)
