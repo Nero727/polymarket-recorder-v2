@@ -12,7 +12,7 @@ I=/home/ubuntu/rv4_labels_incoming; Q=/home/ubuntu/rv4_quality; L=/home/ubuntu/r
 FILES="eligibility.py rv4_research.py eligibility_run.sh"
 CRON='*/10 * * * * /home/ubuntu/rv4_quality/eligibility_run.sh >> /home/ubuntu/rv4_quality/eligibility_run.log 2>&1'
 pin() { case $1 in
-  eligibility.py) echo ed8cab6bf5de1089cc07804d874857892c659ed3c7132126a4dbb48eafd9746d;; rv4_research.py) echo 76b65c6626d63191590621220b7c406f8c97d41227119eaf4de4acb9e9c70ad6;; eligibility_run.sh) echo 2d0a6053d6db9fcf0a4210eb572b2246748da7e89b73b17d69f42ddb7e52a788;; esac; }
+  eligibility.py) echo ed8cab6bf5de1089cc07804d874857892c659ed3c7132126a4dbb48eafd9746d;; rv4_research.py) echo 1e2539717f986d89be282c6a2b3e2628a48bb494747e5ffcdb3d39b83257d9a0;; eligibility_run.sh) echo 2d0a6053d6db9fcf0a4210eb572b2246748da7e89b73b17d69f42ddb7e52a788;; esac; }
 ts=$(date -u +%Y%m%dT%H%M%SZ)
 if [ -e $L ]; then
   [ -e $L/restored.ok ] && [ ! -e $L/done ] || { echo "STOP: $L exists and is not a restored failed run" >&2; exit 1; }

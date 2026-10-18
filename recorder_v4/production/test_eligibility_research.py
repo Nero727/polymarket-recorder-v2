@@ -335,3 +335,16 @@ def test_evidence_replaced_during_a_build_is_bound_to_the_bytes_used(tmp_path, m
               for x in d["windows"]}
     assert set(states.values()) == {"passed"}                                    # every window saw the same snapshot
     assert get(items(tmp_path, roots), W, "UP")["state"] == "stale"              # and the reader rejects it now
+
+
+def test_a_null_or_malformed_pin_never_selects_the_newest_label(tmp_path):
+    roots, drive = world(tmp_path)
+    produce(tmp_path, roots, drive)
+    sha = get(items(tmp_path, roots), W, "UP")["label_sha256"]
+    (roots["cov"] / f"coverage_dev_{H}.json").write_text(json.dumps({"sessions": {f"session_{SID}": {"status": "ok",
+                                                                                                    "problems": [3]}}}))
+    for bad in (None, "", "abc", sha.upper(), 123, sha + "0"):
+        its = items(tmp_path, roots, as_of={H: bad})
+        assert {x["state"] for x in its} == {"unknown"} and all(x["label_file"] is None for x in its), repr(bad)
+    assert get(items(tmp_path, roots, as_of={H: sha}), W, "UP")["state"] == "eligible"     # the exact label only
+

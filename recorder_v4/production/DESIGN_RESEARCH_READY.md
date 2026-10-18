@@ -280,3 +280,5 @@ and the window inside the input's scope.
     overwritten.  Evidence replaced during a build is recorded with the bytes that were used, and the reader then
     finds it stale.
   - The reader likewise reads each raw chunk once and decompresses the bytes it verified.
+- **#142r1 REVISE (R1) fixed:** a historical pin must be a 64-hex sha256 string; None, empty, malformed or
+  non-string pins give `unknown` without selecting any label (tested).

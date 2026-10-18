@@ -17,7 +17,8 @@ select(label_dir, roots, start_ts, end_ts, use="book_m", as_of=None) -> list of 
     vanished or newly present file, or a segments result of the hour that the generation lacks, makes the hour's items
     `stale`.  The Drive seal md5 is not re-checked (seals on Drive are uploaded with --immutable);
   - historical mode (as_of is a dict {hour: label sha256}, possibly empty): every requested hour must be pinned; an
-    unpinned hour gives `unknown` items (never the newest label); a pinned label is read without the freshness check;
+    unpinned hour -- or a pin that is not a 64-hex sha256 string (None, empty, malformed) -- gives `unknown` items
+    (never the newest label); a pinned label is read without the freshness check;
     every item is marked mode `historical`, never `current` (QMS #142 R1).  as_of=None is current mode;
   - freshness applies to every item of an hour, including `not_captured` windows: a changed seal or a new result can
     reveal capture, so a stale hour never asserts `not_captured` (R2).
@@ -56,6 +57,7 @@ RULE = "r2"
 USES = ("book_m",)
 WINDOW_S = 900
 LABEL_RE = re.compile(r"^eligibility_(?P<hour>\d{10})_v(?P<k>[1-9]\d*)\.json$")
+SHA_RE = re.compile(r"[0-9a-f]{64}")
 STATE_OF_INPUT = {"invalid": "invalid", "missing": "unknown", "failed": "not_eligible", "passed": "eligible"}
 PRECEDENCE = ("invalid", "unknown", "stale", "not_eligible", "eligible")
 
@@ -217,10 +219,12 @@ def select(label_dir, roots: dict, start_ts: float, end_ts: float, use: str = "b
     for w in windows_between(start_ts, end_ts):
         hour = hour_of(w)
         if hour not in cache:
-            if historical and hour not in as_of:
-                cache[hour] = ("unpinned", {"reason": "historical read without a pin for this hour"}, None, None, [])
+            pin = as_of.get(hour) if historical else None
+            if historical and not (isinstance(pin, str) and SHA_RE.fullmatch(pin)):   # #142r1: a valid pin, or nothing
+                cache[hour] = ("unpinned", {"reason": "historical read without a valid sha256 pin for this hour",
+                                            "pin": repr(pin)[:80]}, None, None, [])
             else:
-                st, doc, p, h = label_for(Path(label_dir), hour, as_of.get(hour) if historical else None)
+                st, doc, p, h = label_for(Path(label_dir), hour, pin)
                 stale = stale_keys(doc, roots, hour) if st == "ok" and not historical else []
                 cache[hour] = (st, doc, p, h, stale)
         st, doc, p, h, stale = cache[hour]
