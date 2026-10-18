@@ -612,8 +612,20 @@ class WsFeed:
         except Exception as e:  # noqa: BLE001  (never let a parse bug kill the feed)
             self.log({"t": recv_wall, "ev": "parse_error", "feed": self.name, "err": self._safe(repr(e))[:160]})
 
+    def _close_frame(self, err: Any) -> Optional[dict]:
+        """The status code and reason of a CLOSE frame (opcode 8) handed to on_error: websocket-client 1.9.0 passes the
+        server's close frame to on_error (and on_close then gets no code), so this is where the server's close code
+        is seen (QMS #149).  None for anything else."""
+        data = getattr(err, "data", None)
+        if getattr(err, "opcode", None) != 8 or not isinstance(data, (bytes, bytearray)):
+            return None
+        reason = bytes(data[2:]).decode("utf-8", "replace") if len(data) > 2 else ""
+        return {"opcode": 8, "close_code": int.from_bytes(data[:2], "big") if len(data) >= 2 else None,
+                "close_reason": self._safe(reason)[:200], "close_data_len": len(data)}
+
     def _on_error(self, _ws: Any, err: Any) -> None:
-        self._raw_put("error", {"err": self._safe(repr(err))[:300]})
+        close = self._close_frame(err)
+        self._raw_put("error", {"err": "server_close", **close} if close else {"err": self._safe(repr(err))[:300]})
         if self._adaptive:                                                  # v4 rev6 (R4): reason + server delay
             hdrs = getattr(err, "resp_headers", None)
             ra = hdrs.get("retry-after") if isinstance(hdrs, dict) else None
@@ -622,8 +634,12 @@ class WsFeed:
                 self._server_delay_s = secs
             elif ra is not None:
                 self._raw_put("error", {"where": "retry_after_unparsed", "value": str(ra)[:80]})
-            self._last_close = {"error": type(err).__name__, "status": getattr(err, "status_code", None)}
-        self.log({"t": time.time(), "ev": "ws_error", "feed": self.name, "err": self._safe(repr(err))[:160]})
+            self._last_close = {"error": type(err).__name__, "status": getattr(err, "status_code", None),
+                                **({"close_code": close["close_code"], "close_reason": close["close_reason"]}
+                                   if close else {})}
+        self.log({"t": time.time(), "ev": "ws_error", "feed": self.name,
+                  "err": (f"server_close {close['close_code']} {close['close_reason']}" if close
+                          else self._safe(repr(err)))[:160]})
 
     def _on_close(self, _ws: Any, code: Any, msg: Any) -> None:
         self._raw_put("close", {"code": code, "msg": self._safe(str(msg))[:300]})

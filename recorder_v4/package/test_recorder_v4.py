@@ -2557,3 +2557,21 @@ def test_finalised_chunk_gz_sha256_is_the_file_digest(tmp_path):                
     for mp in mans:
         m = json.loads(mp.read_text())
         assert m["gz_sha256"] == hashlib.sha256((s.dir / m["gz"]).read_bytes()).hexdigest()
+
+
+def test_a_server_close_frame_handed_to_on_error_is_recorded_with_its_code(tmp_path):
+    """websocket-client 1.9.0 passes the server's CLOSE frame (opcode 8) to on_error, and on_close then gets no code
+    (QMS #149): the frame's status code and reason are recorded; other errors are recorded as before."""
+    s = sink_at(tmp_path)
+    feed = V4.MarketBookFeed(mkt=MKT, log=lambda r: None, depth_n=15, raw=s, text_ping_s=10, adaptive_reconnect=True)
+    feed._on_error(None, SimpleNamespace(opcode=8, data=(1001).to_bytes(2, "big") + "going away".encode()))
+    assert feed._last_close["close_code"] == 1001 and feed._last_close["close_reason"] == "going away"
+    feed._on_error(None, SimpleNamespace(opcode=8, data=b""))                       # a close frame without a code
+    feed._on_error(None, RuntimeError("boom"))
+    assert feed._last_close["error"] == "RuntimeError" and "close_code" not in feed._last_close
+    s.close()
+    errs = [json.loads(e["p"]) for e in stream(s, "pm") if e["k"] == "error"]
+    assert errs[0] == {"err": "server_close", "opcode": 8, "close_code": 1001, "close_reason": "going away",
+                       "close_data_len": 12}
+    assert errs[1]["err"] == "server_close" and errs[1]["close_code"] is None and errs[1]["close_data_len"] == 0
+    assert errs[2] == {"err": "RuntimeError('boom')"}
