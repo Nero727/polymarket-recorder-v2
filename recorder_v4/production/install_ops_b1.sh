@@ -1,8 +1,8 @@
 #!/bin/bash
 # Operations batch 1 (QMS #148; QMS #147 Q2 b, f, g and the added items "safe aux disk-guard recovery" and "local
 # retention margin"):
-#   - aux_mem_watch.py (root, /usr/local/lib/rv4prod): also starts an aux unit the disk guard stopped (one successful
-#     guard stop of that lifecycle; 8 GB free; HOLD);
+#   - aux_mem_watch.py (root, /usr/local/lib/rv4prod): its disk-guard recovery is present but OFF (GUARD_RECOVERY =
+#     False, QMS #148r1 R1: a guard record cannot prove who stopped the unit); the installer checks that it is off;
 #   - service_check.py (new): service drift against a baseline and the local storage margin, hourly at :50 and after
 #     every boot (ubuntu crontab), report only; the baseline is written once here from the live state at install;
 #   - rv4_summary.py (new) and eligibility_run.sh: the E1 daily label summary;
@@ -11,7 +11,9 @@
 # #148 R3: every change AND any rollback run in one locked phase -- `sudo flock AUXLOCK sudo -u ubuntu flock LABEL_LOCK
 # bash install_ops_b1.sh --locked` -- so neither the aux watch nor the label runner (the jobs whose files change) can
 # run from before the first replacement until the batch is committed or completely rolled back.  The new crontab lines
-# (report-only tools) are installed last and removed first.  A lock that cannot be obtained changes nothing.
+# (report-only tools) are installed last and removed first; a report already launched by cron is not stopped by a
+# rollback (it reads only, and writes only its own output -- a service_check.jsonl line or a worker_report file --
+# which is left in place).  A lock that cannot be obtained changes nothing.
 # Every change is backed up (validated) and recorded first; a failure undoes exactly the recorded file and crontab
 # changes, under the same locks (the excluded jobs could not have acted on the new files meanwhile).
 # The workstation first copies the files into /home/ubuntu/rv4_ops_b1_incoming/.
@@ -25,7 +27,7 @@ CRON1='50 * * * * /usr/bin/python3 -I /home/ubuntu/rv4_quality/service_check.py 
 CRON2='@reboot sleep 300; /usr/bin/python3 -I /home/ubuntu/rv4_quality/service_check.py >> /home/ubuntu/rv4_quality/service_check.log 2>&1'
 CRON3='30 23 * * * /usr/bin/python3 -I /home/ubuntu/rv4_quality/worker_report.py /home/ubuntu/rv4_quality/segments --seals /var/lib/rv4_seal/dev --catchup 20261016 >> /home/ubuntu/rv4_quality/worker_report.log 2>&1'
 pin() { case $1 in
-  aux_mem_watch.py) echo 13673a80c4d21542ebc147da14315bef9c88d8bd9c4e5b2896ba564e48b47976;;
+  aux_mem_watch.py) echo c96c2564005cfbc62c8b6c74aa5be4523ff389a175bbecf9721a4e663dc0ab87;;
   service_check.py) echo 4f2f917efaeb22197a5be2f81c27527d22d8ead5d144490bc698ad7d1641c43d;;
   rv4_summary.py) echo 7b5e59958775784a57ddb53577bdffd9cdec9e21cc29ea10e16672b71f419cf1;;
   worker_report.py) echo 1a3705d9848a8af6d6ac699102a52c00fdbc789268b5e27a88e7f8ca5072cf9e;;
@@ -76,7 +78,8 @@ if [ "${1:-}" = --locked ]; then
   done
   python3 -I -c "import sys; sys.path.insert(0, sys.argv[1]); import service_check, rv4_summary, worker_report" $Q \
     || die "the new tools do not import"
-  sudo -n python3 -I -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" $LIB/aux_mem_watch.py || die "the installed watch"
+  sudo -n python3 -I -c "import ast, sys; t = open(sys.argv[1]).read(); ast.parse(t); assert 'GUARD_RECOVERY = False' in t" \
+    $LIB/aux_mem_watch.py || die "the installed watch (or its guard recovery is not off)"
   echo baseline >> $L/mutated || die "record of the baseline"
   python3 -I $Q/service_check.py --baseline > $L/baseline.out 2>&1 || die "writing the baseline: $(tail -1 $L/baseline.out)"
   echo crontab >> $L/mutated || die "record of the crontab"

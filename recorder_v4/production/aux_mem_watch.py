@@ -31,14 +31,14 @@ Every run (root, cron every 5 min at minutes 2, 7, ...: the start times avoid qu
     Until then, a record `open` gives the conservative coverage from the start through this run (or through the new
     boundary once known), each time it grows or the new boundary becomes known; the interruption stays in the state.
     Stalls inside a running session are coverage.py's (receive gaps, timelines), not this watch's;
-  - recovery after the disk guard (QMS #147, #148 R1): when the unit is `inactive` (never `failed`) and exactly one
-    successful aux_disk_guard_stop record of rv4prod-watch's health log falls inside its last lifecycle (after its
-    last activation, at most 302 s before it became inactive; see guard_stop()), and that record was not used
-    before, the watch starts it again once the free space on / is at least RESUME_FREE_B (the guard's 6 GB plus
-    2 GB, so the two never alternate), unless the operator's HOLD file exists (the operator's override).  The record
-    is marked used and `guard_resume_start` written before the start, then `guard_resume` (rc, resumed); the gap is
-    the `inactive` interruption, resolved as usual.  A stop that cannot be attributed this way -- by hand, failed,
-    ambiguous, or with the health log unreadable -- is never undone;
+  - recovery after the disk guard: OFF (GUARD_RECOVERY = False; QMS #148r1 R1).  rv4prod-watch records its aux stop
+    before it queues `systemctl stop --no-block`, and stop_rc 0 only means the queued stop was accepted: an operator
+    stop between the guard's state query and its stop is indistinguishable, so a guard record cannot prove who
+    stopped the unit.  With recovery off, an aux unit the guard stopped stays stopped until started by hand; the
+    watch says so in its log line, the `inactive` interruption keeps its coverage, and service_check.py warns hourly
+    that an expected unit is not active.  The code path (guard_stop(): an `inactive` unit, exactly one
+    aux_disk_guard_stop record with stop_rc 0 inside its last lifecycle, single use, 8 GB free, no HOLD) is kept for
+    a later design with verified stop attribution; it runs only if GUARD_RECOVERY is set True by a reviewed change;
   - the main recorder is never touched; its headroom below MAIN_WARN_MIB is printed as a warning.
 Envelope times are the recorder's wall time t, descriptive only, never used for admission.  Every gap is a gap:
 nothing here makes namespace second complete for any window (the research reader refuses trades_tape_backup and
@@ -72,6 +72,7 @@ RESTART_MIB = 170                          # cap 200 MiB; the steepest growth se
 MIN_INTERVAL_S = 3600                      # a restart-loop brake: never two planned restarts within an hour
 AUX_GUARD_B, DISK_MARGIN_B = 6_000_000_000, 500_000_000   # rv4prod_watch's AUX_MIN_FREE_B plus a margin
 MAIN_WARN_MIB = 100
+GUARD_RECOVERY = False                                  # #148r1 R1: off until stop ownership can be established
 RESUME_FREE_B = AUX_GUARD_B + 2_000_000_000             # start an aux the disk guard stopped once 8 GB are free
 HEALTH_DIR = Path("/var/lib/rv4prod_health")            # rv4prod-watch's health log (its aux_disk_guard_stop records)
 HOLD = STATE_DIR / "HOLD"                               # an operator's hold: the watch never starts the aux unit
@@ -386,7 +387,9 @@ def run_once(run: Callable = subprocess.run, now: Callable = time.time, wait: Ca
                           health_dir) if u.get("ActiveState") == "inactive" else (None, None))   # never "failed"
     if g is None and gwhy and gwhy != "no completed lifecycle" and not gwhy.startswith("0 guard"):
         line += f"; inactive, not started ({gwhy})"
-    if g is not None:                                                 # #147: recovery after a disk-guard stop
+    if g is not None and not GUARD_RECOVERY:                          # #148r1 R1: recovery is off
+        line += "; stopped by the disk guard (as far as its record shows); automatic recovery is off, start it by hand"
+    elif g is not None:                                               # #147: recovery after a disk-guard stop
         free = free_b()
         if hold.exists():
             line += "; stopped by the disk guard, held (HOLD)"

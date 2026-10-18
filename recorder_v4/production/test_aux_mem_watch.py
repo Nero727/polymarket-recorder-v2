@@ -303,7 +303,8 @@ def test_sessions_created_between_two_checks_are_each_accounted(tmp_path):
     assert b.rec.load()["open"] == []
 
 
-def test_an_aux_stopped_by_the_disk_guard_is_started_again_once_space_is_back(tmp_path):
+def test_an_aux_stopped_by_the_disk_guard_is_started_again_once_space_is_back(tmp_path, monkeypatch):
+    monkeypatch.setattr(A, "GUARD_RECOVERY", True)                         # the reviewed-later path
     b = Box(tmp_path)
     b.once()
     old = b.cur.name
@@ -324,7 +325,8 @@ def test_an_aux_stopped_by_the_disk_guard_is_started_again_once_space_is_back(tm
     assert "unplanned" not in b.kinds()                                               # our own start is no restart
 
 
-def test_a_unit_stopped_by_hand_or_held_is_never_started(tmp_path):
+def test_a_unit_stopped_by_hand_or_held_is_never_started(tmp_path, monkeypatch):
+    monkeypatch.setattr(A, "GUARD_RECOVERY", True)                         # the reviewed-later path
     b = Box(tmp_path)
     b.once()
     b.state.update(ActiveState="inactive", InactiveEnterTimestamp=T0 + 50)            # no guard record: by hand
@@ -355,7 +357,8 @@ def stopped_by_guard(b, g=T0 + 40, x=T0 + 50, rc=0, state="inactive"):
     b.t = T0 + 3600
 
 
-def test_recovery_needs_one_successful_guard_stop_of_this_lifecycle(tmp_path):
+def test_recovery_needs_one_successful_guard_stop_of_this_lifecycle(tmp_path, monkeypatch):
+    monkeypatch.setattr(A, "GUARD_RECOVERY", True)                         # the reviewed-later path
     for case, kw in (("failed unit", {"state": "failed"}), ("guard stop failed", {"rc": 1})):
         b = Box(tmp_path / case.replace(" ", "_"))
         b.once()
@@ -380,7 +383,8 @@ def test_recovery_needs_one_successful_guard_stop_of_this_lifecycle(tmp_path):
     assert not any(c[:2] == ["systemctl", "start"] for c in b.calls)
 
 
-def test_a_used_guard_record_is_not_used_again_and_an_unreadable_log_declines(tmp_path):
+def test_a_used_guard_record_is_not_used_again_and_an_unreadable_log_declines(tmp_path, monkeypatch):
+    monkeypatch.setattr(A, "GUARD_RECOVERY", True)                         # the reviewed-later path
     b = Box(tmp_path)
     b.once()
     stopped_by_guard(b)
@@ -395,3 +399,15 @@ def test_a_used_guard_record_is_not_used_again_and_an_unreadable_log_declines(tm
     c.t = T0 + 3600
     c.once(free=20_000_000_000)
     assert not any(x[:2] == ["systemctl", "start"] for x in c.calls)
+
+
+def test_guard_recovery_is_off_by_default(tmp_path, capsys):
+    assert A.GUARD_RECOVERY is False                                                  # #148r1 R1
+    b = Box(tmp_path)
+    b.once()
+    stopped_by_guard(b)
+    b.once(free=20_000_000_000)
+    assert not any(c[:2] == ["systemctl", "start"] for c in b.calls)
+    assert "automatic recovery is off" in capsys.readouterr().out
+    assert b.kinds() == ["inactive", "open"]                                          # the gap keeps its coverage
+

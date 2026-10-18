@@ -453,3 +453,14 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
     - worker_report --catchup fills missing days; the cron line uses --catchup 20261016;
     - the report names its two cohorts;
     - the baseline is called the live state at install, not a certified inventory.
+- **#148r1 REVISE (R1): automatic guard recovery is OFF** (GUARD_RECOVERY = False; the installer checks it).
+  - rv4prod-watch records the aux stop before it queues `systemctl stop --no-block`, and stop_rc 0 only means the
+    stop was accepted.  An operator stop between the guard's state query and its stop is indistinguishable, so no
+    guard record proves who stopped the unit.
+  - An aux unit the guard stopped stays stopped until started by hand.  The watch's log says so, the `inactive`
+    interruption keeps its coverage, and service_check.py warns hourly (expected unit not active).
+  - The recovery code path stays for a later design with verified stop attribution; enabling it is a reviewed
+    change.
+  - The removal of the v2 writes keeps the disk well above the 6 GB guard on current evidence; that is no guarantee.
+  - Report jobs already launched by cron are not stopped by a rollback.  They read only and write only their own
+    output, which a rollback leaves in place.
