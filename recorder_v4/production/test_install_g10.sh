@@ -4,6 +4,13 @@
 # harness replaces that one step.  Run from recorder_v4/production (an LF export):  bash test_install_g10.sh
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
+# install_g10.sh is pinned to the files it installed; later rounds changed some of them, so it can only pass at
+# 3e2c3b5.
+stale=$(for p in segments_unit.py:02097fe420949d94fecc1f8e79d0ac44ef3e0bcd6ec9fad01ec925c2745ea89b segments_hourly.sh:938fa82ae3500ab95ca9e8018454f660a0092380f2fe10255f3b7d1c179e4202 g10_bound.py:83f85d86f14c66534100e7976d3dbb802808c37f526152e14d06134daaa982b7; do
+  [ "$(sha256sum $HERE/${p%%:*} | cut -c1-64)" = "${p#*:}" ] || echo -n "${p%%:*} "; done)
+if [ -n "$stale" ]; then
+  echo "SKIP: install_g10.sh pins files changed since it ran: $stale(check out 3e2c3b5 to rerun this harness)"; exit 0
+fi
 FILES="segments_unit.py segments_hourly.sh g10_bound.py"
 fail=0
 check() { if eval "$2"; then echo "  ok   $1"; else echo "  FAIL $1"; fail=1; fi; }

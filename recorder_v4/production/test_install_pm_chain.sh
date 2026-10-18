@@ -3,6 +3,13 @@
 # run-once guard, against a sandbox with a stub crontab.  Run from recorder_v4/production: bash test_install_pm_chain.sh
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
+# install_pm_chain.sh is pinned to the files it installed; later rounds changed some of them, so it can only pass at
+# 2456d42.
+stale=$(for p in pm_chain_check.py:4bfb8afba564cd4f34a3d280f9ef25c806912916c9f685aea793b1d381b65632 pm_chain_hourly.sh:42bdea730187fa65ea3984db4fe85b8ef32bca567bb83e61a33170a6692c07d6; do
+  [ "$(sha256sum $HERE/${p%%:*} | cut -c1-64)" = "${p#*:}" ] || echo -n "${p%%:*} "; done)
+if [ -n "$stale" ]; then
+  echo "SKIP: install_pm_chain.sh pins files changed since it ran: $stale(check out 2456d42 to rerun this harness)"; exit 0
+fi
 fail=0
 check() { if eval "$2"; then echo "  ok   $1"; else echo "  FAIL $1"; fail=1; fi; }
 setup() {

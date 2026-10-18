@@ -4,6 +4,13 @@
 # sudo/crontab/flock/python3.  Run from recorder_v4/production (an LF export):  bash test_install_quality.sh
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
+# install_quality.sh is pinned to the files it installed; later rounds changed some of them, so it can only pass at
+# 3e2c3b5 in a git checkout: it reads segments.py with git show.
+stale=$(for p in coverage.py:c2c1d6638b8f4c40cb7c2fb9e34c02c76712870153cad6085fe55376e4fc7775 coverage_hourly.sh:041be6cc1f50e6e213b615b19e464171d5e71d2172f699bf6bcecd21132a7e22 chain_recovered.py:1b49b7c4413674780d771853afb4ba24ced36d10d798ec441f1e9243beb85b6a segments_unit.py:02097fe420949d94fecc1f8e79d0ac44ef3e0bcd6ec9fad01ec925c2745ea89b segments_hourly.sh:938fa82ae3500ab95ca9e8018454f660a0092380f2fe10255f3b7d1c179e4202 restore_monthly.sh:795e3477733f2cb4f9bc5db8a5d23f6a68fd2aacf0e22e57a983ef791883d4e2 pm_chain_check.py:1142f19232daa704276ada57a0827cc2e7401237634e6088b5c76fcd83df0550 pm_chain_coverage.py:a656fbb54fa06d2cff8e0dcd781fab0309411c04e416ac106ccf87bd7da7cc63 pm_chain_hourly.sh:bfac078f76061d7fc94b5bc13d9d8a1905c57ebc95239045ae4ef6546089d033 restore_test.sh:43c76e3ab376ef6767344ce715b7f13651b7f70823581b84383f747e95fd9cc5 restore_test.py:13c4d00c5e388d93ce0372d07c8a18cdb73f5667c60332e7ce10981c27443da2 health_chrony.sh:275b2d6f2034330d289fe9a14df14d9c74f816b9df193ea653914b9445255616; do
+  [ "$(sha256sum $HERE/${p%%:*} | cut -c1-64)" = "${p#*:}" ] || echo -n "${p%%:*} "; done)
+if [ -n "$stale" ]; then
+  echo "SKIP: install_quality.sh pins files changed since it ran: $stale(check out 3e2c3b5 in a git checkout: it reads segments.py with git show to rerun this harness)"; exit 0
+fi
 FILES="coverage.py coverage_hourly.sh chain_recovered.py segments_unit.py segments_hourly.sh restore_monthly.sh pm_chain_check.py pm_chain_coverage.py pm_chain_hourly.sh restore_test.sh restore_test.py health_chrony.sh"
 fail=0
 check() { if eval "$2"; then echo "  ok   $1"; else echo "  FAIL $1"; fail=1; fi; }

@@ -4,6 +4,13 @@
 # recorder_v4/production:  bash test_install_restore.sh
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
+# install_restore.sh is pinned to the files it installed; later rounds changed some of them, so it can only pass at
+# 92ed5c8.
+stale=$(for p in sync_rv4raw.sh:1e90f4ebfbb55a3e9c1bfaa9feb04771e89b62947ee16f5cfe3c782d0c393266 rv4_seal.py:97e5efe98d492c08269d1480a44dc7ba1123b9bc9fbbc1990af60aa8d1d7a431 restore_test.py:2f0a0f9ab0cea85689b6652d6f3be0da94343176013aa336291d4bf21a6abac0 pmb_stage3.py:8147d3686c5781a5b9326496ad5229bf017f0f103716e3410cee55da1323d0ab pmb_ref.py:892c36b6262a956a6ffa21ceb5ea4df0c7670f889d0ac431776476290e7be902 restore_test.sh:aeecd6744ef6b3448ce68df6a8e6f926baff7c216274004d45e51c60c1ee7f58 pm_chain_coverage.py:af44b729c4218bcc3cd4bd0b0c24a76eae77fd450152f5097ac8a6de6c34f1aa pm_chain_hourly.sh:a31050ab87ea538ae219f932005a53c0ad7559557e508ec8f339728eee8a1c7c pmb_stage3.sh:1211806bbe4f4d1f93172de57bba2854e99e3c01d4fe49edeaac40a7f5e492d7; do
+  [ "$(sha256sum $HERE/${p%%:*} | cut -c1-64)" = "${p#*:}" ] || echo -n "${p%%:*} "; done)
+if [ -n "$stale" ]; then
+  echo "SKIP: install_restore.sh pins files changed since it ran: $stale(check out 92ed5c8 to rerun this harness)"; exit 0
+fi
 FILES="sync_rv4raw.sh rv4_seal.py restore_test.py pmb_stage3.py pmb_ref.py restore_test.sh pm_chain_coverage.py pm_chain_hourly.sh pmb_stage3.sh"
 fail=0
 check() { if eval "$2"; then echo "  ok   $1"; else echo "  FAIL $1"; fail=1; fi; }

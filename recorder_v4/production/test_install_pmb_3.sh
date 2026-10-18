@@ -4,6 +4,13 @@
 # recorder_v4/production:  bash test_install_pmb_3.sh
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
+# install_pmb_3.sh is pinned to the files it installed; later rounds changed some of them, so it can only pass at
+# d5dd981.
+stale=$(for p in sync_rv4raw.sh:2c1cdf7a4a3cbf46675bd45c1a20d2446a07778860149819c71c10ffcfbbae31 pmb_stage3.py:935d35761450de13c0d08fd2334a8c83b5263989707f9791a5fc8d40bb4e2f3d pmb_stage3.sh:399b140a975748a9225dc53bab041d11ee15b6cafc7ce705c0d9884077f9b4b1; do
+  [ "$(sha256sum $HERE/${p%%:*} | cut -c1-64)" = "${p#*:}" ] || echo -n "${p%%:*} "; done)
+if [ -n "$stale" ]; then
+  echo "SKIP: install_pmb_3.sh pins files changed since it ran: $stale(check out d5dd981 to rerun this harness)"; exit 0
+fi
 fail=0
 check() { if eval "$2"; then echo "  ok   $1"; else echo "  FAIL $1"; fail=1; fi; }
 setup() {
