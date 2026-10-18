@@ -476,9 +476,9 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
   - Appended on a change and hourly to /var/lib/rv4_sessionboot/session_boot_<D>.jsonl (fsync), and copied to the
     health folder.
   - attribute() is the consumer's rule: a session under two boots or two processes is a conflict and fails closed.
-  - Probe on the box 2026-10-18 ~21:20 UTC (uptime 120191.9 s) (read-only, before any install): both units `observed`.  The start ticks
-    are 639 and 11782247 at 100 Hz, matching the main start 6.4 s after the 11:56:29 boot and the aux restart at
-    20:40:11.
+  - Probe on the box 2026-10-18 ~21:20 UTC (uptime 120191.9 s; read-only, before any install): both units
+    `observed`.  The start ticks are 639 and 11782247 at 100 Hz, matching the main start 6.4 s after the 11:56:29
+    boot and the aux restart at 20:40:11.
 - **health_upload.py** (new), called by coverage_hourly.sh in place of `rclone copy --immutable`.
   - Found 2026-10-18: --immutable refuses a changed file, so every growing health file stayed on Drive as first
     uploaded.  Drive had aux_interruptions.jsonl at 860 bytes against 1701 on the box, and service_check.jsonl at 807
