@@ -1,162 +1,171 @@
-# Recorder v4: research-ready labels and independent completeness/timing evidence (DESIGN revision 1, QMS #139r1)
+# Recorder v4: research-ready labels and independent completeness/timing evidence (DESIGN revision 2, QMS #139r2)
 
-Revision 1 answers #139 REVISE R1-R6.  Context is unchanged:
+Revision 1 answered #139 R1-R6; revision 2 answers #139r1 R1-R4.  Context:
 - your #136 gaps 2 and 3;
-- the worker (gap 4) is in its supervised trial, which by itself does not close gap 4 (#139);
+- the worker (gap 4) is in its supervised trial, which by itself does not close gap 4;
 - the operator's stopping rule applies to the reviews.
-Build order, as you ruled: these contracts first; then the F1/F2 collectors and reports; then E and its reader.
+Build order, as ruled: these contracts; then the F1/F2 collectors and reports; then E and its reader.
+
+**Scope cut in r2:** every use that needs absolute (UTC) time is NOT supported in r2 (`book_utc`, and the τ-variants
+of trades and Binance); the reader refuses them.  F2 is collected and reported as conditional consistency evidence,
+never used for admission.  A later revision may add UTC uses with their own clock contract.
 
 ## C. Contracts
 
 **C1. Time domains.**
-- Every recorded envelope carries receive wall time t, monotonic ns m (CLOCK_MONOTONIC of the session's process)
-  and a global ordinal o.
-- Segment boundaries are positions (o, i) -- the state after event i of envelope o; i = -1 is before the envelope's
-  first event -- with their m (segments.py, R2).
-- **D_m (session monotonic):** the order and durations of one session.  It needs no wall clock.
-- **D_utc (absolute):** t mapped to UTC.  It is only as good as the local clock bound of C5.
-- Venue timestamps are a third domain.  They are never treated as UTC (DESIGN_TIMING.md: venue offsets UNBOUNDED).
+- Every recorded envelope carries receive wall time t, monotonic ns m (CLOCK_MONOTONIC: system-wide on one boot,
+  so it is shared by the main and aux processes) and a global ordinal o.
+- **D_m:** order and durations on one boot, from m.  No wall clock is needed.  Every r2 use is in D_m.
+- t (wall) and venue timestamps are carried as recorded and are never used for admission in r2.  Venue offsets stay
+  UNBOUNDED (DESIGN_TIMING.md).
 
-**C2. Interval semantics.**
-- An admitted interval of a leg is a half-open range of positions [(o_s, i_s), (o_e, i_e)) in one (session, feed,
-  epoch, asset), with its m range [m_s, m_e).
-- An event belongs to it iff its position is >= the start and < the end.  The position decides; never m alone.
-- **Initialization.**  Every segment starts at a trusted snapshot (segments.py).  For a window W, the reader yields
-  first the `init` records: the snapshot that started W's first admitted segment of the leg, and every event from
-  that snapshot up to W's start.  It then yields the in-window events.  Book state at any admitted position is
-  therefore rebuilt from a valid start.  A consumer may not start reconstruction anywhere else.
+**C2. Intervals and book reconstruction (#139r1 R1).**
+- An admitted segment of a leg is a half-open range of positions [(o_s, i_s), (o_e, i_e)) in one (session, feed,
+  epoch, asset), with its m range.  Positions are (o, i) = the state after event i of envelope o (segments.py R2).
+- A segment starts at a trusted snapshot: the snapshot event that anchors it is the event at its start position.
+  Rebases also start new segments.
+- An event belongs to the segment iff its position is >= the start and < the end; the position decides, never m.
+- For a window W and leg L, the reader yields one block per admitted segment that intersects W, in position order.
+  Each block is:
+  1. a `reset` record: discard all book state;
+  2. the segment's anchoring snapshot (`init`);
+  3. if the segment starts before W: every event from the snapshot up to W's start (`init`);
+  4. the segment's events inside W (`data`), up to the segment end or W's end.
+- Every event is yielded exactly once per window.  Book state never carries across a block boundary, so it never
+  crosses an excluded, quarantined or unknown gap, or an epoch boundary.  No book state is admitted inside a gap.
 
 **C3. Evidence states and precedence.**
-- Each required input is in exactly one state:
+- Each required input is exactly one of:
   - `invalid`: unreadable, hash or binding mismatch;
-  - `missing`: not produced, or past its deadline without output;
-  - `failed`: produced, the check failed;
+  - `missing`: absent, or overdue past its deadline;
+  - `stale`: newer relevant evidence exists that the label did not evaluate (C5);
+  - `failed`;
   - `passed`.
-- Precedence for a use: any invalid -> `invalid`; else any missing -> `unknown`; else any failed -> `not_eligible`;
-  else `eligible`.
+- Precedence: invalid > missing (`unknown`) > stale > failed (`not_eligible`) > passed (`eligible`).
 - Only `eligible` is admitted.  The label lists every input with its state.
 
-**C4. Uses and their executable predicates (rule version r1).**  Each use is a conjunction; a study declares one use
-(and its parameters) before reading.  Notation: W = the window, L = a leg, S = the session.
-- **`book_m`** (book research in D_m):
+**C4. Uses and their executable predicates (rule version r2).**  A study declares one use before reading.
+Notation: W = window, L = leg, S = session.
+- **`book_m`:**
   - segments: W `validated` and `qualified`.  The qualified contract includes G10 evidence bound to the view with
     floors met, and no unresolved provenance (segments.py B5);
-  - L's admitted_ns > 0, using only the admitted intervals;
+  - L has at least one admitted segment intersecting W;
   - coverage: every hour touched by [W - 120 s, W + 900 s] has session status `ok` for S;
   - archive: the day seal(s) of those hours are `complete` and on Drive.
-- **`book_utc(τ)`:**
-  - `book_m`, and
-  - the clock bound of C5 over every admitted interval used is <= τ, which the study declares (no universal
-    threshold).
-  - An unbounded or missing clock fails it.
-- **`trades_tape(source, τ?)`** (recorded last_trade_price notifications of source in {main, backup}; "union" is not a
-  tape):
-  - coverage `ok` for every touched hour, for that source's connection;
+- **`trades_tape(source)`**, source in {main, backup}:
+  - coverage `ok` for every touched hour, for the source's connection;
   - the source's epochs cover W's receive interval;
-  - if W was chain-checked: certain misses of THAT source = 0;
-  - the label states one of:
-    - `checked_no_certain_misses_<source>`;
-    - `not_checked` (no individual completeness statement; only F1's descriptive figures apply);
-  - a check with certain misses of the source fails the use;
-  - with τ, the clock bound as for `book_utc`.
-- **`settlements_reconstructed`:** not supported in r1 (the reader refuses).  Recovered settlements stay a separate
-  dataset with block time only.
-- **`binance_trades`:** bin_continuity `ok` (no trade-id gap) for every touched hour; a τ-variant as above.
+  - if W was chain-checked: certain misses of THAT source = 0.  A check with certain misses fails the use;
+  - the label states `checked_no_certain_misses_<source>` or `not_checked`.  An unchecked window gets no individual
+    completeness statement; only F1's descriptive figures apply.
+- **`binance_trades`:** bin_continuity `ok` (no trade-id gap) for every touched hour.
+- **Not supported in r2** (the reader refuses): `book_utc`, every τ-variant, `settlements_reconstructed` (recovered
+  settlements stay a separate dataset with block time).
 
-**C5. Clock bound of an interval.**
-- Taken from F2 measurements (conditional, see F2) and chrony T4 samples.
-- For an instant x between measurements:
-  `bound(x) = bound(nearest valid measurement) + |x - t_meas| × (|skew_ppm| + |freq_error_ppm|) × 1e-6`.
-  The ppm values come from the chrony samples bracketing the interval.
-- It is valid only if no step or reversal was recorded between the measurement and x: chrony's step events, and the
-  (t - m) step check of part 1.
-- An interval's bound is the maximum over its extent.  With no valid measurement within 2 h, or a step, the bound
-  is `unbounded`.
+**C5. Freshness: the evidence generation (#139r1 R3).**
+- Each label records its evidence generation G: for every relevant evidence path, its file name and sha256 at
+  evaluation.
+- Relevant evidence per use:
+  - `book_m`: the segments results for H, including any re-labelled versions; the coverage files of the touched
+    hours; the seals;
+  - `trades_tape`: those, plus pm_chain_<W>.json and its coverage label;
+  - `binance_trades`: the bin_continuity files.
+- **Current read** (the default): before admitting W, the reader lists the relevant evidence as it is now.  If any
+  path in G changed, or a relevant file exists that G lacks, W is `stale` and refused, until a label whose G matches
+  is published.  The checked G is pinned in the export manifest.
+- **Historical read** (explicit `as_of=<label sha256>`): reads under that label's G, and the export is marked
+  `historical`, never `current`.
 
 ## E. Research label (gap 2)
 
-**E1. Production and deadlines (R3).**
+**E1. Production (best effort; correctness does not depend on it).**
 - eligibility.py runs every 10 min in a capped scope (200 MB, no swap, half a core, RuntimeMaxSec 300 s, nice 19).
-  It is independent of the worker and has no heavy lock: it reads evidence files only.
-- **Expected set.**  Every UTC hour H from 20261016 on gets exactly one hour record, labels/eligibility_<H>_v<k>.json.
-  It lists every dev session with chunks in H (found from the box and from the day seals, as in the sweep) and every
-  window starting in H.  A window that no session captured is `not_captured`.
-- **Publication deadline.**  v1 is published at H_end + 22 h (after the 20 h validation window and the sweep)
-  whatever its inputs' state.  Missing inputs give `unknown`.
-- Later evidence (a chain check, F2, a re-labelled segments output) gives v(k+1); a v(k) is never rewritten.
-- **Reconciliation.**  Every run recomputes the expected set back to 20261016, using accounted marks per hour as in
-  the sweep: an hour is marked once its newest version has no `unknown` field and no newer input exists.  Unmarked
-  hours are attempted in rotation, at most 6 per run, so a crash or a killed job never leaves an hour without a
-  record past its deadline.
-- **Daily summary:** per use, the denominators of all expected windows, including `not_captured`, `unknown` and
-  `invalid`.
+  It reads evidence files only and needs no heavy lock.
+- One record per UTC hour H from 20261016 on: labels/eligibility_<H>_v<k>.json, covering every window starting in
+  H and every dev session with chunks in H (found from the box and the day seals).  A window no session captured is
+  `not_captured`.
+- **Deadline-first:** hours past their deadline (H_end + 22 h) are worked first, oldest first.  If a full label
+  cannot be built (an input missing or the job's time limit is near), a placeholder version is published with those
+  fields `unknown`.  Later evidence gives v(k+1); no version is ever rewritten.
+- Bounded recovery: at most 12 hours per run, deadline-first.  No claim is made that a scheduler guarantees
+  publication through an outage.  Publication is best effort, and the reader (E4) makes correctness independent
+  of it.
+- A daily summary gives, per use, the denominators of all expected windows, including `not_captured`, `unknown`,
+  `stale` and `invalid`.
 
-**E2. Binding (R4).**  Each label names:
-- S;
-- the windows;
-- the raw chunk set of the view: gz names and gz_sha256 from their manifests;
-- the segments result and its segments file (sha256);
-- the coverage and timing files;
-- the seal(s) with sha256;
-- the chain-check and bin_continuity files;
-- the F2 / chrony evidence;
-- tool sha256 and rule version.
+**E2. Binding.**  Each label names:
+- S and the windows;
+- the view's raw chunk set (gz names and gz_sha256 from their manifests);
+- the segments result and its segments file;
+- the coverage, timing, chain-check and bin_continuity files;
+- the seals, all with sha256;
+- tool sha256, rule version and G.
 A field passes only if its input's binding is consistent: same session, the same chunk set as the segments result,
-and the window inside the inputs' scope.  Hash presence alone is not a pass.
+and the window inside the input's scope.
 
-**E3. Authoritative version (R4).**
+**E3. Authoritative version.**
 - The reader takes the highest v(k) of the hour; each version names the sha256 of the version it supersedes.
-- If the highest version is unreadable or fails its own validation, the hour's windows are `invalid`.  The reader
-  never falls back to an older version.
-- A manifest records the versions used (reproducible) and, on re-run, reports any newer version (current vs
-  historical eligibility).
+- If the highest version is unreadable or invalid, its windows are `invalid`, with no fallback to an older version.
+- Freshness (C5) applies on top: the highest version can still be `stale`.
 
 **E4. Enforced reader, rv4_research.py.**  The only supported read path:
-- `select(labels, use, params)` evaluates the C4 predicate itself from the label's input states; it does not trust a
-  stored boolean.  It yields eligible windows.
-- `events(W, L, use)` yields records exactly as stored, `init` first (C2), then the in-window records inside the
-  admitted intervals.
-  - Before the first record, every chunk read (from the box, or a Drive restore) is verified against the label's
-    bound gz_sha256; a mismatch refuses.
+- **Expected-window accounting, independent of the producer (#139r1 R2):**
+  - for the requested range the reader enumerates every 15-minute window itself, from the calendar;
+  - it maps each window to its hour record;
+  - a window whose hour has no valid record, or only a placeholder for the needed fields, is `unknown`;
+  - every expected window appears in the result and the manifest with its state, so denominators include producer
+    failures.
+- `select(range, use)` evaluates the C4 predicate from the label's input states plus the C5 freshness check.  It
+  never trusts a stored boolean, and it yields the eligible windows.
+- `events(W, L, use)` yields the C2 blocks.
+  - Before the first record, every chunk read (from the box or a Drive restore) is verified against the label's bound
+    gz_sha256; a mismatch refuses.
   - Non-eligible windows raise NotEligible.
 - **Override.**  `override=Override(reason)` reads anyway.  The export is then `status: nonconforming`, in its
   manifest and in its file name suffix `.nonconforming`.  It is never reported as eligible.
-- **Manifest of every export:** the use and its parameters with the rule version; per window the label file, version
-  and sha256 and the predicate's input states; the time domain (D_m, or D_utc with the bound used); the admitted
-  intervals (positions and m); the chunk hashes read; the excluded windows and time per reason; any overrides.
+- **Manifest of every export:**
+  - the use and the rule version;
+  - read mode: current with the pinned G, or historical with as_of;
+  - every expected window with its state and its label (file, version, sha256);
+  - the predicate's input states;
+  - the time domain (D_m);
+  - the admitted segments (positions and m);
+  - the chunk hashes read;
+  - exclusions per reason;
+  - overrides.
 
 ## F. Completeness and timing evidence (gap 3: partial evidence, not a completeness certificate)
 
-**F1. Trade-notification check: sampling, denominators, descriptive and window-level statistics (R5).**
-- **Unchanged:** one window per hour chosen by the smallest sha256(str(window_ts)), fixed before the data and
-  independent of it; the two RPC enumerations; certain misses only.  The sample stays at one per hour for now.
+**F1. Trade-notification check: sampling, denominators, descriptive and window-level statistics.**
+- **Unchanged:** one window per hour chosen by the smallest sha256(str(window_ts)), fixed before the data; the two RPC
+  enumerations; certain misses only.  The sample stays at one per hour for now.
 - **Daily report** pm_completeness_<D>.json, also over 7 and 30 days:
-  - **frame:** all windows of D with their capture state per source;
-  - **selected** windows; **checked** windows; **unavailable** checks with their reasons (not ready, expired, RPC
-    failure).  Unavailable checks are counted, never dropped silently;
+  - the frame (all windows of D with their capture state per source);
+  - the selected, checked and unavailable windows, with reasons.  Unavailable checks are counted, never dropped;
   - **descriptive figures** per source: core groups, certain misses, the pooled certain-miss proportion, the
     per-window miss-count distribution, and the windows with >= 1 certain miss;
-  - **window-level bound:** k windows with >= 1 certain miss of n checked windows, a Clopper-Pearson 95 % upper bound
-    on "the share of captured windows with at least one certain miss".  The window is the unit, so clustering within
-    windows does not break it.  It is conditional on the hash selection acting as a random sample of the frame, and
-    on unavailable checks being unrelated to misses; both are stated with the counts.  With k = 0 the bound is
-    1 - 0.05^(1/n), not zero;
-  - **no population bound on the share of missed trades** (unknown): the pooled group proportion is labelled
-    descriptive.
-- **Detection limits**, stated in the report:
-  - only on-chain settlements are visible; quotes and book changes are not covered;
-  - certain misses are lower bounds within checked windows;
-  - unsampled windows get no individual statement.
-- **Book-message indicators** (descriptive only): rebases that changed the rebuilt book, G10 unexplained
-  mismatches, detected loss intervals, backup-only messages.
+  - **window-level bound,** stated as conditional: k windows with >= 1 certain miss among n checked windows give a
+    Clopper-Pearson 95 % upper bound on the share of captured windows with at least one certain miss.  It is
+    conditional on two assumptions, stated with the counts:
+    - (a) the hash selection behaves like a random sample of the frame.  It is fixed in advance and independent of
+      the data, but that does not prove randomness with respect to misses;
+    - (b) unavailable checks are unrelated to misses.
+    With k = 0 the bound is 1 - 0.05^(1/n).  With n = 0, no bound is estimable and the report says so.
+  - **no population bound on the share of missed trades:** the pooled proportion is descriptive only.
+- **Detection limits:** only on-chain settlements are visible; quotes and book changes are not covered; certain misses
+  are lower bounds within checked windows; unsampled windows get no individual statement.
+- **Book-message indicators** (descriptive): rebases that changed the rebuilt book, G10 unexplained mismatches,
+  detected loss intervals, backup-only messages.
 
-**F2. Independent-reference clock consistency measurement (R6).**
+**F2. Independent-reference clock consistency measurement (report only in r2; #139r1 R4).**
 - **Measurement.**
-  - Hourly at :03, capped scope (50 MB, 60 s).  4 SNTP v4 client requests to each of time.cloudflare.com,
-    time.google.com and ptbtime1.ptb.de.
-  - Each request records local wall time and monotonic ns at send and receive, plus the server's
-    stratum, leap indicator, reference id, root delay, root dispersion and the four timestamps.
-- **Response validation:**
+  - Hourly at :03, capped scope (50 MB, 60 s).  4 SNTP v4 requests to each of time.cloudflare.com, time.google.com
+    and ptbtime1.ptb.de, all within one run of a few seconds.
+  - Per request: wall time and CLOCK_MONOTONIC ns at send and receive, and the server's stratum, leap indicator,
+    reference id, root delay, root dispersion and the four timestamps.
+  - Also, before and after the run: chrony tracking (system time offset, frequency, residual frequency, skew, last
+    offset, leap status).
+- **Validation:**
   - mode 4;
   - stratum 1-15;
   - leap indicator != 3;
@@ -164,27 +173,33 @@ and the window inside the inputs' scope.  Hash presence alone is not a pass.
   - non-zero receive and transmit timestamps;
   - round trip < 200 ms;
   - root delay/2 + root dispersion < 10 ms;
-  - local step check: |Δwall - Δmono| < 1 ms across the request.
+  - per request, |Δwall - Δmono| < 1 ms (no step during it).
   Failing packets are kept and marked.
-- **Per valid packet:** offset θ and round trip δ.  The reference interval for the local clock error is
-  [θ - δ/2 - e_srv, θ + δ/2 + e_srv], with e_srv = root delay/2 + root dispersion + e_ref.
-- **Assumption, declared:** e_ref = 1 ms, each server's UTC error relative to its own reported root values.  The
-  result is conditional on it.
-- **Leap/smear:** Google smears leap seconds over 24 h; Cloudflare and PTB do not (stated as assumptions).  Within
-  ±24 h of a scheduled leap second, the hour's measurement is `inconclusive`.
-- **Hour result:**
-  - `consistent`, with the intersection of the valid packets' intervals over at least 2 servers, if that
-    intersection is non-empty.  The bound is the larger |endpoint|, conditional on e_ref;
-  - otherwise `inconsistent` or `inconclusive`;
-  - chrony's B_ref is reported next to it, never merged.
-- The measurement is at its instants only; C5 propagates it, with step checks, to intervals.
-- **Wording:** an "independent-reference consistency measurement, conditional on e_ref" -- not a certified UTC bound.
+- **Per valid packet,** at its monotonic midpoint m_p: offset θ, round trip δ, and the interval
+  [θ - δ/2 - e_srv, θ + δ/2 + e_srv] for the local wall-clock error, with e_srv = root delay/2 + root dispersion +
+  e_ref.  e_ref = 1 ms is a declared ASSUMPTION about the servers' UTC error, not a validated accuracy.
+- **Transport to a common instant.**  Every packet interval is moved from m_p to the run's common instant m*, the
+  median of the m_p, by widening it by
+  `r × |m* - m_p| / 1e9 s + |sys_offset|`, where:
+  - r = (|residual_freq| + skew) ppm × 1e-6 + 100 ppm × 1e-6, the last term a declared margin for slew;
+  - sys_offset = the larger |system time offset| chrony reports before or after the run (the slew still pending).
+  The run fails closed (`inconclusive`) when:
+  - the chrony tracking before or after is missing;
+  - |sys_offset| > 1 ms;
+  - the leap status is not Normal;
+  - the run spans more than 10 s of m;
+  - the run lies within ±24 h of a scheduled leap second (Google smears leap seconds; Cloudflare and PTB are
+    assumed not to).
+- **Result per run:** `consistent` at m*, with the intersection of the transported intervals of the valid packets of
+  at least 2 servers, if non-empty.  It is reported as the interval and its larger |endpoint|, "conditional on
+  e_ref = 1 ms and the declared rate assumptions".  Otherwise the run is `inconsistent` or `inconclusive`.
+  Chrony's B_ref is reported beside it, never merged.
+- No propagation to other instants and no admission use in r2.
 
-## Questions for Astra (#139r1)
-1. Do C1-C5 satisfy R1?  In particular, are position-based half-open intervals with mandatory `init` records the
-   right reader contract for book reconstruction?
-2. R3: is the 22 h deadline with immutable versions and rotation reconciliation acceptable?
-3. R5: is the window-level Clopper-Pearson bound, stated with its two conditions, acceptable?  Should the pooled
-   proportion stay descriptive?
-4. R6: are e_ref = 1 ms, the validation rules and the propagation formula acceptable as declared assumptions?
-5. Anything else blocking under the stopping rule before F1/F2 are built?
+## Questions for Astra (#139r2)
+1. Does C2 (one block per admitted segment, each starting with reset + anchoring snapshot) close #139r1 R1?
+2. Does reader-side expected-window accounting (E4) close R2, with publication best effort?
+3. Does the evidence generation with current versus historical reads (C5) close R3?
+4. With F2 report-only and every UTC use unsupported in r2, are the transport rule and its fail-closed conditions
+   acceptable as a conditional consistency measurement (R4)?
+5. Anything else blocking under the stopping rule before F1 and F2 are built?
