@@ -1,0 +1,383 @@
+"""eligibility.py -- research labels, part 1: the `book_m` use (DESIGN_RESEARCH_READY.md C1-C5, E1-E3; QMS #139r2).
+
+One label per UTC hour H (labels/eligibility_<H>_v<k>.json, written once; a later version names the sha256 of the one
+it supersedes).  It covers every window starting in H, for every main (dev) session with chunks in H (found in the raw
+namespace directory and in the day seals); a window no session captured is `not_captured`.  Publication is best effort
+(E1): an hour is built only once its deadline (H end + DEADLINE_S) has passed, deadline-first and at most MAX_BUILDS per
+run; missing inputs are recorded as `missing`.  A built hour is rebuilt as v(k+1) when an evidence file of its
+generation changed (size or mtime) or a new relevant file appeared -- a best-effort trigger only: the reader
+(rv4_research.py) checks freshness by sha256 itself (C5) and never depends on this producer for correctness.
+
+Per (session S, window W), every input is recorded with its file, sha256 and state (C3: passed, failed, missing,
+invalid):
+  segments_result  segments_<S>_<H>.json of the hourly validation: bound to S and H, the window present; passed only
+                   if W is `validated` and `qualified` (G10 evidence bound to the view, floors met, no unresolved
+                   provenance: segments.py B5); failed otherwise, with the reasons;
+  segments_file    the result's segments file, sha256 equal to the result's record;
+  coverage_dev     coverage_dev_<h>.json for every hour h touched by [W - 120 s, W + 900 s): S present with status ok;
+  seal             the dev day seal of every touched day: S's session seal `complete`, and the seal on Drive with the
+                   same md5 (one Drive listing per run; an unavailable listing is `missing`).
+Per leg L (UP, DN; asset from the result), `admitted`: the segments of the segments file with feed PM:<slug>, the
+leg's asset and an epoch not quarantined for L, intersecting W's mapped monotonic range [m0, m1).  A segment's end is
+its loss-onset bound when it ended in a loss (segments.py: [onset bound, detection) is unknown, not admitted).  No
+admitted segment fails the leg.  Positions are (o, i): the state after event i of envelope o (segments.py R2).
+The label stores the input states and the admitted segments; the reader recomputes the C4 predicate from them.
+Evidence generation G: every evidence path consulted, with sha256, size and mtime (None when absent), and the Drive
+seal md5 values used.
+
+Usage: eligibility.py LABEL_DIR --seg SEG_DIR --cov COV_DIR --raw RAW_DEV_DIR --seals SEAL_DEV_DIR
+                      [--drive-seals REMOTE]          Exit 0 = ok; 1 = error.
+"""
+from __future__ import annotations
+
+import calendar
+import gzip
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Optional
+
+RULE = "r2"
+SINCE = "2026101600"                      # the first labelled hour (hourly validation started 20261016)
+DEADLINE_S = 22 * 3600                    # after the end of H (20 h validation window + sweep)
+MAX_BUILDS = 12
+WINDOW_S, PRE_S = 900, 120
+FILE_RE = re.compile(r"^(?P<stream>[a-z]+)_(?P<session>.+)_(?P<hour>\d{10})_(?P<part>\d{3})\.(?P<rest>.+)$")
+LABEL_RE = re.compile(r"^eligibility_(?P<hour>\d{10})_v(?P<k>[1-9]\d*)\.json$")
+DRIVE_SEALS = "drive:Recorder v4 raw/dev/seal"
+
+
+def sha256(p: Path) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as fh:
+        for b in iter(lambda: fh.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def hstart(hour: str) -> int:
+    return calendar.timegm(time.strptime(hour, "%Y%m%d%H"))
+
+
+def hname(ts: float) -> str:
+    return time.strftime("%Y%m%d%H", time.gmtime(ts))
+
+
+class Store:
+    """The evidence directories, with a record of every file consulted (the evidence generation G).  Files are named
+    by root and relative path ("seg:session_x/segments_x_H.json"), so a reader elsewhere maps the roots to its copies."""
+
+    def __init__(self, seg: Path, cov: Path, raw: Path, seals: Path, drive_md5) -> None:
+        """drive_md5: the Drive seal listing {name: md5}, None (unavailable), or a callable that lists it on first
+        use (one Drive call per run, and only when a label is built)."""
+        self.seg, self.cov, self.raw, self.seals = seg, cov, raw, seals
+        self._drive, self._drive_loaded = drive_md5, not callable(drive_md5)
+        self.roots = {"seg": seg, "cov": cov, "raw": raw, "seals": seals}
+        self.g: dict = {}
+
+    @property
+    def drive_md5(self) -> Optional[dict]:
+        if not self._drive_loaded:
+            self._drive, self._drive_loaded = self._drive(), True
+        return self._drive
+
+    def rel(self, p: Path) -> str:
+        for name, root in self.roots.items():
+            try:
+                return f"{name}:{Path(p).relative_to(root).as_posix()}"
+            except ValueError:
+                continue
+        raise ValueError(f"{p} is under no evidence root")
+
+    def path(self, key: str) -> Path:
+        name, _, rel = key.partition(":")
+        return self.roots[name] / rel
+
+    def see(self, p: Path) -> Optional[str]:
+        """sha256 of p (None when absent), recorded in G under its key."""
+        try:
+            st = p.stat()
+            h = sha256(p)
+        except OSError:
+            self.g[self.rel(p)] = None
+            return None
+        self.g[self.rel(p)] = {"sha256": h, "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+        return h
+
+    def load(self, p: Path) -> tuple:
+        """(state, doc or None, sha256 or None): missing, invalid or passed (readable JSON)."""
+        h = self.see(p)
+        if h is None:
+            return "missing", None, None
+        try:
+            return "passed", json.loads(p.read_text(encoding="utf-8")), h
+        except (OSError, ValueError):
+            return "invalid", None, h
+
+
+def sessions_of_hour(st: Store, hour: str) -> list:
+    """Every dev session with chunks in the hour: from the raw directory and from the day seal."""
+    found = set()
+    for sd in st.raw.glob("session_*"):
+        if sd.is_dir() and any((m := FILE_RE.match(n)) and m.group("hour") == hour for n in os.listdir(sd)):
+            found.add(sd.name[len("session_"):])
+    state, seal, _ = st.load(st.seals / f"{hour[:8]}.json")
+    if state == "passed" and isinstance(seal, dict):
+        for sid, x in (seal.get("sessions") or {}).items():
+            if any(isinstance(c, dict) and c.get("hour") == hour for c in (x.get("chunks") or [])):
+                found.add(sid)
+    return sorted(found)
+
+
+def touched_hours(w: int) -> list:
+    return sorted({hname(w - PRE_S), hname(w + WINDOW_S - 1)})
+
+
+def admitted_segments(seg_path: Path, slug: str, asset: str, quarantined: list, m0: int, m1: int) -> tuple:
+    """(state, segments): the admitted segments of a leg inside W's mapped range, in position order."""
+    out = []
+    try:
+        with gzip.open(seg_path, "rt", encoding="utf-8") as fh:
+            for line in fh:
+                s = json.loads(line)
+                if s.get("feed") != f"PM:{slug}" or str(s.get("asset")) != asset or s.get("epoch") in quarantined:
+                    continue
+                onset = s.get("loss_onset_lower")
+                end = {"o": onset["o"], "i": None, "m": onset["m"], "kind": "loss_onset"} if onset else \
+                    {**{k: s["end"][k] for k in ("o", "i", "m")}, "kind": "segment_end"}
+                if end["m"] <= m0 or s["start"]["m"] >= m1 or end["m"] <= s["start"]["m"]:
+                    continue
+                out.append({"feed": s["feed"], "epoch": s["epoch"], "asset": asset,
+                            "start": {k: s["start"][k] for k in ("o", "i", "m")}, "start_reason": s.get("start_reason"),
+                            "end": end, "end_reason": s.get("end_reason")})
+    except (OSError, ValueError, KeyError, TypeError, EOFError):
+        return "invalid", []
+    out.sort(key=lambda x: (x["start"]["o"], x["start"]["i"]))
+    return ("passed" if out else "failed"), out
+
+
+def window_record(st: Store, sid: str, hour: str, w: int) -> dict:
+    inputs, legs = [], {}
+    rp = st.seg / f"session_{sid}" / f"segments_{sid}_{hour}.json"
+    state, res, h = st.load(rp)
+    rec = {"kind": "segments_result", "file": st.rel(rp), "sha256": h, "state": state, "detail": None}
+    win = None
+    if state == "passed":
+        if not isinstance(res, dict) or res.get("session") != sid or res.get("hour") != hour:
+            rec.update(state="invalid", detail="not bound to this session and hour")
+        else:
+            win = next((x for x in res.get("windows") or [] if x.get("window_ts") == w), None)
+            if win is None:
+                rec.update(state="invalid", detail="the window is not in the result")
+            elif win.get("status") != "validated" or win.get("qualified") is not True:
+                rec.update(state="failed", detail={"status": win.get("status"), "reason": win.get("reason"),
+                                                   "unqualified_reasons": win.get("unqualified_reasons")})
+    inputs.append(rec)
+    seg_path = None
+    if rec["state"] == "passed":
+        sf = res.get("segments_file") or {}
+        seg_path = st.seg / f"session_{sid}" / str(sf.get("file"))
+        hs = st.see(seg_path) if sf.get("file") else None
+        srec = {"kind": "segments_file", "file": st.rel(seg_path), "sha256": hs,
+                "state": "missing" if hs is None else "passed" if hs == sf.get("sha256") else "invalid",
+                "detail": None if hs is None or hs == sf.get("sha256") else "sha256 differs from the result's record"}
+        inputs.append(srec)
+        if srec["state"] != "passed":
+            seg_path = None
+    for hh in touched_hours(w):
+        cp = st.cov / f"coverage_dev_{hh}.json"
+        state, cov, h = st.load(cp)
+        crec = {"kind": "coverage_dev", "hour": hh, "file": st.rel(cp), "sha256": h, "state": state, "detail": None}
+        if state == "passed":
+            ses = ((cov or {}).get("sessions") or {}).get(f"session_{sid}")
+            if not isinstance(ses, dict) and sid not in sessions_of_hour(st, hh):
+                crec.update(state="failed", detail="the session has no capture in that hour (the window's span is "
+                                                   "not covered by it)")
+            elif not isinstance(ses, dict):
+                crec.update(state="invalid", detail="the session has chunks in that hour but is not in the coverage "
+                                                    "file")
+            elif ses.get("status") != "ok":
+                crec.update(state="failed", detail={"status": ses.get("status"), "problems": ses.get("problems")})
+        inputs.append(crec)
+    for day in sorted({hh[:8] for hh in touched_hours(w)}):
+        p = st.seals / f"{day}.json"
+        state, seal, h = st.load(p)
+        srec = {"kind": "seal", "day": day, "file": st.rel(p), "sha256": h, "state": state, "detail": None}
+        if state == "passed":
+            ses = ((seal or {}).get("sessions") or {}).get(sid)
+            md5 = hashlib.md5(p.read_bytes()).hexdigest()
+            if not isinstance(ses, dict):
+                srec.update(state="invalid", detail="the session is not in the seal")
+            elif ses.get("status") != "complete":
+                srec.update(state="failed", detail={"session_seal": ses.get("status"), "reasons": ses.get("reasons")})
+            elif st.drive_md5 is None:
+                srec.update(state="missing", detail="the Drive seal listing is unavailable")
+            elif st.drive_md5.get(f"{day}.json") is None:
+                srec.update(state="missing", detail="the seal is not on Drive")
+            elif st.drive_md5[f"{day}.json"] != md5:
+                srec.update(state="invalid", detail="the Drive seal's md5 differs")
+            srec["md5"] = md5
+            st.g[f"drive:{day}.json"] = (st.drive_md5 or {}).get(f"{day}.json")
+        inputs.append(srec)
+    for lg in (win or {}).get("legs") or []:
+        name, asset = lg.get("leg"), str(lg.get("asset"))
+        if seg_path is None:
+            legs[name] = {"asset": asset, "admitted": {"state": "missing", "segments": []}}
+            continue
+        mp = win.get("mapped") or {}
+        a_state, segs = admitted_segments(seg_path, win.get("slug"), asset, lg.get("quarantined_epochs") or [],
+                                          int(mp.get("m0", 0)), int(mp.get("m1", 0)))
+        legs[name] = {"asset": asset, "admitted_ns_by_segments_py": lg.get("admitted_ns"),
+                      "admitted": {"state": a_state, "segments": segs}}
+    return {"window_ts": w, "session": sid, "slug": (win or {}).get("slug"), "cid": (win or {}).get("cid"),
+            "mapped": (win or {}).get("mapped"), "view_chunks": (res or {}).get("inputs") if rec["state"] == "passed"
+            else None, "inputs": inputs, "legs": legs}
+
+
+def build(st: Store, hour: str, prev: Optional[tuple], now: float) -> dict:
+    st.g = {}
+    sids = sessions_of_hour(st, hour)
+    h0 = hstart(hour)
+    wins, nc = [], []
+    for k in range(4):
+        w = h0 + k * WINDOW_S
+        recs = [window_record(st, sid, hour, w) for sid in sids]
+        wins += recs
+        if not recs:
+            nc.append(w)
+    return {"tool": "eligibility.py", "tool_sha256": sha256(Path(__file__)), "rule_version": RULE,
+            "design": "DESIGN_RESEARCH_READY.md C1-C5, E1-E3 (QMS #139r2)", "uses_supported": ["book_m"],
+            "hour": hour, "version": (prev[0] + 1) if prev else 1,
+            "supersedes": {"file": prev[1].name, "sha256": sha256(prev[1])} if prev else None,
+            "made_at": now, "deadline": h0 + 3600 + DEADLINE_S, "sessions": sids,
+            "roots": {k: str(v) for k, v in st.roots.items()},
+            "windows": wins, "not_captured_windows": nc, "evidence_generation": st.g}
+
+
+def versions(label_dir: Path, hour: str) -> list:
+    out = []
+    for p in label_dir.glob(f"eligibility_{hour}_v*.json"):
+        m = LABEL_RE.match(p.name)
+        if m:
+            out.append((int(m.group("k")), p))
+    return sorted(out)
+
+
+def digest(gen: dict) -> dict:
+    """The content identity of a generation: path -> sha256 (or None), Drive md5 values as recorded."""
+    return {k: (v.get("sha256") if isinstance(v, dict) else v) for k, v in gen.items()}
+
+
+def changed(st: "Store", stats: dict) -> bool:
+    """Best-effort trigger: a recorded file changed size or mtime, appeared or vanished."""
+    for key, rec in stats.items():
+        if key.startswith("drive:"):
+            continue
+        try:
+            stt = os.stat(st.path(key))
+        except OSError:
+            if rec is not None:
+                return True
+            continue
+        if rec is None or stt.st_size != rec.get("size") or stt.st_mtime_ns != rec.get("mtime_ns"):
+            return True
+    return False
+
+
+def write_once(p: Path, doc: dict) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f".{p.name}.tmp{os.getpid()}")
+    tmp.write_text(json.dumps(doc, indent=1, default=str))
+    with open(tmp, "r+b") as fh:
+        os.fsync(fh.fileno())
+    os.link(tmp, p)
+    tmp.unlink()
+
+
+def drive_listing(remote: str, run=subprocess.run) -> Optional[dict]:
+    try:
+        out = run(["rclone", "md5sum", remote], capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if out.returncode != 0:
+        return None
+    md5 = {}
+    for ln in out.stdout.splitlines():
+        parts = ln.split(None, 1)
+        if len(parts) == 2:
+            md5[parts[1].strip()] = parts[0]
+    return md5
+
+
+def run(label_dir: Path, st: Store, now: Optional[float] = None, max_builds: int = MAX_BUILDS) -> list:
+    """(hour, what) for every hour acted on, oldest (most overdue) first.  A built hour is rebuilt when the stats of
+    its generation moved or a new relevant file appeared; a new version is written only when the content identity
+    (digest) differs.  The stat cache (labels/.stats/<H>.json, not a label) avoids re-hashing unchanged evidence."""
+    now = time.time() if now is None else now
+    out, n = [], 0
+    h, last = hstart(SINCE), int((now - DEADLINE_S) // 3600) * 3600 - 3600   # the newest hour past its deadline
+    cache = label_dir / ".stats"
+    index: dict = {}                                                  # hour -> segments result paths (one listing)
+    for sd in st.seg.glob("session_*"):
+        for p in sd.glob("segments_*.json"):
+            m = re.search(r"_(\d{10})(?:_v\d+)?\.json$", p.name)
+            if m and not p.name.endswith(".g10.json"):
+                index.setdefault(m.group(1), set()).add(st.rel(p))
+    while h <= last:
+        hour = hname(h)
+        h += 3600
+        vs = versions(label_dir, hour)
+        prev, prev_digest = None, None
+        if vs:
+            prev = vs[-1]
+            try:
+                prev_digest = digest(json.loads(prev[1].read_text(encoding="utf-8"))["evidence_generation"])
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                prev_digest = None                                    # an invalid newest version: supersede it
+            try:
+                stats = json.loads((cache / f"{hour}.json").read_text())
+            except (OSError, ValueError):
+                stats = None
+            if prev_digest is not None and stats is not None and not changed(st, stats) \
+                    and not (index.get(hour, set()) - set(stats)):
+                continue
+        if n >= max_builds:
+            out.append((hour, "deferred to the next run"))
+            continue
+        doc = build(st, hour, prev, now)
+        n += 1
+        if prev_digest is not None and digest(doc["evidence_generation"]) == prev_digest:
+            out.append((hour, "unchanged"))
+        else:
+            write_once(label_dir / f"eligibility_{hour}_v{doc['version']}.json", doc)
+            out.append((hour, f"v{doc['version']}"))
+        cache.mkdir(parents=True, exist_ok=True)
+        tmp = cache / f".{hour}.json.tmp{os.getpid()}"
+        tmp.write_text(json.dumps(doc["evidence_generation"]))
+        os.replace(tmp, cache / f"{hour}.json")
+    return out
+
+
+if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("label_dir")
+    ap.add_argument("--seg", required=True)
+    ap.add_argument("--cov", required=True)
+    ap.add_argument("--raw", required=True)
+    ap.add_argument("--seals", required=True)
+    ap.add_argument("--drive-seals", default=DRIVE_SEALS)
+    a = ap.parse_args()
+    try:
+        store = Store(Path(a.seg), Path(a.cov), Path(a.raw), Path(a.seals), lambda: drive_listing(a.drive_seals))
+        for hour, what in run(Path(a.label_dir), store):
+            print(f"eligibility {hour}: {what}", flush=True)
+    except Exception as e:  # noqa: BLE001
+        print(f"eligibility: ERROR {type(e).__name__}: {e}")
+        sys.exit(1)
+    sys.exit(0)

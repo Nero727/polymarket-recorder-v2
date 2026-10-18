@@ -1,0 +1,26 @@
+#!/bin/bash
+# Research labels, part 1: book_m (DESIGN_RESEARCH_READY.md E1; QMS #142).  Every 10 min, eligibility.py runs in a
+# capped scope (200 MB, no swap, half a core, RuntimeMaxSec 300 s, nice 19).  It reads evidence files only (validation
+# results and segments files, coverage, the dev day seals, the raw directory listing) and, when it builds a label, the
+# Drive seal listing.  It publishes labels/eligibility_<H>_v<k>.json for every hour past its deadline (at most 12 per
+# run, deadline-first).  New labels go to Drive "Recorder v4 quality/labels" (upload bounded to 300 s).  No heavy
+# lock: it reads no raw chunk.  Silent in the nightly maintenance window.
+# cron (ubuntu): */10 * * * * /home/ubuntu/rv4_quality/eligibility_run.sh >> /home/ubuntu/rv4_quality/eligibility_run.log 2>&1
+set -u -o pipefail
+Q=/home/ubuntu/rv4_quality; OUT=$Q/labels
+case $(date -u +%H) in 00|01|02) exit 0;; esac
+exec 9>$Q/.eligibility.lock; flock -n 9 || { echo "$(date -u +%FT%TZ) previous run still active; skipped"; exit 0; }
+mkdir -p "$OUT"
+sudo -n systemd-run --quiet --scope -p MemoryMax=200M -p MemorySwapMax=0 -p CPUQuota=50% -p RuntimeMaxSec=300 \
+  sudo -n -u ubuntu nice -n 19 /usr/bin/python3 -I $Q/eligibility.py "$OUT" --seg $Q/segments --cov $Q/coverage \
+  --raw /srv/rv4prod/raw/dev --seals /var/lib/rv4_seal/dev > "$OUT/.run.out" 2>&1
+rc=$?
+[ ! -s "$OUT/.run.out" ] || { cat "$OUT/.run.out"; echo "$(date -u +%FT%TZ) eligibility exit $rc"; }
+if grep -q ": v[0-9]" "$OUT/.run.out" || [ -e "$OUT/.upload_failed" ]; then
+  if timeout 300 rclone copy "$OUT" "drive:Recorder v4 quality/labels" --immutable --include "eligibility_*.json" -q; then
+    rm -f "$OUT/.upload_failed"
+  else
+    touch "$OUT/.upload_failed"; echo "$(date -u +%FT%TZ) labels upload failed (kept locally; the next run retries)"
+  fi
+fi
+exit 0

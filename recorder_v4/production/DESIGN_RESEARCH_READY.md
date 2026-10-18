@@ -240,3 +240,34 @@ and the window inside the input's scope.
     empty or partial file counts as missing (PARTIAL), and a valid zero stays a zero.
   - R2: chrony readings with a non-finite value or a negative skew are rejected (inconclusive with the reason), and
     a run whose transport terms or endpoints are not finite is inconclusive.
+
+## Implementation of E, part 1: the book_m use (built for code review QMS #142)
+- **eligibility.py** (producer; eligibility_run.sh every 10 min, capped scope; labels/eligibility_<H>_v<k>.json,
+  uploaded to Drive "Recorder v4 quality/labels"):
+  - every hour from 2026101600 is built once its deadline (H end + 22 h) has passed, deadline-first, at most 12 per
+    run;
+  - per (session, window): the inputs segments_result, segments_file, coverage_dev and seal (with the Drive md5),
+    each with file key, sha256 and state;
+  - per leg: the admitted segments from the segments file (feed PM:<slug>, the asset, epochs not quarantined,
+    intersecting [m0, m1)), each ended at its loss-onset bound when it ended in a loss;
+  - evidence keys are "<root>:<relative path>", so a reader maps the roots to its own copies;
+  - a coverage file that lacks the session counts as `failed` when the session had no capture in that hour (it
+    started later), and as `invalid` only when the session has chunks there;
+  - a new version is written only when the content identity (sha256 of every key, and the Drive md5) differs; a
+    stat cache, which is not a label, avoids re-hashing.
+- **rv4_research.py** (reader; a library):
+  - select(): enumerates the calendar windows itself; the newest version is authoritative with no fallback (an
+    invalid newest version or a broken supersession chain makes the hour `invalid`);
+  - the C4 predicate is recomputed from the recorded input states;
+  - C5 freshness by sha256 in current mode, a pinned label in historical mode;
+  - events(): one pass over the verified pm chunks of the view, walking the admitted segments in position order, with
+    reset, the anchoring snapshot, init and data, every event once;
+  - export(): events.jsonl.gz and manifest.json, with `.nonconforming` names under an override.
+- **Supported in part 1: book_m only.**  trades_tape and binance_trades follow in part 2; until then select() refuses
+  them.
+- **Dry run on the box** (2026-10-18 ~12:40 UTC, into /tmp, not installed): 38 hour labels (2026101600-2026101713)
+  in 4 bounded runs.
+  - 10-16: 0 eligible, 32 not eligible, 160 unknown.  G10 (needed for `qualified`) only started on 2026-10-17, and
+    hourly validation and coverage started during 10-16.
+  - 10-17 up to 13:00: 50 eligible, 42 not eligible (validation failed or unqualified 60 reasons; a leg fully
+    quarantined by R3 10), 76 unknown (not due yet).
