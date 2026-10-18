@@ -464,3 +464,45 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
   - The removal of the v2 writes keeps the disk well above the 6 GB guard on current evidence; that is no guarantee.
   - Report jobs already launched by cron are not stopped by a rollback.  They read only and write only their own
     output, which a rollback leaves in place.
+
+## A10. Operations batch 2 (built for QMS #151; DESIGN_RESEARCH_READY.md H1 approved at #150r2)
+- **session_boot.py** (new; root, /usr/local/lib/rv4prod; /etc/cron.d/rv4-session-boot, every minute): the
+  affirmative session-to-boot evidence of H1.
+  - Per run, the boot id; per recorder unit, its MainPID, its process start time and command line, and the raw session
+    directories it holds open.
+  - `observed` only when the boot id, MainPID, start time and command line are each the same before and after the
+    fd scan, and the command line names the unit's script (#150r2 note 1).  Otherwise `raced`, `unreadable` or
+    `inactive`, and nothing is attributed.
+  - Appended on a change and hourly to /var/lib/rv4_sessionboot/session_boot_<D>.jsonl (fsync), and copied to the
+    health folder.
+  - attribute() is the consumer's rule: a session under two boots or two processes is a conflict and fails closed.
+  - Probe on the box 2026-10-18 ~21:40 UTC (read-only, before any install): both units `observed`.  The start ticks
+    are 639 and 11782247 at 100 Hz, matching the main start 6.4 s after the 11:56:29 boot and the aux restart at
+    20:40:11.
+- **health_upload.py** (new), called by coverage_hourly.sh in place of `rclone copy --immutable`.
+  - Found 2026-10-18: --immutable refuses a changed file, so every growing health file stayed on Drive as first
+    uploaded.  Drive had aux_interruptions.jsonl at 860 bytes against 1701 on the box, and service_check.jsonl at 807
+    against 2572; the 20:14 run logged "health upload failed".  The box copies are complete.  The Drive copy of
+    aux_interruptions.jsonl is an exact prefix of the box file (md5 9802e4ab... over the first 860 bytes).
+  - Rule: upload a file that is absent; leave one with the same size and md5; replace a Drive copy only when it is a
+    strict prefix of the local snapshot (append-only growth).  Anything else is never overwritten: it is uploaded
+    beside the Drive copy as <name>.conflict_<md5 prefix> and reported.  Every upload is verified by a new listing.
+- **install_ops_b2.sh:** every change and any rollback run under coverage_hourly.sh's lock.  One run of session_boot
+  must observe both units before the cron file is installed (last).  A rollback moves the first run's records into
+  the run's records.
+- **Incident, hour 2026101817 G10 (my error).**
+  - install_aux_diag.sh replaced recorder_v4_proposed.py, test_recorder_v4.py and SHA256SUMS in /home/ubuntu/rv4_7b
+    at 20:40:11-12, while that hour's G10 stage ran (20:20:02-20:41:40).
+  - rv4_7b is the aux recorder's package AND the package of the quality tools.  g10_bound.py binds the package's
+    SHA256SUMS before and after its verification, so it stopped: "STOP: the view changed while it was verified",
+    rc 1.
+  - It is recorded: decisions.jsonl `failed 1`; the hour's result has g10.error.  The hour's segments result
+    validated at 20:53, without G10 evidence.
+  - Stored evidence of earlier hours is not affected.  segments.py receives only the G10 evidence of the same unit
+    run (`--g10-evidence` of the kept attempt; segments_unit.py ~line 851) and checks its binding against the package
+    in that run.  Every earlier unit finished before 20:40 (hour 16's segments stage at 20:16:23).  The labels check
+    eligibility.py's rule version, not the package.
+  - The G10 swap trial's first baseline stage is this one.  It failed for a non-memory reason, so it does not count
+    toward the 3 baseline stages.
+  - Rule from now: any install that changes /home/ubuntu/rv4_7b also holds the worker's heavy lock
+    ($Q/.heavy.lock), so no validation stage reads the package while it changes.
