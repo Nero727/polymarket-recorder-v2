@@ -234,3 +234,42 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
     files in the session directory) fails on 2f4eb2d and passes here.
   - Skipped hours either get validated later or are recorded explicitly by the sweep.
   - Installed by install_worker_p1.sh (only segments_hourly.sh).
+
+## A7. Box memory: the aux watch, and swap for validation only (QMS #144; operator 2026-10-18)
+- **Operator:** "move what you can to the swaps", then: "make it work with the resources given" (no larger instance).
+- **Measured** (the watchdog's minute health log, from the restart 10-17 11:56):
+  - Both recorders' anonymous memory follows a flattening curve.
+    - Main: 41 MB at start, 255 MB after 27 h, lately about 1 MB/h; its cap is 527 MiB.
+    - Aux: about 0.75 of main.  It reached its 200 MiB cap and was OOM-killed on 2026-10-18 14:33:34 UTC after 26.6 h.
+  - That restart: systemd restarted it at 14:33:39, and the open chunks were recovered.  The gap from the old session's
+    last envelope to the new one's first was 8.8 s (window 14:30, hour 14).  After the restart the aux was back at
+    42 MB within 27 minutes.
+- **#144 APPROVE WITH CHANGES** (R1-R4): both recorders keep swap off.  Swap is used for validation only, through a
+  separate, guarded trial.
+- **R1, built here: aux_mem_watch.py.**
+  - It runs as root from /etc/cron.d/rv4-aux-mem-watch, every 5 min at minutes 2, 7, ..., so never within 2 min of a
+    quarter hour.
+  - When aux anon >= 170 MiB: a clean `systemctl restart`, then a check that capture resumed (a new session whose pmb
+    and spot chunks have a first envelope and keep growing within 120 s).
+  - It does not restart when:
+    - the unit is not active (it never starts a stopped unit, e.g. one the disk guard stopped);
+    - free disk is below the aux guard plus 0.5 GB;
+    - a planned restart happened less than an hour ago.
+  - Every interruption is recorded, with the streams, the gap (envelope times) and the windows and hours it
+    overlaps.  The kinds are planned_start, then planned (restart rc, resumed), unplanned (cause from the journal,
+    e.g. oom-kill), inactive, and planned_incomplete (a run that died mid-restart).
+  - Records go to /var/lib/rv4_auxwatch/interruptions.jsonl, with a readable copy in
+    rv4_quality/health/aux_interruptions.jsonl.
+  - The main recorder is never touched; only a warning is printed when its headroom is below 100 MiB.
+  - Nothing reads namespace second as complete: the reader refuses trades_tape_backup and binance_trades, and
+    coverage and the chain check describe the capture as it is.
+  - The 14:33 OOM is backfilled once after install (`--backfill`).
+  - The leak diagnosis stays a separate task.
+- **Read-only check on the box** (2026-10-18 ~15:40 UTC, nothing written): unit state, aux 41 MiB and main 248 MiB
+  anon.  The 14:33 gap computed from the real sessions is 8.8 s (window 1792333800), and the journal cause reads
+  oom-kill.
+- **Next (R2-R4):**
+  - segments at 300 MiB without swap;
+  - a separately guarded G10 trial with bounded swap: device IO and both recorders' guards, aggregate swap
+    reservation, no restore during the trial, numeric bounds fixed in advance, and a rollback that stops the active
+    scope.
