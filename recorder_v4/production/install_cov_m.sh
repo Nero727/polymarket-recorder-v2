@@ -6,7 +6,10 @@
 # the new fields (earlier hours stay as they are, union-ineligible).
 #   - pinned: the new file, and the installed old file (it must be the expected version);
 #   - under coverage_hourly.sh's lock (no coverage run meanwhile): the old file is checked again, backed up
-#     (validated), replaced atomically and checked by an import; any failure restores the old file under the same lock.
+#     (validated), replaced atomically and checked by an import; any failure restores the old file under the same lock;
+#   - #152 R1: when the locked phase ends after a change without recording an outcome (e.g. killed), the parent takes
+#     the lock again and restores and verifies the old file before restored.ok; a failed restore leaves no
+#     restored.ok (a rerun then refuses).  "Nothing changed" is recorded only when no change was recorded.
 # No recorder, unit, cron or package change.
 # The workstation first copies coverage.py and this script into /home/ubuntu/rv4_cov_m_incoming/.
 # Run as: bash /home/ubuntu/rv4_cov_m_incoming/install_cov_m.sh
@@ -29,6 +32,13 @@ die() {
   [ -e $L/restored.ok ] && echo "the old coverage.py is back; a rerun may follow" >&2 || echo "RESTORE INCOMPLETE: see $L" >&2
   exit 1
 }
+
+if [ "${1:-}" = --recover ]; then                              # #152 R1: under the lock again, after a lost outcome
+  restore && { echo "the old coverage.py was restored and verified after the locked phase ended without an outcome" >&2
+               exit 0; }
+  echo "RESTORE INCOMPLETE: the locked phase ended without an outcome and the restore failed; see $L" >&2
+  exit 1
+fi
 
 if [ "${1:-}" = --locked ]; then
   if [ "$(sha256sum $Q/coverage.py | cut -c1-64)" != $OLD ]; then
@@ -62,6 +72,13 @@ SELF=$(readlink -f "$0")
 flock -w 900 $Q/.coverage.lock bash "$SELF" --locked
 rc=$?
 [ -e $L/done ] && { echo "coverage.py with epoch-interval evidence installed; records in $L"; exit 0; }
-[ -e $L/stopped.txt ] || { echo "STOP: the lock was not obtained (exit $rc); nothing changed" >&2
-                           echo "lock not obtained" >> $L/stopped.txt; date -u +%FT%TZ > $L/restored.ok; }
+[ -e $L/stopped.txt ] && exit 1                     # the locked phase recorded its outcome (restored.ok only if true)
+if [ -e $L/mutated ]; then                          # #152 R1: it ended after a change without an outcome (e.g. killed)
+  echo "the locked phase ended without an outcome after a change (exit $rc)" >> $L/stopped.txt
+  flock -w 900 $Q/.coverage.lock bash "$SELF" --recover
+  [ -e $L/restored.ok ] || echo "RESTORE INCOMPLETE (or the lock was not obtained for it): see $L" >&2
+  exit 1
+fi
+echo "STOP: the locked phase did not run or changed nothing (exit $rc); nothing changed" >&2   # no change recorded
+echo "locked phase without a change (exit $rc)" >> $L/stopped.txt; date -u +%FT%TZ > $L/restored.ok
 exit 1

@@ -1,7 +1,9 @@
 #!/bin/bash
 # Offline harness for install_cov_m.sh (QMS #152) in a sandbox (paths and pins set by sed): success; the new file does
 # not import (restored); not the reviewed file; the installed file not the expected version; the installed file
-# changes during the lock wait; the lock not obtained.  Stub: flock (can fail, or change the file while waiting).
+# changes during the lock wait; the lock not obtained; the locked phase killed after the change (restored), and killed
+# with its backup gone (no restored.ok; a rerun refuses).  Stubs: flock (can fail, or change the file while
+# waiting), python3 (can kill the locked phase at its import check, after the change).
 # Run from recorder_v4/production:  bash test_install_cov_m.sh
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -22,7 +24,14 @@ setup() {                               # $1: the new file to install (default: 
 shift
 exec "$@"
 EOF
-  printf '#!/bin/bash\nexec python "$@"\n' > $SB/bin/python3
+  cat > $SB/bin/python3 <<'EOF'
+#!/bin/bash
+if [ -e $SB/kill_child ] && [[ "$*" == *term_kind* ]]; then      # the locked phase is killed after the change
+  [ -e $SB/drop_backup ] && rm -f $SB/home/rv4prod_records/install_cov_m/coverage.py.before
+  kill -9 $PPID; exit 1
+fi
+exec python "$@"
+EOF
   chmod +x $SB/bin/*
   sed -e "s#/home/ubuntu#$SB/home#g" -e "s#mkdir -p -m 700#mkdir -p#" -e "s#^OLD=.*#OLD=$(sha $Q/coverage.py)#" \
       -e "s#^NEW=.*#NEW=$(sha $I/coverage.py)#" $HERE/install_cov_m.sh > $SB/install.sh
@@ -59,7 +68,19 @@ rm -rf $SB
 
 echo "F: the lock is not obtained -> STOP"
 setup; touch $SB/no_lock; rc=$(inst)
-check "exit 1, the old file" '[ "$rc" = 1 ] && old && grep -q "not obtained" $SB/out.txt'
+check "exit 1, the old file, nothing changed" '[ "$rc" = 1 ] && old && grep -q "nothing changed" $SB/out.txt && [ -e $(L)/restored.ok ]'
+rm -rf $SB
+
+echo "G: the locked phase is killed after the change -> restored and verified under the lock (#152 R1)"
+setup; touch $SB/kill_child; rc=$(inst)
+check "exit 1, the old file back, restored.ok, the lost outcome recorded" '[ "$rc" = 1 ] && old && [ -e $(L)/restored.ok ] && grep -q "without an outcome" $(L)/stopped.txt && ! grep -q "nothing changed" $SB/out.txt'
+rm -rf $SB
+
+echo "H: killed after the change and the restore fails -> no restored.ok, a rerun refuses"
+setup; touch $SB/kill_child $SB/drop_backup; rc=$(inst)
+check "exit 1, no restored.ok, RESTORE INCOMPLETE" '[ "$rc" = 1 ] && [ ! -e $(L)/restored.ok ] && grep -q "RESTORE INCOMPLETE" $SB/out.txt'
+rm -f $SB/kill_child; rc=$(inst)
+check "the rerun refuses" '[ "$rc" = 1 ] && grep -q "is not a restored failed run" $SB/out.txt'
 rm -rf $SB
 
 [ $fail = 0 ] && echo "ALL PASS" || { echo "FAILURES"; exit 1; }
