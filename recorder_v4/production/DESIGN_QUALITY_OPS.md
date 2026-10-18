@@ -217,8 +217,10 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
     counts toward the 2 per call, failed or not.
   - So malformed seals are reported and retried on every pass, never marked, and can no longer keep a later valid
     seal from its turn.
-  - Accounted seals are skipped by size and mtime without hashing.  A changed one is hashed and opened again if its
-    content differs.
-  - halted() runs before every open seal is hashed and parsed, before every session directory and before every
-    record.  The accounted fast path runs without it (#138r2 note: corrects the #138r1 claim).
+  - (#138r3-1) A marked seal counts as accounted only while its content still has the marked sha256: every call
+    hashes every in-scope seal again, so size and mtime prove nothing.  A changed seal is open again.  The sweep reads
+    a seal once and hashes and parses the same bytes.
+  - halted() runs before every seal is hashed, before every open seal is parsed, before every session directory and
+    before every record (#138r3 N2).  Every open seal is attempted within ceil(open / 2) calls that no limit ends
+    early (N1).
   - SWEEP_SINCE now also applies to the hours found in the session directories on the box.

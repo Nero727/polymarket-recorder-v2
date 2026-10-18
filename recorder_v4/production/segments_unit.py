@@ -651,16 +651,11 @@ def want_fresh(p: Optional[Path]) -> bool:
 
 
 def accounted(seal: Path, mark: Path) -> bool:
-    """True when the mark says every session-hour of this seal has a result and the seal is the one marked: same size
-    and mtime (no hashing), or -- if those changed -- the same sha256."""
+    """True when the mark says every session-hour of this seal has a result AND the seal's content is the content that
+    was marked (sha256 of the seal now == the marked digest; QMS #138r3-1: size and mtime prove nothing)."""
     try:
         m = json.loads(mark.read_text())
-        stt = seal.stat()
-        if not isinstance(m, dict):
-            return False
-        if m.get("size") == stt.st_size and m.get("mtime_ns") == stt.st_mtime_ns:
-            return True
-        return m.get("seal_sha256") == sha256_file(seal)
+        return isinstance(m, dict) and m.get("seal_sha256") == sha256_file(seal)
     except (OSError, ValueError):
         return False
 
@@ -672,16 +667,17 @@ def sweep(raw_ns_dir: Path, out_dir: Path, now: Optional[float] = None, seal_ns_
     session-hour that ended more than LOOKBACK_S ago and has no result is written once as `unvalidated`, because
     segments_hourly.sh never tries it again.
     Durable discovery (#138r1-2, #138r2-1): every day seal of SEAL_NS_DIR from `since` on stays open until all of its
-    session-hours have a result; then OUT_DIR/.swept/<day>.json (the seal's sha256, size and mtime) marks the day as
-    accounted, and it is skipped from then on (by size and mtime; a changed seal is hashed and, if its content
-    differs, opened again).  Open seals are attempted in ROTATION: a call starts after the day it attempted last
+    session-hours have a result; then OUT_DIR/.swept/<day>.json (the seal's sha256) marks the day as accounted.  A
+    marked seal is skipped only while its content still has that sha256 -- every call hashes it again (#138r3-1); a
+    changed seal is open again.  Open seals are attempted in ROTATION: a call starts after the day it attempted last
     (OUT_DIR/.swept/.cursor) and wraps around, at most max_days attempts per call, failed or not; so an unreadable
-    seal, which is reported and never marked, is retried on every pass but can never keep a later seal from its turn.
+    seal, which is reported and never marked, is retried on every pass but can never keep a later seal from its turn
+    (every open seal is attempted within ceil(open / max_days) calls that no limit ends early).
     Then the session directories on the box are listed (hours not sealed yet).  Hours before `since` are skipped
     everywhere.
-    Bounded (#138r1-1): halted() -- the deadline, a waiting restore, the off switch -- is checked before every open
-    seal is hashed and parsed, before every session directory is listed and before every record; the record limit and
-    the disk reserve before every record.  The accounted fast path (a stat per seal) runs without these checks.
+    Bounded (#138r1-1, #138r3 N2): halted() -- the deadline, a waiting restore, the off switch -- is checked before
+    every seal is hashed for the accounted check, before every open seal is parsed, before every session directory
+    is listed and before every record; the record limit and the disk reserve before every record.
     Memory and run time are capped by the scope segments_hourly.sh runs it in; it runs under the heavy lock."""
     now = time.time() if now is None else now
     why = "not validated within 20 h (backlog, repeated deferral, or before hourly validation started)"
@@ -730,13 +726,19 @@ def sweep(raw_ns_dir: Path, out_dir: Path, now: Optional[float] = None, seal_ns_
     open_days = []
     for p in seals:
         day = p.name[:-len(".json")]
-        if re.fullmatch(r"\d{8}", day) and not (since and day < since) and not accounted(p, swept / f"{day}.json"):
+        if not re.fullmatch(r"\d{8}", day) or (since and day < since):
+            continue
+        st["stop"] = halted()                                        # before every hash (#138r3 N2)
+        if st["stop"]:
+            break
+        if not accounted(p, swept / f"{day}.json"):
             open_days.append((day, p))
     try:
         cursor = (swept / ".cursor").read_text().strip()
     except OSError:
         cursor = ""
-    order = [x for x in open_days if x[0] > cursor] + [x for x in open_days if x[0] <= cursor]   # rotation (#138r2-1)
+    order = [] if st["stop"] else (                                  # rotation (#138r2-1); nothing after a halt
+        [x for x in open_days if x[0] > cursor] + [x for x in open_days if x[0] <= cursor])
     for k, (day, p) in enumerate(order):
         if k >= max_days:
             yield f"sweep paused: {max_days} unaccounted day seals per run (the next run resumes)"
@@ -749,8 +751,9 @@ def sweep(raw_ns_dir: Path, out_dir: Path, now: Optional[float] = None, seal_ns_
         tmp.write_text(day)
         os.replace(tmp, swept / ".cursor")                           # the next call starts after this day
         try:
-            sha, stt = sha256_file(p), p.stat()
-            doc = json.loads(p.read_text())
+            raw_seal = p.read_bytes()                                # one read: the digest is of what is parsed
+            sha = hashlib.sha256(raw_seal).hexdigest()
+            doc = json.loads(raw_seal.decode("utf-8"))
             pairs = sorted({(str(c["hour"]), sid) for sid, x in (doc.get("sessions") or {}).items()
                             for c in (x.get("chunks") or []) if re.fullmatch(r"\d{10}", str(c.get("hour")))})
         except (OSError, ValueError, AttributeError, TypeError, KeyError) as e:
@@ -766,8 +769,7 @@ def sweep(raw_ns_dir: Path, out_dir: Path, now: Optional[float] = None, seal_ns_
         if not st["pending"]:
             mark = swept / f"{day}.json"
             tmp = mark.with_name(f".{mark.name}.tmp{os.getpid()}")
-            tmp.write_text(json.dumps({"day": day, "seal_sha256": sha, "size": stt.st_size, "mtime_ns": stt.st_mtime_ns,
-                                       "session_hours": len(pairs), "at": time.time()}))
+            tmp.write_text(json.dumps({"day": day, "seal_sha256": sha, "session_hours": len(pairs), "at": time.time()}))
             os.replace(tmp, mark)
             yield f"day {day} accounted ({len(pairs)} session-hours)"
     if not st["stop"]:

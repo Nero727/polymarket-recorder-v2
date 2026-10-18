@@ -516,6 +516,37 @@ def test_failing_seals_cannot_starve_a_later_valid_seal(tmp_path):
     assert sum("20261017.json unreadable" in x for x in lines) >= 1                    # still retried, still open
 
 
+def test_a_changed_seal_of_the_same_size_and_mtime_is_opened_again(tmp_path):
+    raw, seals, out = seal_world(tmp_path, {"20261018": ["2026101804"]})            # no chunks on the box
+    p = seals / "20261018.json"
+    assert list(U.sweep(raw, out, now=LATE, seal_ns_dir=seals)) == [
+        f"aged out session_{SID} 2026101804", "day 20261018 accounted (1 session-hours)"]
+    before = p.stat()
+    body = p.read_text()
+    changed = body.replace("2026101804", "2026101805")
+    assert len(changed) == len(body)
+    p.write_text(changed)
+    import os
+    os.utime(p, ns=(before.st_atime_ns, before.st_mtime_ns))                         # same size, same mtime
+    assert p.stat().st_size == before.st_size and p.stat().st_mtime_ns == before.st_mtime_ns
+    assert list(U.sweep(raw, out, now=LATE, seal_ns_dir=seals)) == [
+        f"aged out session_{SID} 2026101805", "day 20261018 accounted (1 session-hours)"]   # content decides
+    assert list(U.sweep(raw, out, now=LATE, seal_ns_dir=seals)) == []
+    assert [x["hour"] for x in decisions(tmp_path) if x["stage"] == "sweep"] == ["2026101804", "2026101805"]
+
+
+def test_a_waiting_restore_stops_the_sweep_before_any_seal_is_hashed(tmp_path, monkeypatch):
+    raw, seals, out = seal_world(tmp_path, {"20261016": ["2026101601"], "20261017": ["2026101701"]})
+    hashed = []
+    real = U.sha256_file
+    monkeypatch.setattr(U, "sha256_file", lambda q: hashed.append(Path(q).name) or real(q))
+    want = tmp_path / ".heavy.want"
+    want.write_text("1")
+    assert list(U.sweep(raw, out, now=LATE, seal_ns_dir=seals, want=want)) == [
+        "sweep stopped: a restore is waiting (the next run resumes)"]
+    assert hashed == []
+
+
 def test_since_applies_to_hours_on_the_box_too(tmp_path):
     sd = world(tmp_path)                                                              # hours 2026101513..15
     later = calendar.timegm((2026, 10, 25, 0, 0, 0))
