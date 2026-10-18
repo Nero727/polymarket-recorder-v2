@@ -1,15 +1,15 @@
 """rv4_research.py -- the enforced research reader (DESIGN_RESEARCH_READY.md C1-C5, E3-E4; QMS #139r2): part 1 `book_m`
-(QMS #142r2), part 2 `trades_tape_main` and `binance_trades` (QMS #143).  The only supported read path for research
-datasets built from recorder v4.
+(QMS #142r2), part 2 `trades_tape_main` (QMS #143r1).  The only supported read path for research datasets built from
+recorder v4.
 
 Roots: the label's evidence keys are "<root>:<relative path>"; the caller maps the roots seg, cov, raw and seals (and
-chain for trades_tape_main, cont for binance_trades) to its copies (on the box: the producer's own directories).
+chain for trades_tape_main) to its copies (on the box: the producer's own directories).
 
 select(label_dir, roots, start_ts, end_ts, use="book_m", as_of=None) -> list of items, one per expected
-(window, session, leg) -- (window, session) for binance_trades -- plus one per window with no item (not_captured,
-unknown or invalid):
-  - uses: book_m, trades_tape_main, binance_trades.  trades_tape_backup is refused (the backup stream's chunks are
-    compacted by stage 3 and its namespace has no labels), as is every other use;
+(window, session, leg), plus one per window with no item (not_captured, unknown or invalid):
+  - uses: book_m, trades_tape_main.  Refused: binance_trades (QMS #143 R1: no sound bound ties the receive interval to
+    the trade times the continuity evidence counts), trades_tape_backup (the backup stream's chunks are compacted by
+    stage 3 and its namespace has no labels), and every other use;
   - every 15-minute window starting in [start_ts, end_ts) is enumerated from the calendar, independently of the
     producer (E4).  A window whose hour has no label is `unknown`; a window no session captured is `not_captured`;
   - the newest label version of the hour is authoritative.  If it is unreadable or fails validation (tool, rule,
@@ -21,9 +21,11 @@ unknown or invalid):
     derived part (admitted segments; epochs) counts only when the inputs it is derived from passed; otherwise those
     inputs decide (QMS #143: a failed result no longer makes the leg `unknown`);
   - trades_tape_main items carry the chain-check statement: `checked_no_certain_misses_main` or `not_checked` (an
-    unchecked window gets no individual completeness statement; only F1's descriptive figures apply);
+    unchecked window gets no individual completeness statement; only F1's descriptive figures apply).  The statement
+    covers the dev namespace and the sampled core settlements over the check's receive interval: it is neither a
+    completeness certificate nor proof that the session was notified of every trade within W (QMS #143 Q3);
   - freshness (C5), current mode: every evidence key of the label's generation that is relevant to the use (book_m:
-    seg, cov, seals; trades_tape_main: also chain; binance_trades: also cont) is re-hashed.  A changed, vanished or
+    seg, cov, seals; trades_tape_main: also chain) is re-hashed.  A changed, vanished or
     newly present file, or a segments result of the hour that the generation lacks, makes the hour's items `stale`.
     The Drive seal md5 is not re-checked (seals on Drive are uploaded with --immutable);
   - historical mode (as_of is a dict {hour: label sha256}, possibly empty): every requested hour must be pinned; an
@@ -44,11 +46,10 @@ events(item, roots, override=None), book_m: C2 blocks:
   - W membership is by the envelope's monotonic m in [m0, m1).  Only events touching the leg's asset are yielded (a
     book for it, or a price_change with a change for it).
 events(), trades_tape_main: every last_trade_price event of the leg's asset in an envelope of the market's feed with
-  m in [m0, m1), as `data`, in envelope order.  binance_trades: every BIN_TRADE trade event with m in [m0, m1).
-For every use: every chunk read (pm_ for the market feed, spot_ for BIN_TRADE) is a chunk of the view, verified against
-the label's bound gz_sha256 before it is read; a mismatch, a missing chunk, a view without chunks of the stream, or
-(book_m) an anchoring snapshot that is not a book of the asset raises IntegrityError.  A non-eligible item raises
-NotEligible unless override=Override(reason) is given.
+  m in [m0, m1), as `data`, in envelope order.
+For every use: every pm chunk read is a chunk of the view, verified against the label's bound gz_sha256 before it is
+read; a mismatch, a missing chunk, a view without pm chunks, or (book_m) an anchoring snapshot that is not a book of the
+asset raises IntegrityError.  A non-eligible item raises NotEligible unless override=Override(reason) is given.
 export(dest_dir, items, roots, override=None) writes events.jsonl.gz and manifest.json (E4).  An export with an
 override is `status: nonconforming`, and its file names end in .nonconforming.
 """
@@ -68,16 +69,18 @@ from pathlib import Path
 from typing import Iterator, Optional
 
 RULE = "r2"
-USES = ("book_m", "trades_tape_main", "binance_trades")
+USES = ("book_m", "trades_tape_main")
 REFUSED = {"trades_tape_backup": "not supported: the backup stream's chunks are compacted by stage 3 and its namespace "
-                                 "has no labels"}
+                                 "has no labels",
+           "binance_trades": "not supported: no sound bound ties the receive interval [m0, m1) to the trade times the "
+                             "continuity evidence counts (QMS #143 R1)"}
 WINDOW_S, PRE_S = 900, 120
 LABEL_RE = re.compile(r"^eligibility_(?P<hour>\d{10})_v(?P<k>[1-9]\d*)\.json$")
 SHA_RE = re.compile(r"[0-9a-f]{64}")
 STATE_OF_INPUT = {"invalid": "invalid", "missing": "unknown", "failed": "not_eligible", "passed": "eligible"}
 PRECEDENCE = ("invalid", "unknown", "stale", "not_eligible", "eligible")
 STATEMENTS = {"passed": ("checked_no_certain_misses_main", "not_checked"), "failed": ("checked_certain_misses_main",)}
-IRRELEVANT_ROOTS = {"book_m": ("chain", "cont"), "trades_tape_main": ("cont",), "binance_trades": ("chain",)}
+IRRELEVANT_ROOTS = {"book_m": ("chain",), "trades_tape_main": ()}
 
 
 class NotEligible(Exception):
@@ -204,15 +207,12 @@ def required(use: str, w: int) -> set:
     if use == "book_m":
         hs = {hour_of(w - PRE_S), hour_of(w + WINDOW_S - 1)}
         return {("segments_result", None)} | {("coverage_dev", h) for h in hs} | {("seal", h[:8]) for h in hs}
-    base = {("segments_gate", None), ("coverage_dev", hour), ("seal", hour[:8])}
-    if use == "trades_tape_main":
-        return base | {("chain_check_main", None)}
-    return base | {("continuity", h) for h in (hour_of(w - PRE_S), hour_of(w + WINDOW_S + PRE_S - 1))}
+    return {("segments_gate", None), ("coverage_dev", hour), ("seal", hour[:8]), ("chain_check_main", None)}
 
 
 def key_of(x: dict) -> tuple:
     k = x.get("kind")
-    return k, (x.get("hour") if k in ("coverage_dev", "continuity") else x.get("day") if k == "seal" else None)
+    return k, (x.get("hour") if k == "coverage_dev" else x.get("day") if k == "seal" else None)
 
 
 def evaluate(win: dict, leg: Optional[str], use: str = "book_m") -> tuple:
@@ -242,7 +242,7 @@ def evaluate(win: dict, leg: Optional[str], use: str = "book_m") -> tuple:
             reasons.append({"input": "segments_file", "state": "absent from the label"})
         derived_from_passed = up.get("segments_result") == "passed" and up.get("segments_file") == "passed"
         part = "admitted"
-    elif use == "trades_tape_main":
+    else:
         chain = next((x for x in inputs if x.get("kind") == "chain_check_main"), None)
         if chain is not None and chain.get("state") in STATEMENTS \
                 and (chain.get("statement") not in STATEMENTS[chain["state"]]
@@ -251,8 +251,6 @@ def evaluate(win: dict, leg: Optional[str], use: str = "book_m") -> tuple:
             reasons.append({"input": "chain_check_main", "state": "its statement does not match its state"})
         derived_from_passed = up.get("segments_gate") == "passed"
         part = "epochs"
-    else:
-        return worst(states), reasons                                  # no per-leg part
     if derived_from_passed:                                           # otherwise the inputs above decide (QMS #143)
         lg = (sec.get("legs") or {}).get(leg)
         a = ((lg or {}).get(part) or {}).get("state")
@@ -303,7 +301,7 @@ def select(label_dir, roots: dict, start_ts: float, end_ts: float, use: str = "b
                           "reasons": [{"label": "the window is neither covered nor not_captured"}]})
             continue
         for win in wins:
-            for leg in ((None,) if use == "binance_trades" else ("UP", "DN")):
+            for leg in ("UP", "DN"):
                 state, reasons = evaluate(win, leg, use)
                 if stale and PRECEDENCE.index("stale") < PRECEDENCE.index(state):
                     state = "stale"
@@ -380,16 +378,10 @@ def events(item: dict, roots: dict, override: Optional[Override] = None) -> Iter
         yield from book_events(item, win, raw_session)
         return
     m0, m1 = mapped(win)
-    if use == "trades_tape_main":
-        asset = win[use]["legs"][item["leg"]]["asset"]
-        for env, idx, ev in feed_events(win.get("view_chunks") or [], raw_session, f"PM:{win['slug']}", "pm_"):
-            if m0 <= env["m"] < m1 and str(ev.get("event_type")) == "last_trade_price" \
-                    and str(ev.get("asset_id")) == asset:
-                yield {"kind": "data", "o": env["o"], "i": idx, "t": env["t"], "m": env["m"], "event": ev}
-    else:
-        for env, idx, ev in feed_events(win.get("view_chunks") or [], raw_session, "BIN_TRADE", "spot_"):
-            if m0 <= env["m"] < m1 and ev.get("e") == "trade":
-                yield {"kind": "data", "o": env["o"], "i": idx, "t": env["t"], "m": env["m"], "event": ev}
+    asset = win[use]["legs"][item["leg"]]["asset"]
+    for env, idx, ev in feed_events(win.get("view_chunks") or [], raw_session, f"PM:{win['slug']}", "pm_"):
+        if m0 <= env["m"] < m1 and str(ev.get("event_type")) == "last_trade_price" and str(ev.get("asset_id")) == asset:
+            yield {"kind": "data", "o": env["o"], "i": idx, "t": env["t"], "m": env["m"], "event": ev}
 
 
 def book_events(item: dict, win: dict, raw_session: Path) -> Iterator[dict]:
@@ -435,11 +427,9 @@ def details(it: dict) -> dict:
     win, use = it["_win"], it["use"]
     if use == "book_m":
         return {"admitted_segments": (win["legs"][it["leg"]].get("admitted") or {}).get("segments")}
-    if use == "trades_tape_main":
-        return {"statement": it.get("statement"), "epochs": win[use]["legs"][it["leg"]].get("epochs"),
-                "mapped": win.get("mapped")}
-    return {"continuity": [{k: x.get(k) for k in ("hour", "file", "sha256")} for x in win[use]["inputs"]
-                           if x.get("kind") == "continuity"], "mapped": win.get("mapped")}
+    chain = next((x for x in win[use]["inputs"] if x.get("kind") == "chain_check_main"), {})
+    return {"statement": it.get("statement"), "statement_scope": chain.get("scope"),
+            "epochs": win[use]["legs"][it["leg"]].get("epochs"), "mapped": win.get("mapped")}
 
 
 def export(dest_dir, items: list, roots: dict, override: Optional[Override] = None) -> dict:

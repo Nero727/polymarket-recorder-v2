@@ -1,8 +1,8 @@
-"""Tests of eligibility.py and rv4_research.py: part 1 book_m, part 2 trades_tape_main and binance_trades
-(DESIGN_RESEARCH_READY.md C1-C5, E1-E4; QMS #139r2, #142, #143).
+"""Tests of eligibility.py and rv4_research.py: part 1 book_m, part 2 trades_tape_main (DESIGN_RESEARCH_READY.md
+C1-C5, E1-E4; QMS #139r2, #142, #143r1).
 
 A fixture session with three hours of pm and spot chunks for one market, its validation result and segments file,
-coverage files, the day seal, a Drive md5 listing, Binance continuity reports and a chain-check report.
+coverage files, the day seal, a Drive md5 listing and a chain-check report.
 Run: python -m pytest -q test_eligibility_research.py
 """
 import calendar
@@ -69,7 +69,7 @@ def tof(o):
 
 def world(tmp, quarantined_up=(), cov_status="ok", seal_status="complete", qualified=True, reasons=(), unknown_up=0,
           chain=("NO_CERTAIN_MISS", 0), tokens=None):
-    roots = {k: tmp / k for k in ("seg", "cov", "raw", "seals", "chain", "cont")}
+    roots = {k: tmp / k for k in ("seg", "cov", "raw", "seals", "chain")}
     for p in roots.values():
         p.mkdir(parents=True, exist_ok=True)
     sd = roots["raw"] / f"session_{SID}"
@@ -116,10 +116,6 @@ def world(tmp, quarantined_up=(), cov_status="ok", seal_status="complete", quali
     seal.write_text(json.dumps({"day": H[:8], "sessions": {SID: {"status": seal_status, "chunks": [
         {"stream": "pm", "hour": H, "gz": "x"}]}}}))
     drive = {seal.name: hashlib.md5(seal.read_bytes()).hexdigest()}
-    for hh in (E.hname(H0 - 3600), H):                                  # the hours of [W - 120 s, W + 1020 s)
-        (roots["cont"] / f"continuity_{hh}.json").write_text(json.dumps({
-            "tool": "bin_continuity.py", "hour": hh, "status": "OK",
-            "namespaces": {"dev": {"complete": True, "missing_ids": 0, "delay_ms": {"max": 300.0}}}}))
     if chain:
         (roots["chain"] / f"pm_chain_{W}.json").write_text(json.dumps({
             "tool": "pm_chain_check.py", "window_ts": W, "tokens": tokens or {"UP": UP, "DN": DN},
@@ -128,7 +124,7 @@ def world(tmp, quarantined_up=(), cov_status="ok", seal_status="complete", quali
 
 
 def store(roots, drive):
-    return E.Store(roots["seg"], roots["cov"], roots["raw"], roots["seals"], drive, roots["chain"], roots["cont"])
+    return E.Store(roots["seg"], roots["cov"], roots["raw"], roots["seals"], drive, roots["chain"])
 
 
 @pytest.fixture(autouse=True)
@@ -390,9 +386,9 @@ def test_an_input_the_use_needs_but_the_label_lacks_is_invalid(tmp_path):
     win = get(items(tmp_path, roots), W, "UP")["_win"]
     win["inputs"] = [x for x in win["inputs"] if not (x["kind"] == "coverage_dev" and x["hour"] != H)]
     assert R.evaluate(win, "UP")[0] == "invalid"                               # the pre-roll hour's coverage
-    sec = win["binance_trades"]
-    sec["inputs"] = [x for x in sec["inputs"] if not (x["kind"] == "continuity" and x["hour"] == H)]
-    assert R.evaluate(win, None, "binance_trades")[0] == "invalid"
+    sec = win["trades_tape_main"]
+    sec["inputs"] = [x for x in sec["inputs"] if x["kind"] != "chain_check_main"]
+    assert R.evaluate(win, "UP", "trades_tape_main")[0] == "invalid"
 
 
 # ---------------------------------------------------------------- part 2: trades_tape_main
@@ -407,6 +403,7 @@ def test_trades_tape_main_reads_the_receive_time_tape_with_its_statement(tmp_pat
     man = R.export(tmp_path / "out", [up, dn], roots)
     assert [x["records"] for x in man["read"]] == [1, 2] and man["read"][0]["statement"] == "checked_no_certain_misses_main"
     assert man["use"] == "trades_tape_main" and man["windows"][0]["statement"] == "checked_no_certain_misses_main"
+    assert "not a completeness certificate" in man["read"][0]["statement_scope"]                  # QMS #143 Q3
 
 
 @pytest.mark.parametrize("chain,tokens,state,statement", [
@@ -414,6 +411,8 @@ def test_trades_tape_main_reads_the_receive_time_tape_with_its_statement(tmp_pat
     (("INCONCLUSIVE", 0), None, "eligible", "not_checked"),
     (("MISSING", 0), None, "invalid", None),                                 # outcome and counts disagree
     (("SOMETHING", 0), None, "invalid", None),
+    (("NO_CERTAIN_MISS", -1), None, "invalid", None),                        # #143 note: counts are non-negative
+    (("NO_CERTAIN_MISS", False), None, "invalid", None),                     # and not booleans
     (("NO_CERTAIN_MISS", 0), {"UP": UP, "DN": "999"}, "invalid", None),      # not this window's tokens
 ])
 def test_chain_check_outcomes(tmp_path, chain, tokens, state, statement):
@@ -461,13 +460,12 @@ def test_the_trade_gate_ignores_book_only_reasons_but_not_the_clock(tmp_path):
     produce(tmp_path / "a", roots, drive)
     assert get(items(tmp_path / "a", roots), W, "UP")["state"] == "not_eligible"
     assert get(items(tmp_path / "a", roots, use="trades_tape_main"), W, "UP")["state"] == "eligible"
-    assert get(items(tmp_path / "a", roots, use="binance_trades"), W, None)["state"] == "eligible"
     for bad in ("clock step or reversal", "inventory incomplete", "run failed", "a reason nobody listed"):
         d = tmp_path / bad.replace(" ", "_")
         roots, drive = world(d, qualified=False, reasons=["no G10 evidence", bad])
         produce(d, roots, drive)
-        for use, leg in (("book_m", "UP"), ("trades_tape_main", "UP"), ("binance_trades", None)):
-            assert get(items(d, roots, use=use), W, leg)["state"] == "not_eligible", (bad, use)
+        for use in ("book_m", "trades_tape_main"):
+            assert get(items(d, roots, use=use), W, "UP")["state"] == "not_eligible", (bad, use)
 
 
 def test_unknown_time_on_one_leg_fails_only_that_legs_tape(tmp_path):
@@ -478,42 +476,6 @@ def test_unknown_time_on_one_leg_fails_only_that_legs_tape(tmp_path):
     assert get(its, W, "UP")["reasons"] == [{"input": "epochs", "state": "failed"}]
 
 
-# ---------------------------------------------------------------- part 2: binance_trades
-def test_binance_trades_reads_the_sessions_trades_in_w(tmp_path):
-    roots, drive = world(tmp_path)
-    produce(tmp_path, roots, drive)
-    it = get(items(tmp_path, roots, use="binance_trades"), W, None)
-    assert it["state"] == "eligible"
-    assert [r["event"]["t"] for r in R.events(it, roots)] == [2, 3]          # not W-5 s, not the BIN feed, not W+900 s
-    man = R.export(tmp_path / "out", [it], roots)
-    assert man["read"][0]["records"] == 2 and [x["hour"] for x in man["read"][0]["continuity"]] == [E.hname(H0 - 3600), H]
-
-
-@pytest.mark.parametrize("case,want", [("missing ids", "not_eligible"), ("delay", "not_eligible"),
-                                       ("absent", "unknown"), ("broken", "invalid"), ("other session", "not_eligible")])
-def test_binance_continuity_failures(tmp_path, case, want):
-    roots, drive = world(tmp_path)
-    p = roots["cont"] / f"continuity_{E.hname(H0 - 3600)}.json"
-    d = json.loads(p.read_text())
-    if case == "missing ids":
-        d["namespaces"]["dev"].update(complete=False, missing_ids=3)
-    elif case == "delay":
-        d["namespaces"]["dev"]["delay_ms"]["max"] = 130000.0
-    if case == "absent":
-        p.unlink()
-    elif case == "broken":
-        p.write_text("{")
-    else:
-        p.write_text(json.dumps(d))
-    if case == "other session":                                            # another dev session captured in H-1
-        od = roots["raw"] / "session_1792290000_cccc0003"
-        od.mkdir()
-        (od / f"spot_1792290000_cccc0003_{E.hname(H0 - 3600)}_001.jsonl.gz").write_bytes(gzip.compress(b""))
-    produce(tmp_path, roots, drive)
-    assert get(items(tmp_path, roots, use="binance_trades"), W, None)["state"] == want
-    assert get(items(tmp_path, roots, use="trades_tape_main"), W, "UP")["state"] == "eligible"   # not its evidence
-
-
 # ---------------------------------------------------------------- part 2: format, refusals
 def test_an_older_format_label_is_superseded_and_reads_unknown_meanwhile(tmp_path):
     roots, drive = world(tmp_path)
@@ -522,7 +484,6 @@ def test_an_older_format_label_is_superseded_and_reads_unknown_meanwhile(tmp_pat
     d = json.loads(p.read_text())
     for x in d["windows"]:
         x.pop("trades_tape_main")
-        x.pop("binance_trades")
     d["uses_supported"] = ["book_m"]
     p.write_text(json.dumps(d))                                            # as part 1 wrote it
     assert get(items(tmp_path, roots, use="trades_tape_main"), W, "UP")["state"] == "unknown"
@@ -535,6 +496,8 @@ def test_an_older_format_label_is_superseded_and_reads_unknown_meanwhile(tmp_pat
 def test_unsupported_uses_are_refused(tmp_path):
     with pytest.raises(ValueError, match="compacted"):
         R.select(tmp_path, {}, W, W + 900, use="trades_tape_backup")
+    with pytest.raises(ValueError, match="R1"):
+        R.select(tmp_path, {}, W, W + 900, use="binance_trades")              # QMS #143 R1
     for use in ("book_utc", "trades_tape", "binance_trades_tau"):
         with pytest.raises(ValueError):
             R.select(tmp_path, {}, W, W + 900, use=use)

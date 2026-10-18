@@ -344,3 +344,16 @@ and the window inside the input's scope.
   - three hours where dev missed 5-6 trade ids that the aux namespace captured (union `OK`);
   - the 07:17 and 11:56 restarts: 1,823 and 1,018 ids missing in dev, and two dev sessions in those hours.
 - **Not built yet:** the E1 daily summary per use (denominators of all expected windows).
+- **#143 REVISE (R1) fixed: binance_trades withdrawn.**
+  - Astra (Q4): bin_continuity's delay is receive time t minus event time E, while completeness is counted by trade
+    time T.  So max(t - E) < 120 s bounds neither t - T nor a received message's T relative to the checked hours.
+  - Also, continuity reads neighbouring-hour chunks, so sole-session ownership of the hour does not prove ownership
+    of every counted id.
+  - The use is now refused by the reader, and the producer no longer builds it (no continuity input, no --cont).
+  - A later part may bring it back with a proof that needs no clock bound, for example trade-id contiguity checked
+    inside the tape.  That gets its own design review.
+- **Non-blocking notes applied:**
+  - Q3: the chain-check statement's scope is written into every chain_check_main input and into the export
+    manifest: the dev namespace and the sampled core settlements over the check's receive interval; not a
+    completeness certificate, not proof that the session was notified of every trade in W;
+  - the chain counts must be non-negative integers, not booleans (tested).

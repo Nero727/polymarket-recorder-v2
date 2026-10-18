@@ -1,11 +1,11 @@
 #!/bin/bash
-# Research labels: book_m (part 1, QMS #142), trades_tape_main and binance_trades (part 2, QMS #143)
-# (DESIGN_RESEARCH_READY.md E1).  Every 10 min, eligibility.py runs in a capped scope (200 MB, no swap, half a core,
-# RuntimeMaxSec 300 s, nice 19).  It reads evidence files only (validation results and segments files, coverage, the dev
-# day seals, the raw directory listing, the chain-check reports and day labels, the Binance continuity reports) and,
-# when it builds a label, the Drive seal listing.  It publishes labels/eligibility_<H>_v<k>.json for every hour past its deadline (at most 12 per
-# run, deadline-first).  New labels go to Drive "Recorder v4 quality/labels" (upload bounded to 300 s).  No heavy
-# lock: it reads no raw chunk.  Silent in the nightly maintenance window.
+# Research labels: book_m (part 1, QMS #142) and trades_tape_main (part 2, QMS #143r1) (DESIGN_RESEARCH_READY.md
+# E1).  Every 10 min, eligibility.py runs in a capped scope (200 MB, no swap, half a core, RuntimeMaxSec 300 s,
+# nice 19).  It reads evidence files only (validation results and segments files, coverage, the dev day seals, the raw
+# directory listing, the chain-check reports and day labels) and, when it builds a label, the Drive seal listing.  It
+# publishes labels/eligibility_<H>_v<k>.json for every hour past its deadline (at most 12 per run, deadline-first).
+# New labels go to Drive "Recorder v4 quality/labels" (upload bounded to 300 s).  No heavy lock: it reads no raw chunk.
+# Silent in the nightly maintenance window.
 # cron (ubuntu): */10 * * * * /home/ubuntu/rv4_quality/eligibility_run.sh >> /home/ubuntu/rv4_quality/eligibility_run.log 2>&1
 set -u -o pipefail
 Q=/home/ubuntu/rv4_quality; OUT=$Q/labels
@@ -14,8 +14,7 @@ exec 9>$Q/.eligibility.lock; flock -n 9 || { echo "$(date -u +%FT%TZ) previous r
 mkdir -p "$OUT"
 sudo -n systemd-run --quiet --scope -p MemoryMax=200M -p MemorySwapMax=0 -p CPUQuota=50% -p RuntimeMaxSec=300 \
   sudo -n -u ubuntu nice -n 19 /usr/bin/python3 -I $Q/eligibility.py "$OUT" --seg $Q/segments --cov $Q/coverage \
-  --raw /srv/rv4prod/raw/dev --seals /var/lib/rv4_seal/dev --chain $Q/pm_chain --cont $Q/continuity \
-  > "$OUT/.run.out" 2>&1
+  --raw /srv/rv4prod/raw/dev --seals /var/lib/rv4_seal/dev --chain $Q/pm_chain > "$OUT/.run.out" 2>&1
 rc=$?
 [ ! -s "$OUT/.run.out" ] || { cat "$OUT/.run.out"; echo "$(date -u +%FT%TZ) eligibility exit $rc"; }
 if grep -q ": v[0-9]" "$OUT/.run.out" || [ -e "$OUT/.upload_failed" ]; then

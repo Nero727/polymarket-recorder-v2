@@ -1,5 +1,5 @@
 #!/bin/bash
-# Offline harness for install_labels_p2.sh (QMS #143): success (three files, no crontab call); the import check fails
+# Offline harness for install_labels_p2.sh (QMS #143r1): success (three files, no crontab call); the import check fails
 # after every change (all restored); the second install fails (the files changed so far restored, the third untouched);
 # a file that is not the reviewed one; part 1 not installed; an unknown leftover; the label lock held.  Stubs: flock,
 # python3, crontab (records calls), install (for case C).  Run from recorder_v4/production (an LF export):
@@ -11,8 +11,7 @@ fail=0
 check() { if eval "$2"; then echo "  ok   $1"; else echo "  FAIL $1"; fail=1; fi; }
 setup() {
   SB=$(mktemp -d); export SB
-  mkdir -p $SB/bin $SB/home/rv4_labels_p2_incoming $SB/home/rv4_quality/pm_chain $SB/home/rv4_quality/continuity \
-    $SB/home/rv4prod_records/install_labels
+  mkdir -p $SB/bin $SB/home/rv4_labels_p2_incoming $SB/home/rv4_quality/pm_chain $SB/home/rv4prod_records/install_labels
   for f in $FILES; do cp $HERE/$f $SB/home/rv4_labels_p2_incoming/; echo "OLD $f" > $SB/home/rv4_quality/$f; done
   date > $SB/home/rv4prod_records/install_labels/done
   printf '#!/bin/bash\nexit 0\n' > $SB/bin/flock
