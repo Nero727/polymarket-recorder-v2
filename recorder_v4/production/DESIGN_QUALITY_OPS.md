@@ -358,3 +358,10 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
     with its own review.
   - **Read-only check on the box** (2026-10-18 ~16:15 UTC, no write, no stage): SwapFree 4022 MiB; need at 300 MiB =
     846 vs MemAvailable 1148.  7 polls of StageWatch: no breach, device busy 0.1 %, liveness ages <= 0.1 s, PSI 0.
+- **#146r1 REVISE (R1) fixed.**  My #146r1 claim that "a failed swap stage latches first" was false: the evidence was
+  removed before the latch.  Now:
+  - the latch is persisted first;
+  - removing the run's own evidence file (discard) and the existence check (safe_is_file) cannot raise;
+  - the view's temporary directory is cleaned with ignore_cleanup_errors;
+  - so no cleanup failure can bypass the latch or the scope wait, or turn deferred_scope_alive into exit 1.
+  Tested: a PermissionError on removal still latches, defers, and keeps the scope wait (deferred_scope_alive).

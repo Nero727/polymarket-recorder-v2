@@ -458,6 +458,21 @@ def trial_state(out_dir: Path) -> Optional[dict]:
     return {"phase": phase, "units": n, "done": done} if done < n else None
 
 
+def safe_is_file(p: Path) -> bool:
+    try:
+        return p.is_file()
+    except OSError:
+        return False
+
+
+def discard(p: Path) -> None:
+    """Remove a run's own temporary file; a failure leaves it unused and never changes an outcome (#146r1)."""
+    try:
+        p.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def iso(t: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
 
@@ -698,7 +713,7 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
         return halt("pressure", why)
     out_dir.mkdir(parents=True, exist_ok=True)
     seg_s = None
-    with tempfile.TemporaryDirectory(prefix="segview_", dir=str(out_dir)) as tmp:
+    with tempfile.TemporaryDirectory(prefix="segview_", dir=str(out_dir), ignore_cleanup_errors=True) as tmp:
         view = Path(tmp) / sd.name
         view.mkdir()
         for x in (hb, h, ha):
@@ -728,11 +743,12 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
                     return True
                 except Exception:  # noqa: BLE001
                     return False
-            failed_trial = swap_trial and not why and not (rc == 0 and evidence.is_file())
+            have = safe_is_file(evidence)
+            failed_trial = swap_trial and not why and not (rc == 0 and have)
             latched = True
-            if failed_trial:                                          # latched BEFORE the (fallible) logging
-                evidence.unlink(missing_ok=True)
+            if failed_trial:                                          # latched BEFORE any cleanup or logging (#146r1)
                 latched = latch(f"G10 failed under the swap trial (exit {rc})")
+                discard(evidence)                                     # cleanup never changes the outcome
             tkw = {}
             if trial:                                                 # R3: bound to the unit and its configuration
                 try:
@@ -767,13 +783,13 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
                 dec("g10", "deferred", reason=f"swap trial: G10 exit {rc}; the trial is off, retried with the normal "
                     "caps", wall_s=g10_s, **tkw)
                 return "deferred"
-            if rc == 0 and evidence.is_file():
+            if rc == 0 and have:
                 res["g10"]["status"] = "evidence produced"                 # "used" only with a result (#138 Q138-3)
                 st["held"] = True
             else:
                 res["g10"].update(status=f"G10 run failed: {rc}", error=err[-300:])
-                evidence.unlink(missing_ok=True)
-            dec("g10", "evidence" if evidence.is_file() else f"failed {rc}", wall_s=g10_s, **tkw)
+                discard(evidence)                                     # not held, so never passed on
+            dec("g10", "evidence" if st["held"] else f"failed {rc}", wall_s=g10_s, **tkw)
             t_gone = time.monotonic() + SCOPE_GONE_S                  # #137 R1: the stage's scope must be empty
             while alive(name):
                 if time.monotonic() > t_gone:

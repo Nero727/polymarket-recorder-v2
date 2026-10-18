@@ -807,3 +807,28 @@ def test_the_trial_log_names_the_live_capture_interval(tmp_path, monkeypatch):
                                      "end": {"main": "session_17923main", "aux": "session_17923aux"}}
     assert x["hour"] == H and x["capture_hours"] != [H]                               # input hour != live capture hour
 
+
+
+def test_a_failing_cleanup_cannot_bypass_the_latch_or_the_scope_wait(tmp_path, monkeypatch):
+    real_unlink = U.Path.unlink
+
+    def unlink(self, missing_ok=False):
+        if self.name == "g10.json":
+            raise PermissionError("cannot remove")
+        return real_unlink(self, missing_ok=missing_ok)
+    monkeypatch.setattr(U.Path, "unlink", unlink)
+    st, launch, log, out = trial_run(tmp_path, "trial", g10_fail=True)
+    assert st == "deferred" and "exit 1" in json.loads((out / U.TRIAL_FAILED).read_text())["reason"]   # #146r1
+    assert log[0]["rc"] == 1
+    lingering = {"n": 0}
+
+    def alive(name):
+        lingering["n"] += 1
+        return True
+    monkeypatch.setattr(U.time, "monotonic", iter(range(0, 10 ** 6, 100)).__next__)
+    sd = tmp_path / "raw" / f"session_{SID}"
+    (out / U.TRIAL_FAILED).unlink()
+    st = U.unit(sd, H, out, "PKG", str(tmp_path / "segments_stub.py"), None, now=NOW, clock=lambda: NOW,
+                mem=TrialMem(), launcher=Launch(), runner=FAST, g10_py=str(tmp_path / "g10_stub.py"),
+                alive=alive, sleep=lambda s: None, watch=watch_for(tmp_path / "w"))
+    assert st == "deferred_scope_alive" and (out / U.TRIAL_FAILED).exists()           # latched, then the scope wait
