@@ -305,8 +305,8 @@ def test_cleanup_runs_even_when_the_fallback_cannot_be_written(tmp_path):
 def test_every_window_carries_the_g10_status(tmp_path):
     st, r = run(tmp_path / "ctx", hours=("2026101514", "2026101515"))
     assert all("g10" in w for w in r["windows"]) and r["windows"][0]["g10"] == "G10 not configured"
-    st, r = run(tmp_path / "g", g10=True, crash=True)
-    assert {w["g10"] for w in r["windows"]} == {"evidence used"}
+    st, r = run(tmp_path / "g", g10=True, crash=True)                   # passed on, but no result: not "used"
+    assert {w["g10"] for w in r["windows"]} == {"evidence passed; segments run failed"}
 
 
 # ---------------------------------------------------------------- QMS #137: wait, logging, sweep
@@ -337,6 +337,9 @@ def test_the_wait_is_bounded_and_then_defers_without_a_result(tmp_path):
     assert last["waited_s"] == U.WAIT_MAX_S and last["g10_discarded"] is True and last["admission"]["need_mib"] == 900
     st, r = run(tmp_path / "late", g10=True, mem=Mem(seg_refusals=float("inf")), now=H0 + 3600 + U.LAST_CHANCE_S + 60)
     assert st == "unvalidated" and {w["reason"] for w in r["windows"]} == {"memory not admitted before the chunks age out"}
+    label = "evidence produced, not used (segments not admitted)"                 # #138 Q138-3: never "used"
+    assert r["g10"]["status"] == label and {w["g10"] for w in r["windows"]} == {label}
+    assert decisions(tmp_path / "late")[-1]["g10_discarded"] is True
 
 
 def test_without_evidence_a_refusal_defers_at_once(tmp_path):
@@ -406,12 +409,72 @@ def test_the_sweep_records_hours_that_left_the_window(tmp_path):
     p14.parent.mkdir(parents=True)
     p14.write_text('{"status": "validated"}')
     end15 = calendar.timegm(time.strptime("2026101515", "%Y%m%d%H")) + 3600
-    assert U.sweep(sd.parent, out, now=end15 + U.LOOKBACK_S - 60) == [f"session_{SID} 2026101513"]
-    done = U.sweep(sd.parent, out, now=end15 + U.LOOKBACK_S + 60)
-    assert done == [f"session_{SID} 2026101515"] and json.loads(p14.read_text()) == {"status": "validated"}
+    assert list(U.sweep(sd.parent, out, now=end15 + U.LOOKBACK_S - 60)) == [f"aged out session_{SID} 2026101513"]
+    done = list(U.sweep(sd.parent, out, now=end15 + U.LOOKBACK_S + 60))
+    assert done == [f"aged out session_{SID} 2026101515"] and json.loads(p14.read_text()) == {"status": "validated"}
     r = json.loads((out / f"session_{SID}" / f"segments_{SID}_2026101515.json").read_text())
     assert r["status"] == "unvalidated" and len(r["windows"]) == 4
-    assert {w["reason"] for w in r["windows"]} == {"not validated within the validation window (backlog or repeated deferral)"}
-    assert {w["g10"] for w in r["windows"]} == {"not run (aged out)"}
-    assert U.sweep(sd.parent, out, now=end15 + U.LOOKBACK_S + 60) == []                # written once
+    assert {w["reason"] for w in r["windows"]} == {"not validated within the 20 h validation window"}
+    assert {w["g10"] for w in r["windows"]} == {"no completed validation (aged out)"}      # no claim that G10 never ran
+    assert list(U.sweep(sd.parent, out, now=end15 + U.LOOKBACK_S + 60)) == []          # written once
     assert [x["stage"] for x in decisions(tmp_path)] == ["sweep", "sweep"]
+
+
+def test_the_sweep_finds_hours_in_the_day_seals_after_their_chunks_are_gone(tmp_path):
+    raw = tmp_path / "raw"
+    (raw / f"session_{SID}").mkdir(parents=True)                                       # the chunks are deleted
+    seals = tmp_path / "seal"
+    seals.mkdir()
+    (seals / "20261015.json").write_text(json.dumps({"day": "20261015", "sessions": {SID: {"chunks": [
+        {"stream": "pm", "hour": "2026101510", "gz": "x"}, {"stream": "spot", "hour": "2026101511", "gz": "y"}]}}}))
+    (seals / "20261012.json").write_text("{not json")                                  # too old: not read
+    for d in ("20261013", "20261014"):
+        (seals / f"{d}.json").write_text(json.dumps({"day": d, "sessions": {}}))
+    now = calendar.timegm(time.strptime("2026101611", "%Y%m%d%H")) + 3600
+    assert list(U.sweep(raw, tmp_path / "out", now=now, seal_ns_dir=seals)) == [
+        f"aged out session_{SID} 2026101510", f"aged out session_{SID} 2026101511"]
+    (seals / "20261016.json").write_text("[broken")
+    assert any("unreadable" in x for x in U.sweep(raw, tmp_path / "out2", now=now, seal_ns_dir=seals))
+
+
+def test_the_sweep_is_bounded_and_resumable(tmp_path, monkeypatch):
+    sd = world(tmp_path)
+    out = tmp_path / "out"
+    later = calendar.timegm(time.strptime("2026101515", "%Y%m%d%H")) + 3600 + U.LOOKBACK_S + 60
+    assert list(U.sweep(sd.parent, out, now=later, max_n=1)) == [
+        f"aged out session_{SID} 2026101513", "sweep stopped: 1 records written (the next run resumes)"]
+    assert list(U.sweep(sd.parent, out, now=later, deadline=time.time() - 1)) == [
+        "sweep stopped: the batch deadline (the next run resumes)"]
+    want = tmp_path / ".heavy.want"
+    want.write_text("1")
+    assert list(U.sweep(sd.parent, out, now=later, want=want)) == ["sweep stopped: a restore is waiting (the next run resumes)"]
+    monkeypatch.setattr(U, "free_bytes", lambda p: 10 ** 9)
+    assert list(U.sweep(sd.parent, out, now=later))[0].startswith("sweep stopped: free disk")
+    monkeypatch.setattr(U, "free_bytes", lambda p: 10 ** 12)
+    assert list(U.sweep(sd.parent, out, now=later)) == [f"aged out session_{SID} 2026101514",
+                                                        f"aged out session_{SID} 2026101515"]           # resumed
+
+
+def test_a_lingering_segments_scope_blocks_further_work(tmp_path, monkeypatch):
+    monkeypatch.setattr(U, "SCOPE_GONE_S", 0)
+    st, r = run(tmp_path, g10=True, alive=lambda n: n.startswith("rv4-seg-"))
+    last = decisions(tmp_path)[-1]
+    assert st == "deferred_scope_alive" and r is None and last["stage"] == "segments_scope"
+    assert last["g10_discarded"] is True
+
+
+def test_every_decision_record_has_the_common_fields(tmp_path):
+    run(tmp_path, g10=True, mem=Mem(seg_refusals=2))
+    recs = decisions(tmp_path)
+    core = {"utc", "session", "hour", "attempt", "stage", "outcome", "reason", "admission", "fallback", "waited_s",
+            "wall_s", "g10_evidence_held", "g10_discarded", "unit_wall_s"}             # stages may add their own fields
+    assert len(recs) >= 4 and all(core <= set(x) for x in recs)
+
+
+def test_the_command_line_validates_one_named_session(tmp_path):
+    import subprocess
+    sd = world(tmp_path)
+    base = [sys.executable, "-I", str(HERE / "segments_unit.py"), str(sd.parent), H, str(tmp_path / "out"), "PKG", "x"]
+    assert subprocess.run(base, capture_output=True).returncode == 2                     # --session is required
+    p = subprocess.run(base + ["--session", "session_9_nope"], capture_output=True, text=True)
+    assert p.returncode == 0 and "no chunks of this hour" in p.stdout

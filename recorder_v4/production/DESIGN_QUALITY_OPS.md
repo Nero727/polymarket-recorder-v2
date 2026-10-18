@@ -163,9 +163,8 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
   - A deferred, not-ready or failed hour backs off for 20 min; two consecutive deferrals, exit 4 or an error end the
     batch.
   - Restore handoff: restore_test.sh writes `.heavy.want` (its PID) while it waits up to 2 h for the lock and removes
-    only its own flag; a flag older than 3 h is ignored.  The worker starts nothing while the flag is fresh.  At most
-    the running unit remains (enforced limits 1800 + 30 + 600 + 2400 s) plus the upload (bounded to 600 s): ~92 min
-    of the restore's 2 h.
+    only its own flag; a flag older than 3 h is ignored.  The worker starts nothing while the flag is fresh.  (The
+    bound given at #137 is corrected under the #138 fixes below.)
   - Session-hours that left the 20 h window without a result get an explicit `unvalidated` record via
     `segments_unit.py sweep`, under the lock.
   - Uploads only when something new was written, or after a failed upload.
@@ -176,3 +175,22 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
 - **CPU (#137 correction):** during catch-up about two units per clock hour run, i.e. ~0.5 vCPU for validation alone,
   above the t3.small's 0.4 vCPU host baseline (Unlimited credits).  At steady state it is one unit per data hour, the
   same as before.
+- **#138 fixes (REVISE Q138-1..3):**
+  - Q138-1: one session-hour per unit call (`--session`, now required), so the gates (off switch, waiting restore,
+    disk, live scopes, lease) apply between any two units, also between two sessions of one hour.  A finished
+    segments stage's scope must be empty (30 s), like G10's, else exit 4.  Every attempt counts toward MAX_UNITS.
+    Handoff bound for a waiting restore, with backstops: G10 1800 + 300 + ~105 s, 30 s, wait 600 s, segments
+    2400 + 300 + ~105 s, 30 s, upload 300 s: <= ~100 min of its 2 h.
+  - Q138-2: the sweep runs inside the batch, after the same gates, bounded by 48 records, the batch deadline, a
+    waiting restore and the disk reserve, streamed and resumable.  It also lists session-hours from the 3 newest day
+    seals (`/var/lib/rv4_seal/dev`), which name every chunk of a day before the nightly cleanup may delete it, so a
+    session-hour stays findable after its chunks are gone.
+  - Q138-3: G10 labels: "evidence produced" (G10 completed), "evidence used" (passed to segments.py and archived with
+    the result), "evidence passed; segments run failed", "evidence produced, not used (segments not admitted)"; the
+    sweep says "no completed validation (aged out)" and does not claim that G10 never ran.
+  - Decision records always carry the common fields (utc, session, hour, attempt, stage, outcome, reason, admission,
+    fallback, waited_s, wall_s, g10_evidence_held, g10_discarded, unit_wall_s); stages may add their own.
+  - rollback_worker.sh (installed with the worker): writes `.worker_off` (no new batch or item), takes the heavy lock
+    (up to 3 h), requires a successful scope query with no stage scope, then restores the saved files and crontab
+    and removes the switch.  install_worker.sh refuses to run while `.worker_off` exists.
+  - CPU: only wall time is logged; CPUQuota=50 % is a ceiling, so CPU use is not inferred from wall time.

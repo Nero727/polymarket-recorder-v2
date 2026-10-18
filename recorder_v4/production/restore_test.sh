@@ -3,8 +3,9 @@
 #   nohup setsid /home/ubuntu/rv4_quality/restore_test.sh SCOPE >> /home/ubuntu/rv4_quality/restore.log 2>&1 &
 # SCOPE = session:<ns>/<session id> | day:<YYYYMMDD>[/<ns>] | chunk:<ns>/<session dir>/<pmb gz>.  One heavy job at a
 # time: the restore waits (up to 2 h) for the shared lock held by the validation worker, and announces itself in
-# $Q/.heavy.want while it waits, so the worker starts no new unit (QMS #137 R2: at most the running unit remains -- G10 1800 s + 30 s + wait 600 s
-# + segments 2400 s by their enforced limits -- plus the upload, bounded to 600 s: ~92 min of the 2 h).
+# $Q/.heavy.want while it waits, so the worker starts no new work item (QMS #137 R2, #138 Q138-1: at most the running
+# unit remains -- G10 1800 s + 300 s backstop + ~105 s stop confirmation, 30 s, the wait 600 s, segments 2400 s + 300 s
+# + ~105 s, 30 s -- plus the upload, bounded to 300 s: <= ~100 min of the 2 h).
 # The supervisor (outside the cap) starts the capped worker and publishes one result,
 # restore/restore_<scope>_<invocation>.json, which is then copied to Drive "Recorder v4 quality/restore".
 set -u -o pipefail

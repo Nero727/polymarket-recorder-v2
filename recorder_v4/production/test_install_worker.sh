@@ -1,11 +1,13 @@
 #!/bin/bash
-# Offline harness for install_worker.sh (QMS #137): success (files and the crontab line), a failing last check after
-# every change (files and crontab undone), an unknown leftover, a crontab without the expected line, with stub
-# flock/python3/crontab.  The memory check reads /proc/meminfo, so on a workstation without it the harness replaces
-# that one step.  Run from recorder_v4/production (an LF export):  bash test_install_worker.sh
+# Offline harness for install_worker.sh and rollback_worker.sh (QMS #137, #138): install success (files and the
+# crontab line), a failing last check after every change (files and crontab undone), an unknown leftover, a crontab
+# without the expected line, a failing memory reading, a present .worker_off; rollback after an install (quiesce, then
+# files and crontab back), and a rollback that finds a live stage scope (STOP, nothing restored, the switch stays).
+# Stubs: flock, python3, crontab, systemctl.  The memory check reads /proc/meminfo, so on a workstation without it the
+# harness replaces that one step.  Run from recorder_v4/production (an LF export):  bash test_install_worker.sh
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
-FILES="segments_unit.py segments_hourly.sh restore_test.sh"
+FILES="segments_unit.py segments_hourly.sh restore_test.sh rollback_worker.sh"
 fail=0
 check() { if eval "$2"; then echo "  ok   $1"; else echo "  FAIL $1"; fail=1; fi; }
 setup() {
@@ -21,12 +23,15 @@ setup() {
   cp $SB/crontab.txt $SB/crontab.orig
   printf '#!/bin/bash\nexit 0\n' > $SB/bin/flock
   printf '#!/bin/bash\nif [ "$1" = -l ]; then cat $SB/crontab.txt; else cp "$1" $SB/crontab.txt; fi\n' > $SB/bin/crontab
+  printf '#!/bin/bash\n[ -z "${LIVE:-}" ] || echo "$LIVE"\nexit 0\n' > $SB/bin/systemctl
   printf '#!/bin/bash\nif [ -n "${PY_FAIL_ON:-}" ] && [[ "$*" == *"$PY_FAIL_ON"* ]]; then exit 1; fi\nexec python "$@"\n' > $SB/bin/python3
   chmod +x $SB/bin/*
   sed -e "s#/home/ubuntu#$SB/home#g" -e "s#mkdir -p -m 700#mkdir -p#" \
       -e "s#print(U.Memory().need(U.G10_CAP_MIB))#print('memory reading skipped offline')#" $HERE/install_worker.sh > $SB/install.sh
 }
 inst() { PATH=$SB/bin:$PATH bash $SB/install.sh > $SB/out.txt 2>&1; echo $?; }
+roll() { sed -e "s#/home/ubuntu#$SB/home#g" $SB/home/rv4_quality/rollback_worker.sh > $SB/rollback.sh
+         PATH=$SB/bin:$PATH bash $SB/rollback.sh > $SB/rb.txt 2>&1; echo $?; }
 L() { echo $SB/home/rv4prod_records/install_worker; }
 old() { [ "$(cat $SB/home/rv4_quality/segments_unit.py)" = "OLD UNIT" ] && [ "$(cat $SB/home/rv4_quality/segments_hourly.sh)" = "OLD SH" ] \
   && [ "$(cat $SB/home/rv4_quality/restore_test.sh)" = "OLD RESTORE" ] && cmp -s $SB/crontab.txt $SB/crontab.orig; }
@@ -35,16 +40,29 @@ echo "A: success"
 setup
 rc=$(inst)
 check "exit 0, done" '[ "$rc" = 0 ] && [ -e $(L)/done ]'
-check "files installed" 'for f in $FILES; do cmp -s $SB/home/rv4_quality/$f $HERE/$f || exit 1; done; [ -x $SB/home/rv4_quality/segments_hourly.sh ]'
+check "files installed" 'for f in $FILES; do cmp -s $SB/home/rv4_quality/$f $HERE/$f || exit 1; done; [ -x $SB/home/rv4_quality/segments_hourly.sh ] && [ -x $SB/home/rv4_quality/rollback_worker.sh ]'
 check "crontab: only the segments line changed, to every 10 min" \
   '[ "$(diff $SB/crontab.orig $SB/crontab.txt | grep -c "^[<>]")" = 2 ] && grep -q "^\*/10 \* \* \* \* $SB/home/rv4_quality/segments_hourly.sh" $SB/crontab.txt'
+
+echo "F: rollback after the install: quiesce, then files and crontab back"
+rc=$(roll)
+check "exit 0, rolled_back, everything as before, switch removed" '[ "$rc" = 0 ] && [ -e $(L)/rolled_back ] && old && [ ! -e $SB/home/rv4_quality/.worker_off ]'
+rc=$(roll)
+check "a second rollback stops" '[ "$rc" = 1 ] && grep -q "no completed install_worker run" $SB/rb.txt'
+rm -rf $SB
+
+echo "G: rollback finds a live stage scope -> STOP, nothing restored, the switch stays"
+setup
+rc=$(inst)
+rc=$(LIVE="rv4-seg-x.scope loaded active running" roll)
+check "exit 1, new files kept, .worker_off present" '[ "$rc" = 1 ] && cmp -s $SB/home/rv4_quality/segments_unit.py $HERE/segments_unit.py && [ -e $SB/home/rv4_quality/.worker_off ] && [ ! -e $(L)/rolled_back ]'
 rm -rf $SB
 
 echo "B: the last check fails after every change -> all undone (files and crontab)"
 setup
 printf '#!/bin/bash\nif [ "$1" = -l ]; then cat $SB/crontab.txt; else cp "$1" $SB/crontab.txt; [ -e $SB/once ] && exit 0; touch $SB/once; sed -i "s#^\*/10 #*/11 #" $SB/crontab.txt; fi\n' > $SB/bin/crontab
 rc=$(inst)
-check "exit 1, restored.ok, everything as before" '[ "$rc" = 1 ] && [ -e $(L)/restored.ok ] && old'
+check "exit 1, restored.ok, everything as before" '[ "$rc" = 1 ] && [ -e $(L)/restored.ok ] && old && [ ! -e $SB/home/rv4_quality/rollback_worker.sh ]'
 rm -rf $SB
 
 echo "C: an unknown leftover -> STOP, nothing changed"
@@ -65,6 +83,13 @@ echo "E: the memory reading fails -> files undone, crontab never touched"
 setup
 rc=$(PY_FAIL_ON="memory reading skipped" inst)
 check "exit 1, restored.ok, as before" '[ "$rc" = 1 ] && [ -e $(L)/restored.ok ] && old && ! grep -q crontab $(L)/mutated'
+rm -rf $SB
+
+echo "H: a present .worker_off -> STOP before any change"
+setup
+: > $SB/home/rv4_quality/.worker_off
+rc=$(inst)
+check "exit 1, nothing changed" '[ "$rc" = 1 ] && old && grep -q "worker_off exists" $SB/out.txt'
 rm -rf $SB
 
 [ $fail = 0 ] && echo "ALL PASS" || { echo "FAILURES"; exit 1; }

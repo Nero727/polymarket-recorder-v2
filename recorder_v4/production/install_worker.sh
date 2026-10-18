@@ -1,7 +1,8 @@
 #!/bin/bash
 # Validation worker (DESIGN_QUALITY_OPS.md A6; QMS #137): installs segments_unit.py (decision log, bounded post-G10 wait,
 # re-checks of inputs, disk, pressure and cutoff, the sweep of aged-out hours), segments_hourly.sh (the worker) and
-# restore_test.sh (announces a waiting restore) into /home/ubuntu/rv4_quality, and changes the ubuntu crontab line of
+# restore_test.sh (announces a waiting restore) and rollback_worker.sh (quiesce, then restore the saved runner and
+# crontab; QMS #138) into /home/ubuntu/rv4_quality, and changes the ubuntu crontab line of
 # segments_hourly.sh from "50 * * * *" to "*/10 * * * *".  No service or recorder change.  Files pinned by sha256; every
 # change (each file, then the crontab) is backed up (validated) and recorded first; any failure undoes exactly the
 # recorded changes (install_g10 pattern).  The heavy lock is held throughout, so no validation or restore runs meanwhile.
@@ -10,11 +11,12 @@
 set -u -o pipefail
 umask 022
 I=/home/ubuntu/rv4_worker_incoming; Q=/home/ubuntu/rv4_quality; L=/home/ubuntu/rv4prod_records/install_worker
-FILES="segments_unit.py segments_hourly.sh restore_test.sh"
+FILES="segments_unit.py segments_hourly.sh restore_test.sh rollback_worker.sh"
 OLDCRON='50 * * * * /home/ubuntu/rv4_quality/segments_hourly.sh >> /home/ubuntu/rv4_quality/segments_hourly.log 2>&1'
 NEWCRON='*/10 * * * * /home/ubuntu/rv4_quality/segments_hourly.sh >> /home/ubuntu/rv4_quality/segments_hourly.log 2>&1'
 pin() { case $1 in
-  segments_unit.py) echo 2a2b7d13327806fb7bc3ba3a7ac227819ccdf510ceec0fbee1db4134f7473fd7;; segments_hourly.sh) echo d07a787e9bf5593d87af3aee519d0c588115b69462df0b8eb94dc60d1ede1bf6;; restore_test.sh) echo f45996937a3348a86844a708aaecb2e407db949c2cb64f95b1d2c423f9efdb50;; esac; }
+  segments_unit.py) echo 1f08ee91aca174a9757de25f2dbfb39c7efa93f11b4bbb846d66c5b410df09a8;; segments_hourly.sh) echo daf6ee6ff4896669f2d7c2ffbadcb3f092e5d9be8e8bfe781d898d397d21793a;; restore_test.sh) echo 97824190cfebda7cecb8186736a0818b97e5743e50d36e6702fcafa8b377eefe;;
+  rollback_worker.sh) echo 53247b15eb38de356835666d769bb1f44f9ebbf7a569e5518973ea62777741c1;; esac; }
 ts=$(date -u +%Y%m%dT%H%M%SZ)
 if [ -e $L ]; then
   [ -e $L/restored.ok ] && [ ! -e $L/done ] || { echo "STOP: $L exists and is not a restored failed run" >&2; exit 1; }
@@ -52,6 +54,7 @@ for f in $FILES; do
     || die "syntax of $f"
 done
 for f in segments.py g10_bound.py; do [ -e $Q/$f ] || die "$f (approved, unchanged) is missing"; done
+[ ! -e $Q/.worker_off ] || die "$Q/.worker_off exists (a rollback ran or is running); remove it by hand after a review"
 crontab -l > $L/crontab.before || die "reading the crontab"
 [ "$(grep -cxF "$OLDCRON" $L/crontab.before)" = 1 ] || die "the crontab has not exactly one expected segments_hourly.sh line"
 awk -v o="$OLDCRON" -v n="$NEWCRON" '$0 == o {print n; next} {print}' $L/crontab.before > $L/crontab.new \

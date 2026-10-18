@@ -1,27 +1,35 @@
 #!/bin/bash
-# Book validation worker on the box (DESIGN_QUALITY_OPS.md sections A, A5, A6; QMS #129 R1, R6, #133, #137):
-# segments_unit.py for the pending session-hours of the last 20 h, oldest first, in bounded batches.  cron wakes it every
-# 10 min; a run takes the shared heavy lock or exits, starts new units only while it is younger than LEASE_S and at most
-# MAX_UNITS of them, then releases the lock (QMS #137 P1, R2).  Before every unit: no restore is waiting (restore_test.sh
-# writes $Q/.heavy.want while it waits for the lock; the worker yields and starts nothing), >= 6.5 GB free disk, and a
-# successful scope query shows no validation stage scope.  The pending list is recomputed before every unit; an hour that
-# is deferred, not ready or failed backs off for BACKOFF_MIN minutes so other eligible hours get their turn, MAX_DEFER
-# consecutive deferrals end the batch, exit 4 (a stage not confirmed gone) or an error ends it at once (R4).  Hours that
-# left the 20 h window without a result get an explicit `unvalidated` record (segments_unit.py sweep, R4).  The unit
-# runs at low priority and starts each stage (G10, segments.py) in its own named scope with a memory cap (no swap), half
-# a core and a RuntimeMaxSec, after a memory admission check; it stops a stage at once on recorder memory pressure and
-# logs every decision to $OUT/decisions.jsonl (P3).  The nightly maintenance window 00:00-02:59 UTC is kept free (QMS
-# #130 Q130-2): this script exits inside it and the unit launches a stage only if its enforced end falls before 00:00
-# UTC.  Results to Drive "Recorder v4 quality/segments" when something new was written (upload bounded to 10 min).
-# Logs are bounded: this log rotates once at 20 MB, decisions.jsonl at 5 MB.
+# Book validation worker on the box (DESIGN_QUALITY_OPS.md sections A, A5, A6; QMS #129 R1, R6, #133, #137, #138).
+# cron wakes it every 10 min; a run takes the shared heavy lock or exits and works in a bounded batch: new work starts
+# only while the run is younger than LEASE_S, at most MAX_UNITS unit ATTEMPTS per run; then the lock is released.  Every
+# work item -- the sweep, then one SESSION-HOUR per unit (segments_unit.py --session) -- passes the same gates first
+# (#138 Q138-1): the worker is not switched off ($Q/.worker_off, set by rollback_worker.sh), no restore is waiting
+# (restore_test.sh writes $Q/.heavy.want while it waits for the lock: the worker yields), >= 6.5 GB free disk, and a
+# successful scope query shows no validation stage scope.  The pending session-hours of the last 20 h are recomputed
+# before every unit, oldest first; a session-hour that is deferred, not ready or failed backs off for BACKOFF_MIN
+# minutes so other eligible ones get their turn, MAX_DEFER consecutive deferrals end the batch, exit 4 (a stage not
+# confirmed gone) or an error ends it at once (#137 R4).  The sweep (segments_unit.py sweep, bounded by SWEEP_MAX
+# records, the batch deadline, a waiting restore and the disk reserve; it also reads the newest day seals, so a
+# session-hour stays findable after its chunks are deleted) gives every session-hour that left the 20 h window without
+# a result an explicit `unvalidated` record (#137 R4, #138 Q138-2).  The unit runs at low priority, each stage (G10,
+# segments.py) in its own named scope with a memory cap (no swap), half a core and a RuntimeMaxSec, after a memory
+# admission check; it stops a stage at once on recorder memory pressure and logs every decision to $OUT/decisions.jsonl.
+# Handoff bound for a waiting restore (#138 Q138-1): the flag is checked before every item, so at most the running unit
+# remains -- G10 1800 s (+300 s backstop, ~105 s stop confirmation) + 30 s scope check + wait 600 s (+ one poll) +
+# segments 2400 s (+300 s, ~105 s) + 30 s -- plus the upload (timeout 300 s): <= ~100 min of the restore's 2 h wait.
+# The nightly maintenance window 00:00-02:59 UTC is kept free (QMS #130 Q130-2).  Results go to Drive "Recorder v4
+# quality/segments" when something new was written.  Logs are bounded: this log rotates once at 20 MB, decisions.jsonl
+# at 5 MB.
 # cron (ubuntu): */10 * * * * /home/ubuntu/rv4_quality/segments_hourly.sh >> /home/ubuntu/rv4_quality/segments_hourly.log 2>&1
 set -u -o pipefail
-Q=/home/ubuntu/rv4_quality; OUT=$Q/segments; RAW=/srv/rv4prod/raw/dev; PKG=/home/ubuntu/rv4_7b
+Q=/home/ubuntu/rv4_quality; OUT=$Q/segments; RAW=/srv/rv4prod/raw/dev; PKG=/home/ubuntu/rv4_7b; SEALS=/var/lib/rv4_seal/dev
 LOG=$Q/segments_hourly.log
-LEASE_S=2400; MAX_UNITS=3; BACKOFF_MIN=20; MAX_DEFER=2; DISK_MIN=6500000000
+LEASE_S=2400; MAX_UNITS=3; BACKOFF_MIN=20; MAX_DEFER=2; DISK_MIN=6500000000; SWEEP_MAX=48
 now() { date -u +%FT%TZ; }
 case $(date -u +%H) in 00|01|02) exit 0;; esac      # QMS #129 R6: never alongside the nightly maintenance; catch-up later
+off() { [ -e $Q/.worker_off ]; }                                         # rollback_worker.sh: no new batch, no new item
 want() { [ -n "$(find $Q/.heavy.want -mmin -180 2>/dev/null)" ]; }      # a restore waits for the lock (stale after 3 h)
+off && { echo "$(now) the worker is switched off (.worker_off); skipped"; exit 0; }
 want && { echo "$(now) a restore is waiting for the heavy lock; yielded"; exit 0; }
 exec 9> $Q/.heavy.lock
 flock -n 9 || { echo "$(now) another heavy job runs (restore or a validation batch); skipped"; exit 0; }
@@ -29,47 +37,58 @@ flock -n 9 || { echo "$(now) another heavy job runs (restore or a validation bat
 mkdir -p $OUT/.backoff
 find $OUT -maxdepth 1 -type d -name 'segview_*' -mmin +180 -exec rm -rf {} + 2>/dev/null   # a killed unit's view (no
 find $OUT/.backoff -type f -mmin +1440 -delete 2>/dev/null                                 # unit runs: the lock is ours)
-pending() {   # pending HOUR: 0 when a session with chunks of HOUR has no result yet
-  local sd sid
-  for sd in $RAW/session_*; do
-    ls "$sd" | grep -q "_${1}_" || continue
-    sid=${sd##*/session_}
-    [ -e "$OUT/session_$sid/segments_${sid}_$1.json" ] || return 0
+gate() {   # the gates before every work item (#137 R1, R2; #138 Q138-1, Q138-2): 0 = go
+  off && { echo "$(now) the worker is switched off; the batch ends"; return 1; }
+  want && { echo "$(now) a restore is waiting; the batch yields (#137 R2)"; return 1; }
+  local free live
+  free=$(df --output=avail -B1 / | tail -1)
+  [ "$free" -ge $DISK_MIN ] || { echo "$(now) free space $free below 6.5 GB; the batch ends"; return 1; }
+  live=$(systemctl list-units --type=scope --state=active,activating,deactivating --no-legend --plain 'rv4-g10-*' 'rv4-seg-*') \
+    || { echo "$(now) the scope query failed; the batch ends (QMS #134r1-3)"; return 1; }
+  [ -z "$live" ] || { echo "$(now) a validation stage scope still runs (QMS #134 Q134-4); the batch ends"; return 1; }
+  return 0
+}
+next_item() {   # the oldest pending session-hour outside its backoff: prints "HOUR SESSION_DIR"
+  local k c sd sid
+  for k in $(seq 20 -1 2); do
+    c=$(date -u -d "$k hours ago" +%Y%m%d%H)
+    for sd in $RAW/session_*; do
+      ls "$sd" 2>/dev/null | grep -q "_${c}_" || continue
+      sid=${sd##*/session_}
+      [ -e "$OUT/session_$sid/segments_${sid}_$c.json" ] && continue
+      [ -z "$(find $OUT/.backoff/${c}_$sid -mmin -$BACKOFF_MIN 2>/dev/null)" ] || continue
+      echo "$c session_$sid"; return 0
+    done
   done
   return 1
 }
-sw=$(/usr/bin/python3 -I $Q/segments_unit.py sweep $RAW $OUT 2>&1) || echo "$(now) sweep failed: ${sw:0:300}"
-[ -z "$sw" ] || echo "$sw"
-swept=$(printf '%s\n' "$sw" | grep -c '^aged out ')
+start=$(date +%s); deadline=$((start + LEASE_S))
 G10ARG=""; [ "${G10:-on}" = on ] && [ -e $Q/g10_bound.py ] && G10ARG="--g10 $Q/g10_bound.py"   # QMS #133; G10=off disables
-n=0; d=0; start=$(date +%s)
-while [ $n -lt $MAX_UNITS ] && [ $(( $(date +%s) - start )) -lt $LEASE_S ]; do
-  want && { echo "$(now) a restore is waiting; the batch yields (#137 R2)"; break; }
-  free=$(df --output=avail -B1 / | tail -1)
-  [ "$free" -ge $DISK_MIN ] || { echo "$(now) free space $free below 6.5 GB; the batch ends"; break; }
-  live=$(systemctl list-units --type=scope --state=active,activating,deactivating --no-legend --plain 'rv4-g10-*' 'rv4-seg-*') \
-    || { echo "$(now) the scope query failed; the batch ends (QMS #134r1-3)"; break; }
-  [ -z "$live" ] || { echo "$(now) a validation stage scope still runs (QMS #134 Q134-4); the batch ends"; break; }
-  h=""
-  for k in $(seq 20 -1 2); do                    # oldest first, recomputed before every unit (#137 R4)
-    c=$(date -u -d "$k hours ago" +%Y%m%d%H)
-    [ -z "$(find $OUT/.backoff/$c -mmin -$BACKOFF_MIN 2>/dev/null)" ] || continue
-    pending $c && { h=$c; break; }
+swept=0; n=0; ok=0; d=0
+if gate; then
+  sw=$(/usr/bin/python3 -I $Q/segments_unit.py sweep $RAW $OUT --seals $SEALS --max $SWEEP_MAX --deadline $deadline \
+       --want $Q/.heavy.want 2>&1) || echo "$(now) sweep failed: ${sw:0:300}"
+  [ -z "$sw" ] || echo "$sw"
+  swept=$(printf '%s\n' "$sw" | grep -c '^aged out ')
+  while [ $n -lt $MAX_UNITS ] && [ $(date +%s) -lt $deadline ]; do
+    gate || break
+    item=$(next_item) || break
+    h=${item% *}; s=${item#* }
+    n=$((n+1))                                     # every attempt counts (#138)
+    # each stage in its own capped, named scope (built by segments_unit.py); one session-hour per call
+    nice -n 19 /usr/bin/python3 -I $Q/segments_unit.py $RAW $h $OUT $PKG $Q/segments.py --session $s \
+      --registry $RAW/market_registry.json $G10ARG
+    rc=$?
+    echo "$(now) $h $s exit $rc"
+    case $rc in
+      0) ok=$((ok+1)); d=0;;
+      3) touch $OUT/.backoff/${h}_${s#session_}; d=$((d+1)); [ $d -lt $MAX_DEFER ] || break;;   # deferred / not ready
+      *) touch $OUT/.backoff/${h}_${s#session_}; break;;   # 4: a stage not confirmed gone; 1: an error
+    esac
   done
-  [ -n "$h" ] || break
-  # each stage in its own capped, named scope (built by segments_unit.py)
-  nice -n 19 /usr/bin/python3 -I $Q/segments_unit.py $RAW $h $OUT $PKG $Q/segments.py \
-    --registry $RAW/market_registry.json $G10ARG
-  rc=$?
-  echo "$(now) $h exit $rc"
-  case $rc in
-    0) n=$((n+1)); d=0;;
-    3) touch $OUT/.backoff/$h; d=$((d+1)); [ $d -lt $MAX_DEFER ] || break;;   # deferred or not ready: back off
-    *) touch $OUT/.backoff/$h; break;;          # 4: a stage not confirmed gone; 1: an error
-  esac
-done
-if [ $n -gt 0 ] || [ "$swept" -gt 0 ] || [ -e $OUT/.upload_failed ]; then
-  if timeout 600 rclone copy $OUT "drive:Recorder v4 quality/segments" --immutable --filter "- segview_*/**" \
+fi
+if [ $ok -gt 0 ] || [ "$swept" -gt 0 ] || [ -e $OUT/.upload_failed ]; then
+  if timeout 300 rclone copy $OUT "drive:Recorder v4 quality/segments" --immutable --filter "- segview_*/**" \
       --filter "+ *.json" --filter "+ *.segments.jsonl.gz" --filter "- *" -q; then      # one ordered filter list
     rm -f $OUT/.upload_failed
   else
