@@ -20,15 +20,17 @@ Every run (root, cron every 5 min at minutes 2, 7, ...: the start times avoid qu
     then `systemctl restart` (clean SIGTERM shutdown; TimeoutStopSec 3 min), then capture is verified to have resumed
     within VERIFY_S (a new session whose pmb and spot chunks have a first envelope and keep growing), and a record
     `planned` with the result; it opens an interruption like the kinds above;
-  - reconciliation of EVERY open interruption, every run, whether or not anything else changed (#145 R1): its start is
-    the earliest last envelope time of its old session over pmb and spot (start_bound `envelope`), or, while that is
-    unreadable, the earlier of the previous check and the detection (start_bound `previous check`); it is resolved by
-    the first later session that has a first envelope in every stream and is capturing (envelopes in every stream
-    within FRESH_S of this run, or a later session exists): one record `resolved` (linked by id) with the gap to the
-    latest of those first envelopes and the 15-min windows and UTC hours it overlaps.  While unresolved, a record
-    `open` gives the conservative coverage from the start through this run, each time that coverage grows; the
-    interruption stays in the state until resolved.  Stalls inside a running session are coverage.py's (receive gaps,
-    timelines), not this watch's;
+  - reconciliation of EVERY open interruption, every run, whether or not anything else changed (#145 R1, #145r1):
+    its old boundary is the earliest last envelope time of its old session over pmb and spot (start_bound
+    `envelope`); while that is unreadable, the fallback (the earlier of the previous check and the detection) is used
+    for coverage only (start_bound `previous check (old boundary unknown)`).  Its new boundary is the latest first
+    envelope of the first later session that has a first envelope in every stream and is capturing (envelopes in
+    every stream within FRESH_S of this run, or a later session exists); when that session is not the newest, its own
+    end is opened as a further (chained) interruption.  Each boundary is persisted once known.  Only when BOTH are
+    known: one record `resolved` (linked by id) with the gap and the 15-min windows and UTC hours it overlaps.
+    Until then, a record `open` gives the conservative coverage from the start through this run (or through the new
+    boundary once known), each time it grows or the new boundary becomes known; the interruption stays in the state.
+    Stalls inside a running session are coverage.py's (receive gaps, timelines), not this watch's;
   - the main recorder is never touched; its headroom below MAIN_WARN_MIB is printed as a warning.
 Envelope times are the recorder's wall time t, descriptive only, never used for admission.  Every gap is a gap:
 nothing here makes namespace second complete for any window (the research reader refuses trades_tape_backup and
@@ -227,50 +229,65 @@ class Records:
         os.replace(tmp, self.dir / "state.json")
 
 
-def open_interruption(st: dict, rec: Records, kind: str, iid: str, t: float, old_session: Optional[str],
-                      fallback_t: float, **detail) -> None:
-    """Record the detection and keep the interruption open in the state until reconcile() resolves it."""
+def new_interruption(rec: Records, kind: str, iid: str, t: float, old_session: Optional[str], fallback_t: float,
+                     **detail) -> dict:
+    """Record the detection; the returned item is kept open in the state until reconcile() resolves it."""
     rec.add({"kind": kind, "id": iid, "detected_t": t, "unit": UNIT, "old_session": old_session,
              "streams": list(STREAMS), "namespace": "second", **detail})
-    st["open"].append({"id": iid, "kind": kind, "opened_t": t, "old_session": old_session, "start_t": None,
-                       "old_last_t": None, "fallback_t": min(fallback_t, t), "covered": []})
+    return {"id": iid, "kind": kind, "opened_t": t, "old_session": old_session, "start_t": None, "old_last_t": None,
+            "fallback_t": min(fallback_t, t), "covered": [], "end_t": None, "new_session": None, "new_first_t": None,
+            "end_noted": False}
+
+
+def open_interruption(st: dict, rec: Records, *a, **kw) -> None:
+    st["open"].append(new_interruption(rec, *a, **kw))
 
 
 def reconcile(st: dict, rec: Records, raw: Path, t: float) -> None:
-    """Resolve every open interruption whose capture has resumed; extend the coverage of the others (#145 R1)."""
-    keep = []
-    for it in st["open"]:
+    """Every open interruption, every run (#145 R1, #145r1 R1-R2): the old boundary (the old session's last envelope
+    of every stream) and the new boundary (the first later session with a first envelope in every stream that is
+    capturing now, or has a successor) are each persisted once known.  Resolved only when BOTH are known.  If the
+    resolving session is not the newest, its own end is a further interruption, opened (chained) here, so no session
+    transition between two checks escapes accounting.  Until resolved, the conservative coverage is persisted: from
+    the start (the old boundary, or while unknown the fallback) through this run, or through the new boundary once
+    that is known."""
+    queue, keep = list(st["open"]), []
+    while queue:
+        it = queue.pop(0)
+        it.setdefault("end_t", None)
         old = raw / it["old_session"] if it.get("old_session") else None
         if it["start_t"] is None and old is not None and old.is_dir():
             ends = [last_t(old, s) for s in STREAMS]
             if None not in ends:
                 it["start_t"], it["old_last_t"] = min(ends), dict(zip(STREAMS, ends))
         start = it["start_t"] if it["start_t"] is not None else it["fallback_t"]
-        bound = "envelope" if it["start_t"] is not None else "previous check"
-        new, firsts = None, None
-        later = [sd for sd in sessions(raw) if not it.get("old_session") or sd.name > it["old_session"]]
-        for k, sd in enumerate(later):
-            fs = [first_t(sd, s) for s in STREAMS]
-            if None in fs:
-                continue
-            if k == len(later) - 1 and not all((last_t(sd, s) or 0) >= t - FRESH_S for s in STREAMS):
-                break                                                 # it started but is not capturing now
-            new, firsts = sd, fs
-            break
-        if new is not None:
-            end = max(firsts)
-            rec.add({"kind": "resolved", "id": it["id"], "of": it["kind"], "resolved_t": t, "unit": UNIT,
-                     "old_session": it["old_session"], "new_session": new.name, "gap_start_t": start,
-                     "start_bound": bound, "gap_end_t": end, "gap_s": round(end - start, 3),
-                     "old_last_t": it["old_last_t"], "new_first_t": dict(zip(STREAMS, firsts)),
-                     "streams": list(STREAMS), "namespace": "second", **coverage(start, end)})
+        bound = "envelope" if it["start_t"] is not None else "previous check (old boundary unknown)"
+        if it["end_t"] is None:
+            later = [sd for sd in sessions(raw) if not it.get("old_session") or sd.name > it["old_session"]]
+            for k, sd in enumerate(later):
+                fs = [first_t(sd, s) for s in STREAMS]
+                if None in fs:
+                    continue
+                if k == len(later) - 1 and not all((last_t(sd, s) or 0) >= t - FRESH_S for s in STREAMS):
+                    break                                             # it started but is not capturing now
+                it.update(end_t=max(fs), new_session=sd.name, new_first_t=dict(zip(STREAMS, fs)))
+                if k < len(later) - 1 and sd.name not in {x.get("old_session") for x in queue + keep}:
+                    queue.append(new_interruption(rec, "unplanned", f"unplanned-chain-{sd.name}", t, sd.name,
+                                                  max(fs), cause="a later session exists (found by reconciliation)"))
+                break
+        common = {"id": it["id"], "of": it["kind"], "unit": UNIT, "old_session": it["old_session"],
+                  "gap_start_t": start, "start_bound": bound, "streams": list(STREAMS), "namespace": "second"}
+        if it["end_t"] is not None and it["start_t"] is not None:
+            rec.add({"kind": "resolved", "resolved_t": t, **common, "new_session": it["new_session"],
+                     "gap_end_t": it["end_t"], "gap_s": round(it["end_t"] - start, 3), "old_last_t": it["old_last_t"],
+                     "new_first_t": it["new_first_t"], **coverage(start, it["end_t"])})
             continue
-        cov = coverage(start, t)
-        if cov["windows"] != it["covered"]:
-            rec.add({"kind": "open", "id": it["id"], "of": it["kind"], "through_t": t, "unit": UNIT,
-                     "old_session": it["old_session"], "gap_start_t": start, "start_bound": bound,
-                     "streams": list(STREAMS), "namespace": "second", **cov})
-            it["covered"] = cov["windows"]
+        through = it["end_t"] if it["end_t"] is not None else t
+        cov = coverage(start, through)
+        if cov["windows"] != it["covered"] or (it["end_t"] is not None and not it["end_noted"]):
+            rec.add({"kind": "open", "through_t": through, **common, "new_session": it["new_session"],
+                     "gap_end_t": it["end_t"], **cov})
+            it["covered"], it["end_noted"] = cov["windows"], it["end_t"] is not None
         keep.append(it)
     st["open"] = keep
 

@@ -291,3 +291,10 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
   - a baseline run;
   - a backfill of the 14:33 OOM;
   - a second run that resolved it: gap 8.8 s, start_bound envelope, nothing left open.
+- **#145r1 REVISE (R1, R2) fixed.**
+  - R1: an interruption whose old boundary is unknown is never closed.  The new boundary is persisted once known, a
+    linked `open` record gives the conservative coverage (fallback start through the new boundary), and `resolved`
+    follows only when the old boundary becomes readable.
+  - R2: when the resolving session is not the newest, its own end is opened as a chained interruption in the same
+    reconciliation, so sessions A -> B -> C between two checks give two interruptions, A->B and B->C.
+  - Both are tested, and the box dry run repeated (15:42 UTC): the 14:33 OOM resolves, 8.8 s, nothing open.

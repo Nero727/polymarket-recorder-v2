@@ -10,7 +10,7 @@ set -u -o pipefail
 umask 022
 I=/home/ubuntu/rv4_auxwatch_incoming; LIB=/usr/local/lib/rv4prod; CRONF=/etc/cron.d/rv4-aux-mem-watch
 STATE=/var/lib/rv4_auxwatch; L=/home/ubuntu/rv4prod_records/install_aux_watch
-F=aux_mem_watch.py; PIN=75f0beb77d33526b6790d238407a1f590c328b59505d03d61c084514bd846d4a
+F=aux_mem_watch.py; PIN=a043fb0a8c79cf5c845220075a6c3962b397beba8fc3f5f558de3297c33ca40f
 CRON="2-59/5 * * * * root /usr/bin/python3 -I $LIB/$F >> /var/log/rv4_aux_mem_watch.log 2>&1"
 ts=$(date -u +%Y%m%dT%H%M%SZ)
 if [ -e $L ]; then

@@ -244,3 +244,45 @@ def test_backfill_opens_an_interruption_the_next_run_resolves(tmp_path):
     assert b.kinds() == ["unplanned", "resolved"] and b.records()[0]["backfilled"] is True
     r = b.records()[1]
     assert r["gap_start_t"] == T0 - 5 and r["gap_end_t"] == T0 + 9
+
+
+def test_an_unknown_old_boundary_keeps_the_interruption_open_until_it_is_readable(tmp_path):
+    b = Box(tmp_path)
+    b.once()
+    old = b.cur
+    hidden = tmp_path / "hidden"
+    hidden.mkdir()
+    spot = next(old.glob("spot_*"))
+    spot.rename(hidden / spot.name)                                                   # the old spot boundary unreadable
+    b.t += 300
+    b.state.update(InactiveEnterTimestamp=T0 + 100, ActiveEnterTimestamp=T0 + 105)
+    b.cur = session(b.raw, b.next_sid(), T0 + 108, T0 + 290)
+    b.once()
+    assert b.kinds() == ["unplanned", "open"]
+    o = b.records()[1]
+    assert o["gap_end_t"] == T0 + 108 and o["start_bound"].startswith("previous check") and o["gap_start_t"] == T0
+    assert len(b.rec.load()["open"]) == 1                                             # #145r1 R1: not removed
+    b.once()
+    assert b.kinds() == ["unplanned", "open"]                                         # nothing new while unknown
+    (hidden / spot.name).rename(spot)
+    b.once()
+    assert b.kinds() == ["unplanned", "open", "resolved"]
+    r = b.records()[2]
+    assert r["start_bound"] == "envelope" and r["gap_start_t"] == T0 - 5 and r["gap_end_t"] == T0 + 108
+
+
+def test_sessions_created_between_two_checks_are_each_accounted(tmp_path):
+    b = Box(tmp_path)
+    b.once()
+    a = b.cur.name
+    bb = session(b.raw, b.next_sid(), T0 + 100, T0 + 200)                             # B: ran, then stopped
+    b.cur = session(b.raw, b.next_sid(), T0 + 3700, T0 + 3800)                        # C: an hour later, capturing
+    b.t = T0 + 3810
+    b.state.update(InactiveEnterTimestamp=T0 + 3600, ActiveEnterTimestamp=T0 + 3690, NRestarts="2")
+    b.once()
+    assert b.kinds() == ["unplanned", "unplanned", "resolved", "resolved"]             # #145r1 R2: B's end chained
+    r = {x["old_session"]: x for x in b.records() if x["kind"] == "resolved"}
+    assert r[a]["new_session"] == bb.name and r[a]["gap_end_t"] == T0 + 100
+    assert r[bb.name]["new_session"] == b.cur.name and r[bb.name]["gap_start_t"] == T0 + 200
+    assert r[bb.name]["gap_end_t"] == T0 + 3700 and len(r[bb.name]["windows"]) >= 4   # the hour-long outage
+    assert b.rec.load()["open"] == []
