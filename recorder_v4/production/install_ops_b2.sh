@@ -12,16 +12,22 @@
 # units with their sessions and copy its day file into the health folder.  Every change is backed up (validated) and
 # recorded first; a failure undoes exactly the recorded changes (the state directory with the first run's records is
 # moved into the run's records, not deleted).
+# #151 R4: a session_boot run holds SBLOCK (outside the state directory) and never creates the state directory, which
+# this installer creates.  A rollback removes the cron file, waits until 5 s past the next minute boundary (a run cron
+# had already started has begun by then), then moves the state directory and the health copies while holding SBLOCK
+# (a running invocation finishes first; a later one finds no state directory and writes nothing), and only then removes
+# SBLOCK and the cron log, which did not exist before.  restored.ok is written after all of that.
 # The workstation first copies the files into /home/ubuntu/rv4_ops_b2_incoming/.
 # Run as: bash /home/ubuntu/rv4_ops_b2_incoming/install_ops_b2.sh
 set -u -o pipefail
 umask 022
 I=/home/ubuntu/rv4_ops_b2_incoming; Q=/home/ubuntu/rv4_quality; LIB=/usr/local/lib/rv4prod
 L=/home/ubuntu/rv4prod_records/install_ops_b2; SBD=/var/lib/rv4_sessionboot; CRONF=/etc/cron.d/rv4-session-boot
+SBLOCK=/var/lib/rv4_sessionboot.lock; LOGF=/var/log/rv4_session_boot.log
 OLD_COV=041be6cc1f50e6e213b615b19e464171d5e71d2172f699bf6bcecd21132a7e22
 pin() { case $1 in
-  session_boot.py) echo 0a2ea2c90acbc0564b857caf670e32254d707f678a539717ec7b132b8491e896;;
-  health_upload.py) echo be28bf4275a05918018129c88604bfe19420db7a165005fcd2fd8293d9b62db9;;
+  session_boot.py) echo 4e0668f7ace91fb923ffd5c7dca01df3862daaf7c2fcd1d05005378477994dd4;;
+  health_upload.py) echo a053c7aceb8a6dc6fa0013a214315cf35d07bd0d6477da3d2a2264fea88cae4a;;
   coverage_hourly.sh) echo 0a5a4d308f457fe9ebe692100fb664789baf316afc0b94d54e669192cfaebba6;;
   esac; }
 
@@ -30,9 +36,12 @@ restore() {                                                   # only in the lock
   if [ -e $L/mutated ]; then
     for n in $(tac $L/mutated); do
       case $n in
-        cron) sudo -n rm -f $CRONF || ok=0;;
-        statedir) [ ! -e $SBD ] || sudo -n mv $SBD $L/sessionboot.added_by_run || ok=0
-                  for f in $Q/health/session_boot_*.jsonl; do [ ! -e $f ] || mv $f $L/ || ok=0; done;;
+        cron) sudo -n rm -f $CRONF || ok=0
+              sleep $(( 65 - 10#$(date -u +%S) ));;                 # past the next minute boundary (#151 R4)
+        statedir) sudo -n flock -w 120 $SBLOCK bash -c 'D=$1; R=$2; H=$3
+                    [ ! -e $D ] || mv $D $R/sessionboot.added_by_run || exit 1
+                    for f in $H/session_boot_*.jsonl; do [ ! -e $f ] || mv $f $R/ || exit 1; done' _ $SBD $L $Q/health \
+                    && sudo -n rm -f $SBLOCK $LOGF || ok=0;;
         session_boot.py) sudo -n rm -f $LIB/session_boot.py || ok=0;;
         coverage_hourly.sh) cp -p $L/coverage_hourly.sh.before $Q/.coverage_hourly.sh.restore \
                               && mv -f $Q/.coverage_hourly.sh.restore $Q/coverage_hourly.sh || ok=0;;
@@ -73,6 +82,7 @@ if [ "${1:-}" = --locked ]; then
     && sudo -n mv -f $LIB/.session_boot.py.new $LIB/session_boot.py && sudo -n cmp -s $I/session_boot.py $LIB/session_boot.py \
     || die "installing session_boot.py"
   echo statedir >> $L/mutated || die "record of the state directory"
+  sudo -n install -d -m 755 -o root -g root $SBD || die "creating the state directory"
   sudo -n python3 -I $LIB/session_boot.py > $L/first_run.out 2>&1 || die "the first run failed: $(tail -1 $L/first_run.out)"
   python3 -I - $SBD $Q/health > $L/first_run.check 2>&1 <<'EOF' || die "the first run's record: $(tail -1 $L/first_run.check)"
 import json, sys
@@ -108,7 +118,7 @@ done
 [ -e $L/../install_ops_b1/done ] || stop "operations batch 1 is not installed"
 [ "$(sha256sum $Q/coverage_hourly.sh | cut -c1-64)" = $OLD_COV ] || stop "coverage_hourly.sh is not the expected version"
 [ ! -e $Q/health_upload.py ] && [ ! -e $LIB/session_boot.py ] && [ ! -e $CRONF ] && [ ! -e $SBD ] \
-  || stop "a file of this batch exists already"
+  && [ ! -e $SBLOCK ] && [ ! -e $LOGF ] || stop "a file of this batch exists already"
 [ -z "$(ls $Q/health/session_boot_*.jsonl 2>/dev/null)" ] || stop "session_boot records exist already in the health folder"
 for u in recorder_v4 recorder_v4_aux; do
   [ "$(systemctl is-active $u.service)" = active ] || stop "$u is not active (both must run for the first observation)"

@@ -1,16 +1,20 @@
-"""health_upload.py -- keeps the Drive copy of the health folder current, append-only files included (QMS #151).
+"""health_upload.py -- keeps the Drive copy of the health folder current, append-only files included (QMS #151, R3).
 
 coverage_hourly.sh uploaded HEALTH with `rclone copy --immutable`, which refuses a file that changed: every file that
 grows (aux_interruptions.jsonl, service_check.jsonl, and now session_boot_<D>.jsonl) stayed on Drive as it was at its
 first upload (found 2026-10-18: Drive 860 and 807 bytes against 1701 and 2572 on the box).  This replaces that line.
 Per regular local file (names starting with "." are skipped), from a snapshot copy taken first:
-  - not on Drive: uploaded;
+  - not on Drive: uploaded with --ignore-existing (a file that appeared there meanwhile is kept, and reported);
   - on Drive with the snapshot's size and md5: nothing to do;
   - on Drive and a strict prefix of the snapshot (smaller, and its md5 equals the md5 of the snapshot's first that many
-    bytes): replaced by the snapshot -- append-only growth, nothing on Drive is lost;
-  - otherwise (larger, rewritten, or no md5 on Drive): never overwritten.  The snapshot is uploaded beside it as
-    <name>.conflict_<first 12 hex of its md5> (once per content) and the run reports the conflict.
+    bytes): replaced by the snapshot -- append-only growth -- after listing it once more and finding it unchanged;
+  - otherwise (larger, rewritten, or no md5 on Drive): never overwritten.  The snapshot goes beside it as
+    <name>.conflict_<first 12 hex of its md5>, with --ignore-existing; a conflict name already holding other bytes
+    is never overwritten either.  Every conflict is reported.
 Every upload is verified by listing again (size and md5 of the snapshot).
+Single writer: only this tool, under coverage_hourly.sh's lock, writes into the Drive folder.  A listing is not a
+compare-and-swap, so the prefix replacement relies on that; another writer changing a file between the second listing
+and the replacement would not be detected.
 Usage: health_upload.py LOCAL_DIR REMOTE     Exit 0 = every file current; 1 = a failure or a conflict (reported).
 """
 from __future__ import annotations
@@ -48,11 +52,13 @@ def md5_prefix(p: Path, n: int) -> str:
     return h.hexdigest()
 
 
-def upload(snap: Path, remote: str, name: str, size: int, md5: str, run: Callable) -> None:
-    run(["copyto", str(snap), f"{remote}/{name}"])
+def upload(snap: Path, remote: str, name: str, size: int, md5: str, run: Callable, replace: bool = False) -> None:
+    """Copies snap to REMOTE/name (no-clobber unless replace) and verifies the result by a new listing."""
+    run(["copyto"] + ([] if replace else ["--ignore-existing"]) + [str(snap), f"{remote}/{name}"])
     got = listing(remote, run).get(name)
     if got != (size, md5):
-        raise RuntimeError(f"{name}: Drive has {got} after the upload, not {(size, md5)}")
+        raise RuntimeError(f"{name}: Drive has {got} after the upload, not {(size, md5)}"
+                           + ("" if replace else " (an existing file there was kept)"))
 
 
 def sync(local: Path, remote: str, run: Callable = rclone, log: Callable = print) -> int:
@@ -72,14 +78,22 @@ def sync(local: Path, remote: str, run: Callable = rclone, log: Callable = print
                 if (r_size, r_md5) == (size, md5):
                     continue
                 if r_md5 and r_size < size and md5_prefix(snap, r_size) == r_md5:
-                    upload(snap, remote, p.name, size, md5, run)
+                    now = listing(remote, run).get(p.name)
+                    if now != (r_size, r_md5):
+                        raise RuntimeError(f"the Drive copy changed since the listing ({now}); not replaced")
+                    upload(snap, remote, p.name, size, md5, run, replace=True)
                     log(f"{p.name}: grown {r_size} -> {size} bytes; Drive copy replaced (it was a prefix)")
                     continue
                 cname = f"{p.name}.conflict_{md5[:12]}"
-                if have.get(cname) != (size, md5):
+                if cname not in have:
                     upload(snap, remote, cname, size, md5, run)
+                    where = f"the local file is on Drive as {cname}"
+                elif have[cname] == (size, md5):
+                    where = f"the local file is on Drive as {cname} already"
+                else:
+                    where = f"{cname} on Drive holds other bytes {have[cname]} and is kept; the local file is NOT on Drive"
                 log(f"{p.name}: CONFLICT -- the Drive copy ({r_size} bytes, md5 {r_md5}) is not a prefix of the local "
-                    f"file ({size} bytes); kept, and the local file is on Drive as {cname}")
+                    f"file ({size} bytes) and is kept; {where}")
                 bad = 1
             except Exception as e:  # noqa: BLE001 - this file is retried next run; the others go on
                 log(f"{p.name}: upload failed: {e!r}"[:400])

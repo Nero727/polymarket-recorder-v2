@@ -1,5 +1,5 @@
 """session_boot.py -- affirmative session-to-boot evidence for the union trades tape (DESIGN_RESEARCH_READY.md H1;
-QMS #150r1 R2, approved at #150r2).
+QMS #150r1 R2, approved at #150r2; code review #151 R1, R2, R4).
 
 Fact used: a recorder process creates exactly one raw session, once, at start (package recorder_v4_proposed.py:
 raw_session = the start second plus a random token), and only that process writes into it; a process runs within one
@@ -9,19 +9,26 @@ envelope of that session was written in boot X.
 Every run (root, cron every minute; reads /proc and `systemctl show` only, never acts on a unit):
   - the kernel boot id (/proc/sys/kernel/random/boot_id), read before and after the observation;
   - per recorder unit: its MainPID, read before and after; the process's start time (field 22 of /proc/PID/stat,
-    clock ticks since boot) and command line, read before and after the fd scan; the raw session directories it holds
-    open (/proc/PID/fd links into RAW/<namespace>/session_*).  The unit's observation is `observed` only when the boot
-    id, the MainPID, the start time and the command line are each the same both times and the command line names the
-    unit's recorder script; a process that ended or changed meanwhile is `raced`, any other failure `unreadable` (with
-    the error), a unit without a process `inactive`.  Only `observed` attributes anything (#150r2 note 1);
+    clock ticks since boot), its executable (the kernel's /proc/PID/exe link) and its command line, read before and
+    after the fd scan; the raw session directories it holds open (/proc/PID/fd links into RAW/<namespace>/session_*).
+  - The unit's observation is `observed` only when the boot id, MainPID, start time, executable and command line are
+    each the same both times, AND the process is the unit's entrypoint (#151 R1): the command line starts with the
+    unit's interpreter, flag and absolute script path (ENTRY), and the executable is the interpreter's resolved
+    file.  A process that ended or changed meanwhile is `raced`, any other mismatch or failure `unreadable` (with the
+    reason), a unit without a process `inactive`.  Only `observed` attributes anything.  A changed ExecStart needs a
+    reviewed update of ENTRY; until then the unit is `unreadable` (fail closed);
   - a record is appended when the observation differs from the last record (boot id; per unit status, PID, start time
     and sessions) and at least every HEARTBEAT_S otherwise.
 Records: STATE_DIR/session_boot_<YYYYMMDD>.jsonl (root, fsync; the UTC day of the run); after each append the day file
 is copied atomically to HEALTH_DIR (health_upload.py keeps Drive current).  State: STATE_DIR/state.json.
+A run holds LOCK (outside STATE_DIR) and never creates STATE_DIR: without it (not installed, or rolled back) a run
+writes nothing (#151 R4; the installer creates the directory and its rollback moves it under the same lock).
 Attribution, the consumer's rule (H1; attribute() below): a session is attributed to boot X only by an `observed`
-record listing it under boot X.  The same session under two boots, or under two processes (unit, PID, start time), is
-a conflict -- an integrity failure, never an attribution -- and a session that no record lists is not attributed.
-Usage: session_boot.py      Exit 0 = ok (a record written, or nothing changed); 1 = error.
+record listing it under boot X.  Every complete line must be a valid record of FORMAT with a valid boot id, exactly
+the units of ENTRY, a known status and, when observed, a positive PID, a start time and valid session names;
+anything else raises EvidenceError (#151 R2).  The same session under two boots, or under two processes (unit, PID,
+start time), is a conflict -- never an attribution -- and a session that no record lists is not attributed.
+Usage: session_boot.py      Exit 0 = ok (a record written, nothing changed, or not installed); 1 = error.
 """
 from __future__ import annotations
 
@@ -37,13 +44,23 @@ from pathlib import Path
 from typing import Callable, Optional
 
 STATE_DIR = Path("/var/lib/rv4_sessionboot")
+LOCK = Path("/var/lib/rv4_sessionboot.lock")
 HEALTH_DIR = Path("/home/ubuntu/rv4_quality/health")
 RAW = "/srv/rv4prod/raw"
 PROC = Path("/proc")
-UNITS = {"recorder_v4": "recorder_v4_proposed.py", "recorder_v4_aux": "rv4_aux.py"}
+ENTRY = {"recorder_v4": ("/home/ubuntu/rv4/.venv/bin/python", "-B", "/home/ubuntu/rv4/recorder_v4_proposed.py"),
+         "recorder_v4_aux": ("/home/ubuntu/rv4/.venv/bin/python", "-B", "/home/ubuntu/rv4_7b/rv4_aux.py")}
 HEARTBEAT_S = 3600
-FORMAT = 1
-_readlink = os.readlink                                               # an indirection for the offline tests
+FORMAT = 2
+STATUSES = ("observed", "raced", "unreadable", "inactive")
+BOOT_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+SESSION_RE = re.compile(r"^[a-z0-9_]+/session_[0-9]+_[0-9a-f]+$")
+_readlink = os.readlink                                               # indirections for the offline tests
+_realpath = os.path.realpath
+
+
+class EvidenceError(ValueError):
+    """A complete record that is not valid session-to-boot evidence: the consumer fails closed."""
 
 
 def main_pid(unit: str) -> int:
@@ -57,11 +74,13 @@ def boot_id(proc: Path) -> str:
 
 
 def ident(proc: Path, pid: int) -> tuple:
-    """(start time in clock ticks since boot, command line); a vanished process raises FileNotFoundError."""
+    """(start time in clock ticks since boot, executable, command line); a vanished process raises
+    FileNotFoundError."""
     stat = (proc / str(pid) / "stat").read_text()
     start = int(stat[stat.rindex(")") + 2:].split()[19])        # field 22; the fields after "comm)" start at field 3
+    exe = _readlink(proc / str(pid) / "exe")
     cmd = [a.decode("utf-8", "replace") for a in (proc / str(pid) / "cmdline").read_bytes().split(b"\0") if a]
-    return start, cmd
+    return start, exe, cmd
 
 
 def open_sessions(proc: Path, pid: int, raw: str = RAW) -> list:
@@ -81,7 +100,7 @@ def open_sessions(proc: Path, pid: int, raw: str = RAW) -> list:
     return sorted(found)
 
 
-def observe_unit(unit: str, script: str, proc: Path, pid_of: Callable, raw: str = RAW) -> dict:
+def observe_unit(unit: str, entry: tuple, proc: Path, pid_of: Callable, raw: str = RAW) -> dict:
     try:
         pid = pid_of(unit)
     except Exception as e:  # noqa: BLE001 - systemctl failed: nothing is known about the unit
@@ -99,14 +118,16 @@ def observe_unit(unit: str, script: str, proc: Path, pid_of: Callable, raw: str 
         return {"status": "unreadable", "pid": pid, "err": repr(e)[:200]}
     if a != b or pid2 != pid:
         return {"status": "raced", "pid": pid, "err": "the process or the unit's MainPID changed during the observation"}
-    if not any(Path(x).name == script for x in a[1]):
-        return {"status": "unreadable", "pid": pid, "err": f"the command line does not name {script}"}
+    if tuple(a[2][:len(entry)]) != tuple(entry):
+        return {"status": "unreadable", "pid": pid, "err": "the command line is not the unit's entrypoint"}
+    if a[1] != _realpath(entry[0]):
+        return {"status": "unreadable", "pid": pid, "err": "the executable is not the unit's interpreter"}
     return {"status": "observed", "pid": pid, "start_ticks": a[0], "sessions": sessions}
 
 
-def observe(proc: Path = PROC, pid_of: Callable = main_pid, units: Optional[dict] = None, raw: str = RAW) -> dict:
+def observe(proc: Path = PROC, pid_of: Callable = main_pid, entries: Optional[dict] = None, raw: str = RAW) -> dict:
     b1 = boot_id(proc)
-    obs = {u: observe_unit(u, s, proc, pid_of, raw) for u, s in sorted((units or UNITS).items())}
+    obs = {u: observe_unit(u, e, proc, pid_of, raw) for u, e in sorted((entries or ENTRY).items())}
     if boot_id(proc) != b1:                                        # cannot happen within one boot; never attribute
         obs = {u: {"status": "raced", "err": "the boot id changed during the observation"} for u in obs}
     return {"boot_id": b1, "units": obs}
@@ -150,10 +171,36 @@ def run_once(now: Callable = time.time, state_dir: Path = STATE_DIR, health_dir:
     return rec
 
 
+def is_int(x, lo: int) -> bool:
+    return isinstance(x, int) and not isinstance(x, bool) and x >= lo
+
+
+def check_record(rec) -> None:
+    """Raises EvidenceError unless rec is a valid record of FORMAT (#151 R2)."""
+    if not isinstance(rec, dict) or rec.get("format") != FORMAT:
+        raise EvidenceError("not a record of the supported format")
+    if not isinstance(rec.get("boot_id"), str) or not BOOT_RE.match(rec["boot_id"]):
+        raise EvidenceError("no valid boot id")
+    units = rec.get("units")
+    if not isinstance(units, dict) or sorted(units) != sorted(ENTRY):
+        raise EvidenceError("not exactly the recorder units")
+    for unit, u in units.items():
+        if not isinstance(u, dict) or u.get("status") not in STATUSES:
+            raise EvidenceError(f"{unit}: no known status")
+        if u["status"] == "observed":
+            if not is_int(u.get("pid"), 1) or not is_int(u.get("start_ticks"), 0):
+                raise EvidenceError(f"{unit}: observed without a valid PID and start time")
+            s = u.get("sessions")
+            if not isinstance(s, list) or not all(isinstance(x, str) and SESSION_RE.match(x) for x in s):
+                raise EvidenceError(f"{unit}: observed without valid session names")
+
+
 def attribute(paths: list) -> dict:
     """{"sessions": {"<ns>/<session>": {"boot_id", "unit", "pid", "start_ticks", "evidence": {"file", "offset",
     "sha256"}}}, "conflicts": [...]}, from the `observed` records of the given day files.  A session in "conflicts"
-    must never be used (the consumer fails closed), and a session absent from "sessions" is not attributed."""
+    must never be used, and a session absent from "sessions" is not attributed.  Raises EvidenceError on any complete
+    line that is not a valid record (the consumer fails closed); a last line without its newline (still being
+    written) is not evidence."""
     seen, conflicts = {}, []
     for p in sorted(Path(x) for x in paths):
         off = 0
@@ -161,13 +208,20 @@ def attribute(paths: list) -> dict:
             for raw_line in fh:
                 line_off, off = off, off + len(raw_line)
                 if not raw_line.endswith(b"\n"):
-                    break                                              # a line still being written is not evidence
-                rec = json.loads(raw_line)
-                for unit, u in sorted(rec.get("units", {}).items()):
-                    if u.get("status") != "observed":
+                    break
+                try:
+                    rec = json.loads(raw_line)
+                except ValueError as e:
+                    raise EvidenceError(f"{p.name} at {line_off}: not JSON") from e
+                try:
+                    check_record(rec)
+                except EvidenceError as e:
+                    raise EvidenceError(f"{p.name} at {line_off}: {e}") from None
+                for unit, u in sorted(rec["units"].items()):
+                    if u["status"] != "observed":
                         continue
-                    who = (rec.get("boot_id"), unit, u.get("pid"), u.get("start_ticks"))
-                    for s in u.get("sessions", []):
+                    who = (rec["boot_id"], unit, u["pid"], u["start_ticks"])
+                    for s in u["sessions"]:
                         if s not in seen:
                             seen[s] = (who, {"file": p.name, "offset": line_off,
                                              "sha256": hashlib.sha256(raw_line).hexdigest()})
@@ -180,21 +234,34 @@ def attribute(paths: list) -> dict:
             "conflicts": conflicts}
 
 
-def main() -> int:
+def try_lock(path: Path):
+    """The open file holding an exclusive lock on path, or None when another holder has it."""
     import fcntl
-    STATE_DIR.mkdir(mode=0o755, exist_ok=True)
-    lock = open(STATE_DIR / ".lock", "w")
+    fh = open(path, "w")
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        return 0                                                       # the previous run is still active
+        fh.close()
+        return None
+    return fh
+
+
+def main(state_dir: Optional[Path] = None, lock_path: Optional[Path] = None, locker: Callable = try_lock,
+         runner: Callable = run_once) -> int:
+    state_dir, lock_path = state_dir or STATE_DIR, lock_path or LOCK
+    held = locker(lock_path)
+    if held is None:
+        return 0                                                       # another run (or a rollback) holds the lock
+    if not state_dir.is_dir():
+        return 0                                                       # not installed, or rolled back: write nothing
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     try:
-        rec = run_once()
+        rec = runner(state_dir=state_dir)
     except Exception as e:  # noqa: BLE001
-        print(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} session_boot failed: {e!r}", flush=True)
+        print(f"{stamp} session_boot failed: {e!r}", flush=True)
         return 1
     if rec is not None and rec["reason"] != "heartbeat":
-        print(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {rec['reason']}: "
+        print(f"{stamp} {rec['reason']}: "
               + "; ".join(f"{u} {v['status']} {','.join(v.get('sessions', []))}" for u, v in rec["units"].items()),
               flush=True)
     return 0

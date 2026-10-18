@@ -506,3 +506,25 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
     toward the 3 baseline stages.
   - Rule from now: any install that changes /home/ubuntu/rv4_7b also holds the worker's heavy lock
     ($Q/.heavy.lock), so no validation stage reads the package while it changes.
+- **#151 REVISE, fixed (for #151r1).**
+  - R1: the identity check is exact.  The command line must START with the unit's interpreter, `-B` and absolute
+    script path (ENTRY, read from the units' ExecStart on 2026-10-18).  The kernel's /proc/PID/exe must be the
+    interpreter's resolved file.  The exe link is read before and after the fd scan, like the start time.  A
+    changed ExecStart, or an interpreter replaced on disk, makes the unit `unreadable` (fail closed) until ENTRY is
+    updated by a reviewed change.
+  - R2: attribute() validates every complete line (record FORMAT 2: a valid boot id, exactly the ENTRY units, known
+    statuses, and for `observed` a positive PID, a start time and valid session names) and raises EvidenceError
+    otherwise.
+  - R3: new and conflict destinations are uploaded with `--ignore-existing`.  A conflict name that already holds
+    other bytes is kept and reported, and nothing is uploaded over it.  A prefix replacement re-lists the Drive copy
+    first.  Single-writer requirement stated: a listing is not a compare-and-swap.
+  - R4: session_boot holds /var/lib/rv4_sessionboot.lock (outside the state directory) and never creates the state
+    directory; the installer creates it.  The rollback removes the cron file, waits past the next minute boundary,
+    and moves the state and the health copies under that lock.  Only then are the lock file and the cron log removed,
+    and only then is restored.ok written.
+  - Probe on the box ~21:30:41 UTC (uptime 120851.9 s; read-only; scratch copy removed): both units `observed`
+    under the exact checks, and the probe's record passes check_record.
+  - Incident ruling (#151): hour 2026101817 stays as recorded.  Any supplementary run needs its own design that
+    preserves the original result.  The heavy-lock rule holds only if every package change and its rollback hold
+    the lock throughout and the package-reading stages have quiesced.  It does not by itself make a change safe for
+    the live aux recorder or for other package readers.
