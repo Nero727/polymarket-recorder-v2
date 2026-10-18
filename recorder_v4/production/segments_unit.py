@@ -458,6 +458,25 @@ def trial_state(out_dir: Path) -> Optional[dict]:
     return {"phase": phase, "units": n, "done": done} if done < n else None
 
 
+def iso(t: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+def hours_between(a: float, b: float) -> list:
+    return [time.strftime("%Y%m%d%H", time.gmtime(h * 3600)) for h in range(int(a // 3600), int(b // 3600) + 1)]
+
+
+def capture_sessions(raws: Optional[dict] = None) -> dict:
+    """The newest session of each recorder's raw namespace: the live capture a stage runs beside (#146 R2)."""
+    out = {}
+    for k, raw in (RAWS if raws is None else raws).items():
+        try:
+            out[k] = sorted(p.name for p in raw.glob("session_*") if p.is_dir())[-1]
+        except (IndexError, OSError):
+            out[k] = None
+    return out
+
+
 def trial_log(out_dir: Path, rec: dict) -> dict:
     """One line per trial or baseline stage in OUT_DIR/g10_swap_trial.jsonl (fsync); returns a short summary."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -693,31 +712,51 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
         evidence = Path(tmp) / "g10.json"                        # this run's own file: never stale evidence
         if use_g10:
             name = f"rv4-g10-{tag}"
-            t0 = time.monotonic()
+            t0, w0 = time.monotonic(), clock()
+            live0 = capture_sessions() if trial else None
             sw = (watch or StageWatch)(mem, name, swap_trial) if trial else mem
             pre = (launcher(name, g10_cap, G10_MAX_S, G10_TRIAL_SWAP_MIB) if swap_trial
                    else launcher(name, g10_cap, G10_MAX_S))
             rc, err, why, gone = runner(pre + [sys.executable, "-I", g10_py, package, str(view), str(evidence)],
                                         name, G10_MAX_S, sw, trial_stop if swap_trial else stopped)
-            g10_s = round(time.monotonic() - t0, 1)
+            g10_s, w1 = round(time.monotonic() - t0, 1), clock()
+
+            def latch(reason: str) -> bool:                           # #146 R1: no swap stage after this
+                try:
+                    if not (out_dir / TRIAL_FAILED).exists():         # the first reason is kept
+                        trial_stop(reason)
+                    return True
+                except Exception:  # noqa: BLE001
+                    return False
+            failed_trial = swap_trial and not why and not (rc == 0 and evidence.is_file())
+            latched = True
+            if failed_trial:                                          # latched BEFORE the (fallible) logging
+                evidence.unlink(missing_ok=True)
+                latched = latch(f"G10 failed under the swap trial (exit {rc})")
             tkw = {}
             if trial:                                                 # R3: bound to the unit and its configuration
-                tkw["trial"] = trial_log(out_dir, {"phase": trial["phase"], "session": sid, "hour": hour,
-                                                   "attempt": tag, "tool_sha256": res["tool_sha256"],
-                                                   "cap_mib": g10_cap, "swap_mib": G10_TRIAL_SWAP_MIB if swap_trial
-                                                   else 0, "rc": rc, "stop_reason": why, "wall_s": g10_s,
-                                                   "metrics": getattr(sw, "m", None)})
-            if why:
-                dec("g10", "deferred" if gone else "deferred_scope_alive", reason=why, wall_s=g10_s, **tkw)
-                return "deferred" if gone else "deferred_scope_alive"
-            if swap_trial and not (rc == 0 and evidence.is_file()):  # R3: retried later with the normal caps
-                evidence.unlink(missing_ok=True)
                 try:
-                    trial_stop(f"G10 failed under the swap trial (exit {rc})")
-                except Exception:  # noqa: BLE001
-                    dec("g10", "deferred_scope_alive", reason="the swap trial's failure was not persisted",
-                        wall_s=g10_s, **tkw)
-                    return "deferred_scope_alive"
+                    tkw["trial"] = trial_log(out_dir, {
+                        "phase": trial["phase"], "session": sid, "hour": hour, "attempt": tag,
+                        "tool_sha256": res["tool_sha256"], "cap_mib": g10_cap,
+                        "swap_mib": G10_TRIAL_SWAP_MIB if swap_trial else 0, "rc": rc, "stop_reason": why,
+                        "wall_s": g10_s, "metrics": getattr(sw, "m", None),
+                        # #146 R2: the live capture this stage ran beside (not the historical input hour)
+                        "stage_start_utc": iso(w0), "stage_end_utc": iso(w1), "capture_hours": hours_between(w0, w1),
+                        "capture_sessions": {"start": live0, "end": capture_sessions()}})
+                except Exception as e:  # noqa: BLE001 - unavailable trial evidence: no further swap stage
+                    tkw["trial"] = {"log_error": f"{type(e).__name__}: {str(e)[:120]}"}
+                    if swap_trial:
+                        latched = latch(f"trial evidence not logged ({type(e).__name__})") and latched
+            if why:
+                ok = gone and latched
+                dec("g10", "deferred" if ok else "deferred_scope_alive", reason=why, wall_s=g10_s, **tkw)
+                return "deferred" if ok else "deferred_scope_alive"
+            if not latched:                                           # the trial could not be switched off
+                dec("g10", "deferred_scope_alive", reason="the swap trial's failure was not persisted", wall_s=g10_s,
+                    **tkw)
+                return "deferred_scope_alive"
+            if failed_trial:                                          # R3: retried later with the normal caps
                 t_gone = time.monotonic() + SCOPE_GONE_S
                 while alive(name):
                     if time.monotonic() > t_gone:

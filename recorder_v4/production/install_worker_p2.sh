@@ -10,7 +10,7 @@
 set -u -o pipefail
 umask 022
 I=/home/ubuntu/rv4_worker_p2_incoming; Q=/home/ubuntu/rv4_quality; L=/home/ubuntu/rv4prod_records/install_worker_p2
-F=segments_unit.py; PIN=991fdaffe0e78981beb3a6c54035b035b9aad33b7c69b00bc782a568da9201b8
+F=segments_unit.py; PIN=f449732f7935280802ca3e38cec29978117ca25f8c282bf7e2c863ccea5fe17b
 ts=$(date -u +%Y%m%dT%H%M%SZ)
 if [ -e $L ]; then
   [ -e $L/restored.ok ] && [ ! -e $L/done ] || { echo "STOP: $L exists and is not a restored failed run" >&2; exit 1; }

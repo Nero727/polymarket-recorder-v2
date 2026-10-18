@@ -328,6 +328,13 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
     hour, attempt, tool sha256 and caps, with rc, stop reason, wall time and the metrics.  The decision record of the
     stage carries a summary.  A stop reason on a deferred unit is recorded as before; stale G10 evidence cannot be
     reused (the evidence path is the run's own temporary file).
+  - **#146 R1, the order of failure handling.**
+    - A failed swap stage latches G10_SWAP_TRIAL_FAILED BEFORE the trial log is written.  A stop latches it inside
+      the stop path, before the kill.
+    - A trial-log failure is unavailable evidence: in the trial phase it latches the trial off, keeping the first
+      reason.
+    - If the trial cannot be switched off, the unit returns deferred_scope_alive (the worker stops all work, exit 4).
+      So does a scope not confirmed empty, whatever the logging did.
   - **Acceptance bounds, fixed before the trial:** compare the 3 trial stages with the 3 baseline stages.  Adopt only
     if all of these hold:
     1. no stop, no G10_SWAP_TRIAL_FAILED, and every trial stage produced evidence (rc 0) within G10_MAX_S;
@@ -337,9 +344,16 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
     4. both recorders' mem_psi_max < 1 %, and live_age_max_s <= 15 s;
     5. no recorder restart or OOM during a trial stage (planned aux restarts are recorded by aux_mem_watch and are
        excluded, with the stage repeated);
-    6. capture timing of the trial hours is not worse than the baseline hours:
-       - bin_continuity delay_ms p99 of dev and second <= baseline p99 x 1.25 + 20 ms, and max <= 2 s;
-       - coverage: no more unknown or disconnected spans in the trial hours than in the baseline hours.
+    6. the live capture during each trial stage is not worse than during the baseline stages (#146 R2).
+       - "During" means the stage's execution interval [stage_start_utc, stage_end_utc], which is logged with the
+         contemporaneous capture hours (capture_hours) and sessions (capture_sessions, start and end, dev and
+         second).  These are distinct from the historical input session and hour being validated.
+       - Compared, for both namespaces and every affected stream (PM in dev, PMB in second, BIN_TRADE in dev and
+         second), over the capture hours that overlap the stage intervals, trial versus baseline:
+         - bin_continuity delay_ms p99 of dev and second <= the baseline p99 x 1.25 + 20 ms, and max <= 2 s;
+         - coverage: no unknown or disconnected span of these feeds that overlaps a trial stage interval, unless an
+           equal one overlaps a baseline stage interval;
+         - receive gaps (coverage's longest gap per epoch) inside the stage intervals no longer than the baseline's.
     Three swap stages are an initial experiment.  Adoption (making the trial caps the default) is a separate change
     with its own review.
   - **Read-only check on the box** (2026-10-18 ~16:15 UTC, no write, no stage): SwapFree 4022 MiB; need at 300 MiB =

@@ -773,3 +773,37 @@ def test_a_recreated_recorder_cgroup_is_not_a_stall_and_the_scope_peaks_are_kept
     assert w.check() is None                                                          # the aux unit was restarted
     assert w.m["scope_mem_peak_b"] == 300 << 20 and w.m["scope_swap_peak_b"] == 40 << 20
 
+
+def test_a_trial_log_failure_switches_the_trial_off_and_keeps_the_outcome(tmp_path, monkeypatch):
+    def boom(*a, **k):
+        raise OSError("disk full")
+    monkeypatch.setattr(U, "trial_log", boom)
+    st, launch, log, out = trial_run(tmp_path / "ok", "trial")                       # a good swap stage
+    assert st == "validated" and "trial evidence not logged" in json.loads((out / U.TRIAL_FAILED).read_text())["reason"]
+    st, launch, log, out = trial_run(tmp_path / "fail", "trial", g10_fail=True)      # a failed one: latched first
+    assert st == "deferred" and "exit 1" in json.loads((out / U.TRIAL_FAILED).read_text())["reason"]
+    real_off = U.off
+
+    def off_fails(flag, why, hour):
+        if flag.name == U.TRIAL_FAILED:
+            raise OSError("read-only")
+        return real_off(flag, why, hour)
+    monkeypatch.setattr(U, "off", off_fails)
+    st, launch, log, out = trial_run(tmp_path / "stuck", "trial")                    # cannot log, cannot switch off
+    assert st == "deferred_scope_alive" and not (out / U.TRIAL_FAILED).exists()
+    assert not (out / f"session_{SID}" / f"segments_{SID}_{H}.json").exists()
+
+
+def test_the_trial_log_names_the_live_capture_interval(tmp_path, monkeypatch):
+    raws = {"main": tmp_path / "live" / "dev", "aux": tmp_path / "live" / "second"}
+    for k, r in raws.items():
+        (r / f"session_17923{k}").mkdir(parents=True)
+    monkeypatch.setattr(U, "RAWS", raws)
+    st, launch, log, out = trial_run(tmp_path, "baseline", units=1)
+    x = log[0]
+    assert x["stage_start_utc"] == U.iso(NOW) and x["stage_end_utc"] == U.iso(NOW) and x["capture_hours"] == [
+        time.strftime("%Y%m%d%H", time.gmtime(NOW))]
+    assert x["capture_sessions"] == {"start": {"main": "session_17923main", "aux": "session_17923aux"},
+                                     "end": {"main": "session_17923main", "aux": "session_17923aux"}}
+    assert x["hour"] == H and x["capture_hours"] != [H]                               # input hour != live capture hour
+
