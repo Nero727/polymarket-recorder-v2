@@ -596,3 +596,18 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
   - My earlier installers share the old parent-side pattern.  All 17 of their record directories have `done`, none
     has stopped.txt, and there is no .failed_ directory.  So no current record shows a false restoration; that is not
     proof that none ever happened (#152r1).  New installers use the corrected pattern.
+
+## A13. bin_windows (QMS #153, #153r1) -- INSTALLED 2026-10-18 22:23:43 UTC
+- bin_windows.py 1f4e42cf... and bin_windows_hourly.sh d0501741... in rv4_quality; ubuntu crontab at :32 (records
+  rv4prod_records/install_bin_windows).  One manual run of the runner was started at 22:23:49, as approved, so that the
+  main session's oldest hours get evidence before tonight's raw cleanup (00:35).
+- #153 fixed:
+  - R1: the edge witnesses' ids are included in the conflict check.
+  - R3: every line is parsed structurally, and a BIN_TRADE envelope must have an exact integer m.  An unparseable
+    line makes every window invalid.
+  - R2: the runner keeps dispositions.  No input gives a .absent.json (unknown); three failed attempts give a
+    .failed.json (unknown).  MAX counts real work only.
+- Framing (mine, corrected): the raw cleanup deletes a local chunk only after its Drive copy is md5-equal and its
+  day's seal is on Drive, so the raw data is not lost, only computing from the local copy.  Astra (#153r1): Drive
+  retention and the precedence of evidence made later from a restore are not verified.  Existing outputs are skipped,
+  not revalidated.  The failed disposition records the count and the last exit only.
