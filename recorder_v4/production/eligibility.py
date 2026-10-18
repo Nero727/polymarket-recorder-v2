@@ -1,4 +1,5 @@
-"""eligibility.py -- research labels, part 1: the `book_m` use (DESIGN_RESEARCH_READY.md C1-C5, E1-E3; QMS #139r2).
+"""eligibility.py -- research labels (DESIGN_RESEARCH_READY.md C1-C5, E1-E3; QMS #139r2): part 1 `book_m` (QMS #142r2),
+part 2 `trades_tape_main` and `binance_trades` (QMS #143).
 
 One label per UTC hour H (labels/eligibility_<H>_v<k>.json, written once; a later version names the sha256 of the one
 it supersedes).  It covers every window starting in H, for every main (dev) session with chunks in H (found in the raw
@@ -6,10 +7,11 @@ namespace directory and in the day seals); a window no session captured is `not_
 (E1): an hour is built only once its deadline (H end + DEADLINE_S) has passed, deadline-first and at most MAX_BUILDS per
 run; missing inputs are recorded as `missing`.  A built hour is rebuilt as v(k+1) when an evidence file of its
 generation changed (size or mtime) or a new relevant file appeared -- a best-effort trigger only: the reader
-(rv4_research.py) checks freshness by sha256 itself (C5) and never depends on this producer for correctness.
+(rv4_research.py) checks freshness by sha256 itself (C5) and never depends on this producer for correctness.  A label
+of an older format (its uses_supported differs from USES) is superseded the same way, whatever its evidence.
 
 Per (session S, window W), every input is recorded with its file, sha256 and state (C3: passed, failed, missing,
-invalid):
+invalid).  `book_m` (the record's `inputs` and `legs`):
   segments_result  segments_<S>_<H>.json of the hourly validation: bound to S and H, the window present; passed only
                    if W is `validated` and `qualified` (G10 evidence bound to the view, floors met, no unresolved
                    provenance: segments.py B5); failed otherwise, with the reasons;
@@ -21,12 +23,39 @@ Per leg L (UP, DN; asset from the result), `admitted`: the segments of the segme
 leg's asset and an epoch not quarantined for L, intersecting W's mapped monotonic range [m0, m1).  A segment's end is
 its loss-onset bound when it ended in a loss (segments.py: [onset bound, detection) is unknown, not admitted).  No
 admitted segment fails the leg.  Positions are (o, i): the state after event i of envelope o (segments.py R2).
-The label stores the input states and the admitted segments; the reader recomputes the C4 predicate from them.
+When the segments result or file did not pass, `admitted` is `not_evaluated` and the window is decided by that input
+(QMS #143: it was `missing`, which made a failed window `unknown` instead of `not_eligible`).
+
+`trades_tape_main` (part 2): the main stream's last_trade_price notifications of W's market received in [m0, m1) -- a
+receive-time tape in D_m; venue timestamps are carried, never used.  Inputs:
+  segments_gate    the segments result bound to S and H with W present, `validated`, mapped to [m0, m1), and no
+                   unqualified reason outside the book-only ones (BOOK_ONLY: G10, the REST poll ledger, book-stream
+                   attribution).  It gives the clock mapping and the bound chunk set; the book's qualification does not
+                   matter here.  A clock step, an incomplete inventory, missing chunks, overlapping epochs or a failed
+                   run fail it;
+  coverage_dev     S status ok in H (the hour that holds W);
+  seal             the day seal of H, as for book_m;
+  chain_check_main pm_chain_<W>.json of the chain check: main outcome NO_CERTAIN_MISS passes with the statement
+                   `checked_no_certain_misses_main`; MISSING (certain misses > 0) fails; INCONCLUSIVE passes with
+                   `not_checked`.  Without a report: an unsampled window, or one the day's chain coverage label
+                   (pm_chain_coverage_<D>_v2.json, else _<D>.json) calls unchecked, passes with `not_checked`; a sampled
+                   window without a result before its day label exists is `missing`.  The report must name W and the
+                   window's tokens; a day label that contradicts the report, or names a result that is absent, is
+                   `invalid`.  The check is of the dev namespace (every session), not of S alone;
+  per leg, epochs  the leg's unknown_ns in the segments result is 0: an epoch of the market's feed was open over all
+                   of [m0, m1) and no loss bracket lies in it (segments.py: unknown = no epoch open, or a loss onset
+                   bracket).  Book validity (excluded, quarantined) does not matter here.
+`binance_trades` (part 2): S's BIN_TRADE messages received in [m0, m1).  Inputs: segments_gate, coverage_dev and seal
+as above, and `continuity` for every hour h of [W - 120 s, W + 1020 s): continuity_<h>.json of bin_continuity.py with
+namespace dev complete (no missing trade id), its maximum receive delay below 120 s, and S the only dev session with
+chunks in h.  So every trade id with trade time in those hours was captured by S, and with it every trade S received
+in W.
+trades_tape(backup) is not built: the backup stream's chunks are compacted by stage 3 and its namespace has no labels.
 Evidence generation G: every evidence path consulted, with sha256, size and mtime (None when absent), and the Drive
 seal md5 values used.
 
-Usage: eligibility.py LABEL_DIR --seg SEG_DIR --cov COV_DIR --raw RAW_DEV_DIR --seals SEAL_DEV_DIR
-                      [--drive-seals REMOTE]          Exit 0 = ok; 1 = error.
+Usage: eligibility.py LABEL_DIR --seg SEG_DIR --cov COV_DIR --raw RAW_DEV_DIR --seals SEAL_DEV_DIR --chain PM_CHAIN_DIR
+                      --cont CONTINUITY_DIR [--drive-seals REMOTE]          Exit 0 = ok; 1 = error.
 """
 from __future__ import annotations
 
@@ -44,12 +73,18 @@ from pathlib import Path
 from typing import Optional
 
 RULE = "r2"
+LABEL_FORMAT = 2
+USES = ["book_m", "trades_tape_main", "binance_trades"]
 SINCE = "2026101600"                      # the first labelled hour (hourly validation started 20261016)
 DEADLINE_S = 22 * 3600                    # after the end of H (20 h validation window + sweep)
 MAX_BUILDS = 12
 WINDOW_S, PRE_S = 900, 120
+MAX_DELAY_MS = PRE_S * 1000               # a Binance receive delay beyond the margin of the continuity hours
 FILE_RE = re.compile(r"^(?P<stream>[a-z]+)_(?P<session>.+)_(?P<hour>\d{10})_(?P<part>\d{3})\.(?P<rest>.+)$")
 LABEL_RE = re.compile(r"^eligibility_(?P<hour>\d{10})_v(?P<k>[1-9]\d*)\.json$")
+BOOK_ONLY = re.compile(r"^(no G10 evidence|G10 |ledger \.\.|\d+ book-stream records cannot be attributed to a window$)")
+CHAIN = {"NO_CERTAIN_MISS": ("passed", "checked_no_certain_misses_main"),         # main outcome -> (state, statement)
+         "MISSING": ("failed", "checked_certain_misses_main"), "INCONCLUSIVE": ("passed", "not_checked")}
 DRIVE_SEALS = "drive:Recorder v4 raw/dev/seal"
 
 
@@ -73,18 +108,19 @@ class Store:
     """The evidence directories, with a record of every file consulted (the evidence generation G).  Files are named
     by root and relative path ("seg:session_x/segments_x_H.json"), so a reader elsewhere maps the roots to its copies."""
 
-    def __init__(self, seg: Path, cov: Path, raw: Path, seals: Path, drive_md5) -> None:
+    def __init__(self, seg: Path, cov: Path, raw: Path, seals: Path, drive_md5, chain: Path, cont: Path) -> None:
         """drive_md5: the Drive seal listing {name: md5}, None (unavailable), or a callable that lists it on first
         use (one Drive call per run, and only when a label is built)."""
-        self.seg, self.cov, self.raw, self.seals = seg, cov, raw, seals
+        self.seg, self.cov, self.raw, self.seals, self.chain, self.cont = seg, cov, raw, seals, chain, cont
         self._drive, self._drive_loaded = drive_md5, not callable(drive_md5)
-        self.roots = {"seg": seg, "cov": cov, "raw": raw, "seals": seals}
+        self.roots = {"seg": seg, "cov": cov, "raw": raw, "seals": seals, "chain": chain, "cont": cont}
         self.g: dict = {}
         self.snaps: dict = {}
+        self.sess: dict = {}
 
     def begin(self) -> None:
-        """A new build: no snapshot and no generation entry is carried over from another build."""
-        self.g, self.snaps = {}, {}
+        """A new build: no snapshot, no session listing and no generation entry is carried over from another build."""
+        self.g, self.snaps, self.sess = {}, {}, {}
 
     def snap(self, p: Path) -> Optional[bytes]:
         """The bytes of p, read ONCE per build (QMS #142 R3): its sha256 in G, every decision and every parse use these
@@ -138,7 +174,10 @@ class Store:
 
 
 def sessions_of_hour(st: Store, hour: str) -> list:
-    """Every dev session with chunks in the hour: from the raw directory and from the day seal."""
+    """Every dev session with chunks in the hour: from the raw directory and from the day seal (listed once per
+    build)."""
+    if hour in st.sess:
+        return st.sess[hour]
     found = set()
     for sd in st.raw.glob("session_*"):
         if sd.is_dir() and any((m := FILE_RE.match(n)) and m.group("hour") == hour for n in os.listdir(sd)):
@@ -148,11 +187,23 @@ def sessions_of_hour(st: Store, hour: str) -> list:
         for sid, x in (seal.get("sessions") or {}).items():
             if any(isinstance(c, dict) and c.get("hour") == hour for c in (x.get("chunks") or [])):
                 found.add(sid)
-    return sorted(found)
+    st.sess[hour] = sorted(found)
+    return st.sess[hour]
 
 
 def touched_hours(w: int) -> list:
     return sorted({hname(w - PRE_S), hname(w + WINDOW_S - 1)})
+
+
+def bin_hours(w: int) -> list:
+    """The continuity hours of a window: those of [W - 120 s, W + 1020 s)."""
+    return sorted({hname(w - PRE_S), hname(w + WINDOW_S + PRE_S - 1)})
+
+
+def sampled(w: int) -> bool:
+    """The chain check's sample (pm_chain_check.py): the window of its hour with the smallest sha256(str(window_ts))."""
+    h0 = w - w % 3600
+    return w == min((h0 + k * WINDOW_S for k in range(4)), key=lambda x: hashlib.sha256(str(x).encode()).hexdigest())
 
 
 def admitted_segments(data: bytes, slug: str, asset: str, quarantined: list, m0: int, m1: int) -> tuple:
@@ -179,22 +230,137 @@ def admitted_segments(data: bytes, slug: str, asset: str, quarantined: list, m0:
     return ("passed" if out else "failed"), out
 
 
+def trade_gate(win: dict) -> Optional[dict]:
+    """None when W's clock mapping and chunk set serve a trade tape; else why not."""
+    if win.get("status") != "validated":
+        return {"status": win.get("status"), "reason": win.get("reason")}
+    mp = win.get("mapped")
+    if not isinstance(mp, dict) or not all(isinstance(mp.get(k), int) and not isinstance(mp.get(k), bool)
+                                           for k in ("m0", "m1")) or mp["m1"] <= mp["m0"]:
+        return {"reason": "not mapped to the monotonic clock", "mapped": mp}
+    rs = win.get("unqualified_reasons", [] if win.get("qualified") is True else None)
+    if not isinstance(rs, list):
+        return {"reason": "the unqualified reasons are not reported"}
+    blocking = [r for r in rs if not (isinstance(r, str) and BOOK_ONLY.match(r))]
+    return {"blocking_reasons": blocking} if blocking else None
+
+
+def epochs_state(gate: str, lg: dict) -> dict:
+    if gate != "passed":
+        return {"state": "not_evaluated", "detail": f"segments_gate is {gate}"}
+    u, el = lg.get("unknown_ns"), lg.get("mapped_elapsed_ns")
+    if not isinstance(u, int) or isinstance(u, bool) or u < 0 or not isinstance(el, int) or isinstance(el, bool):
+        return {"state": "invalid", "detail": "unknown_ns or mapped_elapsed_ns not reported"}
+    if u:
+        return {"state": "failed", "unknown_ns": u, "mapped_elapsed_ns": el, "detail": lg.get("unknown_s_by_reason")}
+    return {"state": "passed", "unknown_ns": 0, "mapped_elapsed_ns": el, "detail": None}
+
+
+def chain_record(st: Store, w: int, assets: dict) -> dict:
+    """chain_check_main of W: the report when there is one, else the sampling rule and the day's chain coverage
+    label."""
+    p = st.chain / f"pm_chain_{w}.json"
+    state, rep, h = st.load(p)
+    day = hname(w)[:8]
+    labs = [(q, *st.load(q)) for q in (st.chain / f"pm_chain_coverage_{day}_v2.json",
+                                       st.chain / f"pm_chain_coverage_{day}.json")]
+    lp, ls, ldoc, lh = next((x for x in labs if x[1] != "missing"), labs[-1])
+    rec = {"kind": "chain_check_main", "file": st.rel(p), "sha256": h, "day_label": st.rel(lp), "day_label_sha256": lh,
+           "sampled": sampled(w), "state": state, "statement": None, "detail": None}
+    entry = None
+    if ls == "invalid":
+        rec.update(state="invalid", detail="the day's chain coverage label is unreadable")
+        return rec
+    if ls == "passed":
+        entry = next((x for x in (ldoc or {}).get("windows") or [] if isinstance(x, dict) and x.get("window_ts") == w),
+                     None) if isinstance(ldoc, dict) else None
+        if entry is None:
+            rec.update(state="invalid", detail="the day's chain coverage label does not list the window")
+            return rec
+    if state == "invalid":
+        rec["detail"] = "the report is unreadable"
+        return rec
+    if state == "passed":
+        main = ((rep or {}).get("outcome") or {}).get("main") if isinstance(rep, dict) else None
+        toks = (rep or {}).get("tokens") if isinstance(rep, dict) else None
+        if not isinstance(main, dict) or rep.get("tool") != "pm_chain_check.py" or rep.get("window_ts") != w:
+            rec.update(state="invalid", detail="the report is not bound to this window")
+        elif assets and (not isinstance(toks, dict)
+                         or {str(toks.get(k)) for k in ("UP", "DN")} != set(assets.values())):
+            rec.update(state="invalid", detail="the report's tokens are not the window's")
+        elif main.get("outcome") not in CHAIN or not isinstance(main.get("missing_certain_groups"), int) \
+                or (main["outcome"] == "MISSING") != (main["missing_certain_groups"] > 0):
+            rec.update(state="invalid", detail={"outcome": main.get("outcome"),
+                                                "missing_certain_groups": main.get("missing_certain_groups")})
+        elif entry is not None and (entry.get("checked") is not True or
+                                    ((entry.get("sources") or {}).get("main") or {}).get("outcome") != main["outcome"]):
+            rec.update(state="invalid", detail="the day's chain coverage label contradicts the report")
+        else:
+            s, statement = CHAIN[main["outcome"]]
+            rec.update(state=s, statement=statement,
+                       detail={k: main.get(k) for k in ("outcome", "core_groups", "missing_certain_groups", "reasons")})
+        return rec
+    if entry is not None:                                              # no report; the day label is final
+        if entry.get("checked") is True:
+            rec.update(state="invalid", detail="the day's chain coverage label names a result that is absent")
+        else:
+            rec.update(state="passed", statement="not_checked", detail=entry.get("reason"))
+    elif not rec["sampled"]:
+        rec.update(state="passed", statement="not_checked", detail="not sampled (one window per hour)")
+    else:
+        rec.update(state="missing", detail="sampled, no result yet and the day's chain coverage label is not final")
+    return rec
+
+
+def continuity_record(st: Store, sid: str, hh: str) -> dict:
+    p = st.cont / f"continuity_{hh}.json"
+    state, d, h = st.load(p)
+    rec = {"kind": "continuity", "hour": hh, "file": st.rel(p), "sha256": h, "state": state, "detail": None}
+    if state != "passed":
+        return rec
+    dev = ((d or {}).get("namespaces") or {}).get("dev") if isinstance(d, dict) else None
+    if not isinstance(dev, dict) or d.get("tool") != "bin_continuity.py" or d.get("hour") != hh:
+        rec.update(state="invalid", detail="not a bin_continuity report of this hour with a dev namespace")
+        return rec
+    probs = {}
+    if dev.get("complete") is not True or dev.get("missing_ids") != 0:
+        probs["dev_missing_ids"] = dev.get("missing_ids")
+    mx = (dev.get("delay_ms") or {}).get("max") if isinstance(dev.get("delay_ms"), dict) else None
+    if not isinstance(mx, (int, float)) or isinstance(mx, bool) or mx >= MAX_DELAY_MS:
+        probs["dev_delay_ms_max"] = mx
+    others = [x for x in sessions_of_hour(st, hh) if x != sid]
+    if others:
+        probs["other_dev_sessions"] = others
+    if sid not in sessions_of_hour(st, hh):
+        probs["session"] = "no capture in that hour"
+    if probs:
+        rec.update(state="failed", detail={"status": d.get("status"), **probs})
+    return rec
+
+
 def window_record(st: Store, sid: str, hour: str, w: int) -> dict:
     inputs, legs = [], {}
     rp = st.seg / f"session_{sid}" / f"segments_{sid}_{hour}.json"
     state, res, h = st.load(rp)
     rec = {"kind": "segments_result", "file": st.rel(rp), "sha256": h, "state": state, "detail": None}
+    gate = {"kind": "segments_gate", "file": st.rel(rp), "sha256": h, "state": state, "detail": None}
     win = None
     if state == "passed":
         if not isinstance(res, dict) or res.get("session") != sid or res.get("hour") != hour:
             rec.update(state="invalid", detail="not bound to this session and hour")
+            gate.update(state="invalid", detail=rec["detail"])
         else:
             win = next((x for x in res.get("windows") or [] if x.get("window_ts") == w), None)
             if win is None:
                 rec.update(state="invalid", detail="the window is not in the result")
-            elif win.get("status") != "validated" or win.get("qualified") is not True:
-                rec.update(state="failed", detail={"status": win.get("status"), "reason": win.get("reason"),
-                                                   "unqualified_reasons": win.get("unqualified_reasons")})
+                gate.update(state="invalid", detail=rec["detail"])
+            else:
+                if win.get("status") != "validated" or win.get("qualified") is not True:
+                    rec.update(state="failed", detail={"status": win.get("status"), "reason": win.get("reason"),
+                                                       "unqualified_reasons": win.get("unqualified_reasons")})
+                why = trade_gate(win)
+                if why:
+                    gate.update(state="failed", detail=why)
     inputs.append(rec)
     seg_path = None
     if rec["state"] == "passed":
@@ -207,12 +373,13 @@ def window_record(st: Store, sid: str, hour: str, w: int) -> dict:
         inputs.append(srec)
         if srec["state"] != "passed":
             seg_path = None
+    cov = {}
     for hh in touched_hours(w):
         cp = st.cov / f"coverage_dev_{hh}.json"
-        state, cov, h = st.load(cp)
+        state, doc, h = st.load(cp)
         crec = {"kind": "coverage_dev", "hour": hh, "file": st.rel(cp), "sha256": h, "state": state, "detail": None}
         if state == "passed":
-            ses = ((cov or {}).get("sessions") or {}).get(f"session_{sid}")
+            ses = ((doc or {}).get("sessions") or {}).get(f"session_{sid}")
             if not isinstance(ses, dict) and sid not in sessions_of_hour(st, hh):
                 crec.update(state="failed", detail="the session has no capture in that hour (the window's span is "
                                                    "not covered by it)")
@@ -222,6 +389,8 @@ def window_record(st: Store, sid: str, hour: str, w: int) -> dict:
             elif ses.get("status") != "ok":
                 crec.update(state="failed", detail={"status": ses.get("status"), "problems": ses.get("problems")})
         inputs.append(crec)
+        cov[hh] = crec
+    seals = {}
     for day in sorted({hh[:8] for hh in touched_hours(w)}):
         p = st.seals / f"{day}.json"
         state, seal, h = st.load(p)
@@ -242,19 +411,30 @@ def window_record(st: Store, sid: str, hour: str, w: int) -> dict:
             srec["md5"] = md5
             st.g[f"drive:{day}.json"] = (st.drive_md5 or {}).get(f"{day}.json")
         inputs.append(srec)
+        seals[day] = srec
+    tlegs, assets = {}, {}
     for lg in (win or {}).get("legs") or []:
         name, asset = lg.get("leg"), str(lg.get("asset"))
+        assets[name] = asset
+        tlegs[name] = {"asset": asset, "epochs": epochs_state(gate["state"], lg)}
         if seg_path is None:
-            legs[name] = {"asset": asset, "admitted": {"state": "missing", "segments": []}}
+            blocker = next(x for x in reversed(inputs) if x["kind"] in ("segments_result", "segments_file"))
+            legs[name] = {"asset": asset, "admitted": {"state": "not_evaluated", "segments": [],
+                                                       "detail": f"{blocker['kind']} is {blocker['state']}"}}
             continue
         mp = win.get("mapped") or {}
         a_state, segs = admitted_segments(st.snap(seg_path), win.get("slug"), asset, lg.get("quarantined_epochs") or [],
                                           int(mp.get("m0", 0)), int(mp.get("m1", 0)))
         legs[name] = {"asset": asset, "admitted_ns_by_segments_py": lg.get("admitted_ns"),
                       "admitted": {"state": a_state, "segments": segs}}
+    chain = chain_record(st, w, assets)
+    base = [dict(gate), dict(cov[hour]), dict(seals[hour[:8]])]
     return {"window_ts": w, "session": sid, "slug": (win or {}).get("slug"), "cid": (win or {}).get("cid"),
-            "mapped": (win or {}).get("mapped"), "view_chunks": (res or {}).get("inputs") if rec["state"] == "passed"
-            else None, "inputs": inputs, "legs": legs}
+            "mapped": (win or {}).get("mapped"), "view_chunks": (res or {}).get("inputs") if win is not None else None,
+            "inputs": inputs, "legs": legs,
+            "trades_tape_main": {"inputs": base + [chain], "statement": chain["statement"], "legs": tlegs},
+            "binance_trades": {"inputs": [dict(x) for x in base]
+                               + [continuity_record(st, sid, hh) for hh in bin_hours(w)]}}
 
 
 def build(st: Store, hour: str, prev: Optional[tuple], now: float) -> dict:
@@ -269,8 +449,8 @@ def build(st: Store, hour: str, prev: Optional[tuple], now: float) -> dict:
         if not recs:
             nc.append(w)
     return {"tool": "eligibility.py", "tool_sha256": sha256(Path(__file__)), "rule_version": RULE,
-            "design": "DESIGN_RESEARCH_READY.md C1-C5, E1-E3 (QMS #139r2)", "uses_supported": ["book_m"],
-            "hour": hour, "version": (prev[0] + 1) if prev else 1,
+            "label_format": LABEL_FORMAT, "design": "DESIGN_RESEARCH_READY.md C1-C5, E1-E3 (QMS #139r2)",
+            "uses_supported": USES, "hour": hour, "version": (prev[0] + 1) if prev else 1,
             "supersedes": {"file": prev[1].name, "sha256": sha256(prev[1])} if prev else None,
             "made_at": now, "deadline": h0 + 3600 + DEADLINE_S, "sessions": sids,
             "roots": {k: str(v) for k, v in st.roots.items()},
@@ -298,7 +478,7 @@ def changed(st: "Store", stats: dict) -> bool:
             continue
         try:
             stt = os.stat(st.path(key))
-        except OSError:
+        except (OSError, KeyError):
             if rec is not None:
                 return True
             continue
@@ -334,8 +514,9 @@ def drive_listing(remote: str, run=subprocess.run) -> Optional[dict]:
 
 def run(label_dir: Path, st: Store, now: Optional[float] = None, max_builds: int = MAX_BUILDS) -> list:
     """(hour, what) for every hour acted on, oldest (most overdue) first.  A built hour is rebuilt when the stats of
-    its generation moved or a new relevant file appeared; a new version is written only when the content identity
-    (digest) differs.  The stat cache (labels/.stats/<H>.json, not a label) avoids re-hashing unchanged evidence."""
+    its generation moved, a new relevant file appeared, or its newest version is of an older format (uses_supported);
+    a new version is written only when the content identity (digest) or the format differs.  The stat cache
+    (labels/.stats/<H>.json, not a label) avoids re-hashing unchanged evidence."""
     now = time.time() if now is None else now
     out, n = [], 0
     h, last = hstart(SINCE), int((now - DEADLINE_S) // 3600) * 3600 - 3600   # the newest hour past its deadline
@@ -350,18 +531,19 @@ def run(label_dir: Path, st: Store, now: Optional[float] = None, max_builds: int
         hour = hname(h)
         h += 3600
         vs = versions(label_dir, hour)
-        prev, prev_digest = None, None
+        prev, prev_digest, prev_uses = None, None, None
         if vs:
             prev = vs[-1]
             try:
-                prev_digest = digest(json.loads(prev[1].read_text(encoding="utf-8"))["evidence_generation"])
+                pdoc = json.loads(prev[1].read_text(encoding="utf-8"))
+                prev_digest, prev_uses = digest(pdoc["evidence_generation"]), pdoc.get("uses_supported")
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 prev_digest = None                                    # an invalid newest version: supersede it
             try:
                 stats = json.loads((cache / f"{hour}.json").read_text())
             except (OSError, ValueError):
                 stats = None
-            if prev_digest is not None and stats is not None and not changed(st, stats) \
+            if prev_digest is not None and prev_uses == USES and stats is not None and not changed(st, stats) \
                     and not (index.get(hour, set()) - set(stats)):
                 continue
         if n >= max_builds:
@@ -369,7 +551,7 @@ def run(label_dir: Path, st: Store, now: Optional[float] = None, max_builds: int
             continue
         doc = build(st, hour, prev, now)
         n += 1
-        if prev_digest is not None and digest(doc["evidence_generation"]) == prev_digest:
+        if prev_digest is not None and prev_uses == USES and digest(doc["evidence_generation"]) == prev_digest:
             out.append((hour, "unchanged"))
         else:
             write_once(label_dir / f"eligibility_{hour}_v{doc['version']}.json", doc)
@@ -389,10 +571,13 @@ if __name__ == "__main__":
     ap.add_argument("--cov", required=True)
     ap.add_argument("--raw", required=True)
     ap.add_argument("--seals", required=True)
+    ap.add_argument("--chain", required=True)
+    ap.add_argument("--cont", required=True)
     ap.add_argument("--drive-seals", default=DRIVE_SEALS)
     a = ap.parse_args()
     try:
-        store = Store(Path(a.seg), Path(a.cov), Path(a.raw), Path(a.seals), lambda: drive_listing(a.drive_seals))
+        store = Store(Path(a.seg), Path(a.cov), Path(a.raw), Path(a.seals), lambda: drive_listing(a.drive_seals),
+                      Path(a.chain), Path(a.cont))
         for hour, what in run(Path(a.label_dir), store):
             print(f"eligibility {hour}: {what}", flush=True)
     except Exception as e:  # noqa: BLE001

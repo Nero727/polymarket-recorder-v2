@@ -282,3 +282,65 @@ and the window inside the input's scope.
   - The reader likewise reads each raw chunk once and decompresses the bytes it verified.
 - **#142r1 REVISE (R1) fixed:** a historical pin must be a 64-hex sha256 string; None, empty, malformed or
   non-string pins give `unknown` without selecting any label (tested).
+
+## Implementation of E, part 2: trades_tape_main and binance_trades (built for code review QMS #143)
+- **Part 1 installed** 2026-10-18 12:52:59 UTC (install_labels.sh, 7d43650).  The first run (13:00) built 12 hour
+  labels (the per-run cap) and uploaded all 12 to Drive.
+- **Part 1 defect, found on the installed labels (fixed here):** when the segments result failed (validated but
+  unqualified, legs present), the leg's admitted segments were recorded as `missing`, and missing outranks failed.  So
+  failed windows read `unknown` instead of `not_eligible`: 30 of the 96 items of 10-16 00:00-12:00.  The direction
+  was conservative (nothing was admitted); the denominators were wrong.  Now:
+  - the producer writes `not_evaluated` with the blocking input;
+  - the reader counts a leg's derived part only when the inputs it is derived from passed; otherwise those inputs
+    decide.  It also derives the inputs each use needs for W (kinds, hours, days) itself, and one the label lacks is
+    `invalid`.
+- **Choices put to the review:**
+  - trades_tape_main uses the segments result as a gate, not its qualification.  The gate passes when W is
+    validated, mapped to [m0, m1), and its unqualified reasons are only book-only ones: G10 reasons, the REST poll
+    ledger, and book-stream attribution (an allowlist; any other reason fails it, closed).
+  - "Epochs cover W" is the leg's unknown_ns = 0 in the segments result (no epoch open, or a loss onset bracket, is
+    unknown time).
+  - The tape is the last_trade_price events received in [m0, m1): a receive-time tape in D_m.
+  - The chain check is a namespace-level statement (every dev session), bound by window and tokens.  Without a
+    report:
+    - an unsampled window, or one the day's chain coverage label calls unchecked, is `not_checked`;
+    - a sampled window before its day label is final is `missing`.
+  - binance_trades reads the dev session's BIN_TRADE messages in [m0, m1).  It needs, for every hour of
+    [W - 120 s, W + 1020 s), all three of:
+    - dev continuity complete (stricter than the union status `OK`);
+    - the maximum receive delay below 120 s;
+    - S the only dev session with chunks in that hour.
+  - trades_tape(backup) is refused: the backup stream's chunks are compacted by stage 3, and its namespace has no
+    labels.
+  - Freshness is per use: chain-check files are not evidence of book_m or binance_trades, and continuity files are
+    not evidence of book_m or trades_tape_main.
+  - A label of the part-1 format (uses_supported differs) reads `unknown` for the new uses and is superseded by the
+    next runs in the new format (12 hours per run, deadline-first).
+- **Dry run on the box** (2026-10-18 ~13:10 UTC, into /tmp, not installed; 39 hour labels in 4 bounded runs), as
+  items:
+
+  | span | use | eligible | not_eligible | unknown |
+  |---|---|---|---|---|
+  | 10-16 | book_m | 0 | 134 | 58 |
+  | 10-16 | trades_tape_main | 56 (52 not_checked, 4 checked_no_certain_misses_main) | 80 | 56 |
+  | 10-16 | binance_trades | 52 | 16 | 28 |
+  | 10-17 00-15 h | book_m | 55 | 81 | 0 |
+  | 10-17 00-15 h | trades_tape_main | 68 (60 not_checked, 8 checked_no_certain_misses_main) | 68 | 0 |
+  | 10-17 00-15 h | binance_trades | 36 | 32 | 0 |
+
+  - The 10-16 unknowns are hours without coverage files: coverage started during 10-16.
+  - Trade-tape reasons on 10-17 (an item can have several):
+    - the gate failed (34 items);
+    - certain chain misses (24 items, i.e. 12 checked windows);
+    - unknown time on the legs (26 items).
+- **Finding: sub-second reconnects of the main market connection.**
+  - Every leg with unknown time (74 leg items on 10-16 and 10-17 to 15:00) has only `no_connection`, 0.1-1.2 s.  The
+    connection logged an error, planned a reconnect and reopened within about 0.1-1.2 s, inside W.
+  - The error is recorded only as the library's frame object (`<websocket._abnf.ABNF object ...>`), so the cause is
+    not recorded.  It is not known whether the venue or the network closes the connection.
+  - A union with the backup connection (part 3) could cover these gaps where the two connections did not drop
+    together.
+- **Binance continuity failures on 10-17:**
+  - three hours where dev missed 5-6 trade ids that the aux namespace captured (union `OK`);
+  - the 07:17 and 11:56 restarts: 1,823 and 1,018 ids missing in dev, and two dev sessions in those hours.
+- **Not built yet:** the E1 daily summary per use (denominators of all expected windows).

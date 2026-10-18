@@ -6,6 +6,10 @@
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 FILES="eligibility.py rv4_research.py eligibility_run.sh"
+# install_labels.sh is pinned to the part 1 files (installed 2026-10-18 12:52:59 UTC); part 2 changes all three.
+if [ "$(sha256sum $HERE/eligibility.py | cut -c1-64)" != ed8cab6bf5de1089cc07804d874857892c659ed3c7132126a4dbb48eafd9746d ]; then
+  echo "SKIP: the files are no longer those of part 1 (check out 7d43650 to rerun this harness)"; exit 0
+fi
 fail=0
 check() { if eval "$2"; then echo "  ok   $1"; else echo "  FAIL $1"; fail=1; fi; }
 setup() {

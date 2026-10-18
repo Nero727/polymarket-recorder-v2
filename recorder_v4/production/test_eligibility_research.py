@@ -1,7 +1,9 @@
-"""Tests of eligibility.py and rv4_research.py, part 1: book_m (DESIGN_RESEARCH_READY.md C1-C5, E1-E4; QMS #139r2).
+"""Tests of eligibility.py and rv4_research.py: part 1 book_m, part 2 trades_tape_main and binance_trades
+(DESIGN_RESEARCH_READY.md C1-C5, E1-E4; QMS #139r2, #142, #143).
 
-A fixture session with three hours of pm chunks for one market, its validation result and segments file, coverage
-files, the day seal and a Drive md5 listing.  Run: python -m pytest -q test_eligibility_research.py
+A fixture session with three hours of pm and spot chunks for one market, its validation result and segments file,
+coverage files, the day seal, a Drive md5 listing, Binance continuity reports and a chain-check report.
+Run: python -m pytest -q test_eligibility_research.py
 """
 import calendar
 import gzip
@@ -38,11 +40,20 @@ def ev_pc(*assets):
     return {"event_type": "price_change", "price_changes": [{"asset_id": a, "price": "0.5", "size": "1"} for a in assets]}
 
 
-ENVS = [  # (o, t offset from W, payload)
-    (0, -70, ev_book(DN)), (1, -60, ev_book(UP)), (2, -30, ev_pc(UP)), (3, 10, ev_pc(UP)),
+def ev_ltp(a):
+    return {"event_type": "last_trade_price", "asset_id": a, "price": "0.5", "size": "3", "side": "BUY"}
+
+
+ENVS = [  # (o, t offset from W, payload); the trades never touch a book, so the book blocks are those of part 1
+    (0, -70, ev_book(DN)), (1, -60, ev_book(UP)), (2, -30, [ev_pc(UP), ev_ltp(UP)]), (3, 10, [ev_pc(UP), ev_ltp(UP)]),
     (4, 20, [ev_pc(DN), ev_pc(UP)]), (5, 30, ev_book(UP)), (6, 40, ev_pc(UP)), (7, 50, ev_pc(UP)),
-    (8, 60, ev_pc(UP)), (9, 70, ev_book(UP)), (10, 80, ev_pc(UP)), (11, 90, ev_pc(UP)), (12, 100, ev_pc(UP, DN)),
-    (13, 1000, ev_pc(UP)),
+    (8, 60, ev_pc(UP)), (9, 70, ev_book(UP)), (10, 80, ev_pc(UP)), (11, 90, ev_ltp(DN)),
+    (12, 100, [ev_pc(UP, DN), ev_ltp(DN)]), (13, 1000, ev_ltp(UP)),
+]
+SPOT = [  # (o, t offset from W, feed, payload)
+    (100, -5, "BIN_TRADE", {"e": "trade", "t": 1}), (101, 5, "BIN_TRADE", {"e": "trade", "t": 2}),
+    (102, 10, "BIN", {"e": "bookTicker"}), (103, 899, "BIN_TRADE", {"e": "trade", "t": 3}),
+    (104, 900, "BIN_TRADE", {"e": "trade", "t": 4}),
 ]
 SEGS = [
     {"asset": UP, "start": (1, 0), "end": (5, 0), "end_reason": "rebase"},
@@ -56,21 +67,23 @@ def tof(o):
     return W + next(dt for oo, dt, _ in ENVS if oo == o)
 
 
-def world(tmp, quarantined_up=(), cov_status="ok", seal_status="complete"):
-    roots = {k: tmp / k for k in ("seg", "cov", "raw", "seals")}
+def world(tmp, quarantined_up=(), cov_status="ok", seal_status="complete", qualified=True, reasons=(), unknown_up=0,
+          chain=("NO_CERTAIN_MISS", 0), tokens=None):
+    roots = {k: tmp / k for k in ("seg", "cov", "raw", "seals", "chain", "cont")}
     for p in roots.values():
         p.mkdir(parents=True, exist_ok=True)
     sd = roots["raw"] / f"session_{SID}"
     sd.mkdir()
     chunks = []
     for hh, lo, hi in ((E.hname(H0 - 3600), -10 ** 9, 0), (H, 0, 3600), (E.hname(H0 + 3600), 3600, 10 ** 9)):
-        lines = [json.dumps({"v": "raw1", "s": SID, "st": "pm", "f": FEED, "e": 1, "o": o, "t": W + dt, "m": m(W + dt),
-                             "k": "msg", "pt": "text", "p": json.dumps(p)}, separators=(",", ":"))
-                 for o, dt, p in ENVS if lo <= (W + dt) - H0 < hi]
-        f = sd / f"pm_{SID}_{hh}_001.jsonl.gz"
-        with gzip.open(f, "wt", encoding="utf-8") as fh:
-            fh.write("".join(x + "\n" for x in lines))
-        chunks.append({"file": f.name, "gz_sha256": hashlib.sha256(f.read_bytes()).hexdigest()})
+        for stream, rows in (("pm", [(o, dt, FEED, p) for o, dt, p in ENVS]), ("spot", SPOT)):
+            lines = [json.dumps({"v": "raw1", "s": SID, "st": stream, "f": f, "e": 1, "o": o, "t": W + dt,
+                                 "m": m(W + dt), "k": "msg", "pt": "text", "p": json.dumps(p)}, separators=(",", ":"))
+                     for o, dt, f, p in rows if lo <= (W + dt) - H0 < hi]
+            f = sd / f"{stream}_{SID}_{hh}_001.jsonl.gz"
+            with gzip.open(f, "wt", encoding="utf-8") as fh:
+                fh.write("".join(x + "\n" for x in lines))
+            chunks.append({"file": f.name, "gz_sha256": hashlib.sha256(f.read_bytes()).hexdigest()})
     ss = roots["seg"] / f"session_{SID}"
     ss.mkdir()
     sf = ss / f"segments_{SID}_{H}.segments.jsonl.gz"
@@ -84,10 +97,14 @@ def world(tmp, quarantined_up=(), cov_status="ok", seal_status="complete"):
             if "onset" in x:
                 rec["loss_onset_lower"] = {"o": x["onset"], "t": tof(x["onset"]), "m": m(tof(x["onset"]))}
             fh.write(json.dumps(rec) + "\n")
-    wins = [{"window_ts": W, "status": "validated", "qualified": True, "slug": SLUG, "cid": "0xabc",
-             "mapped": {"m0": m(W), "m1": m(W + 900)},
-             "legs": [{"leg": "UP", "asset": UP, "quarantined_epochs": list(quarantined_up), "admitted_ns": 1},
-                      {"leg": "DN", "asset": DN, "quarantined_epochs": [], "admitted_ns": 1}]}]
+    span = m(W + 900) - m(W)
+    wins = [{"window_ts": W, "status": "validated", "qualified": qualified, "unqualified_reasons": list(reasons),
+             "slug": SLUG, "cid": "0xabc", "mapped": {"m0": m(W), "m1": m(W + 900), "mapped_elapsed_ns": span},
+             "legs": [{"leg": "UP", "asset": UP, "quarantined_epochs": list(quarantined_up), "admitted_ns": 1,
+                       "mapped_elapsed_ns": span, "unknown_ns": unknown_up,
+                       "unknown_s_by_reason": {"no epoch open": unknown_up / 1e9} if unknown_up else {}},
+                      {"leg": "DN", "asset": DN, "quarantined_epochs": [], "admitted_ns": 1,
+                       "mapped_elapsed_ns": span, "unknown_ns": 0, "unknown_s_by_reason": {}}]}]
     wins += [{"window_ts": W + k * 900, "status": "unvalidated", "reason": "not inside the view"} for k in (1, 2, 3)]
     (ss / f"segments_{SID}_{H}.json").write_text(json.dumps({
         "session": SID, "hour": H, "inputs": chunks, "windows": wins,
@@ -99,11 +116,19 @@ def world(tmp, quarantined_up=(), cov_status="ok", seal_status="complete"):
     seal.write_text(json.dumps({"day": H[:8], "sessions": {SID: {"status": seal_status, "chunks": [
         {"stream": "pm", "hour": H, "gz": "x"}]}}}))
     drive = {seal.name: hashlib.md5(seal.read_bytes()).hexdigest()}
+    for hh in (E.hname(H0 - 3600), H):                                  # the hours of [W - 120 s, W + 1020 s)
+        (roots["cont"] / f"continuity_{hh}.json").write_text(json.dumps({
+            "tool": "bin_continuity.py", "hour": hh, "status": "OK",
+            "namespaces": {"dev": {"complete": True, "missing_ids": 0, "delay_ms": {"max": 300.0}}}}))
+    if chain:
+        (roots["chain"] / f"pm_chain_{W}.json").write_text(json.dumps({
+            "tool": "pm_chain_check.py", "window_ts": W, "tokens": tokens or {"UP": UP, "DN": DN},
+            "outcome": {"main": {"outcome": chain[0], "core_groups": 100, "missing_certain_groups": chain[1]}}}))
     return roots, drive
 
 
 def store(roots, drive):
-    return E.Store(roots["seg"], roots["cov"], roots["raw"], roots["seals"], drive)
+    return E.Store(roots["seg"], roots["cov"], roots["raw"], roots["seals"], drive, roots["chain"], roots["cont"])
 
 
 @pytest.fixture(autouse=True)
@@ -270,7 +295,7 @@ def test_a_missing_anchor_is_an_integrity_error(tmp_path):
 def test_a_session_that_started_inside_the_window_span_is_not_invalid(tmp_path):
     roots, drive = world(tmp_path)
     (roots["cov"] / f"coverage_dev_{E.hname(H0 - 3600)}.json").write_text(json.dumps({"sessions": {}}))
-    for p in (roots["raw"] / f"session_{SID}").glob(f"pm_{SID}_{E.hname(H0 - 3600)}_*"):
+    for p in (roots["raw"] / f"session_{SID}").glob(f"*_{SID}_{E.hname(H0 - 3600)}_*"):
         p.unlink()                                                       # the session has no chunks in H-1
     produce(tmp_path, roots, drive)
     w0 = next(x for x in label(tmp_path)["windows"] if x["window_ts"] == W)
@@ -347,4 +372,170 @@ def test_a_null_or_malformed_pin_never_selects_the_newest_label(tmp_path):
         its = items(tmp_path, roots, as_of={H: bad})
         assert {x["state"] for x in its} == {"unknown"} and all(x["label_file"] is None for x in its), repr(bad)
     assert get(items(tmp_path, roots, as_of={H: sha}), W, "UP")["state"] == "eligible"     # the exact label only
+
+
+# ---------------------------------------------------------------- QMS #143: part 1 fix
+def test_a_failed_validation_with_legs_is_not_eligible_not_unknown(tmp_path):
+    roots, drive = world(tmp_path, qualified=False, reasons=["no G10 evidence"])
+    produce(tmp_path, roots, drive)
+    w0 = next(x for x in label(tmp_path)["windows"] if x["window_ts"] == W)
+    assert w0["legs"]["UP"]["admitted"]["state"] == "not_evaluated"
+    it = get(items(tmp_path, roots), W, "UP")
+    assert it["state"] == "not_eligible" and {r["input"] for r in it["reasons"]} == {"segments_result"}
+
+
+def test_an_input_the_use_needs_but_the_label_lacks_is_invalid(tmp_path):
+    roots, drive = world(tmp_path)
+    produce(tmp_path, roots, drive)
+    win = get(items(tmp_path, roots), W, "UP")["_win"]
+    win["inputs"] = [x for x in win["inputs"] if not (x["kind"] == "coverage_dev" and x["hour"] != H)]
+    assert R.evaluate(win, "UP")[0] == "invalid"                               # the pre-roll hour's coverage
+    sec = win["binance_trades"]
+    sec["inputs"] = [x for x in sec["inputs"] if not (x["kind"] == "continuity" and x["hour"] == H)]
+    assert R.evaluate(win, None, "binance_trades")[0] == "invalid"
+
+
+# ---------------------------------------------------------------- part 2: trades_tape_main
+def test_trades_tape_main_reads_the_receive_time_tape_with_its_statement(tmp_path):
+    roots, drive = world(tmp_path)
+    produce(tmp_path, roots, drive)
+    its = items(tmp_path, roots, use="trades_tape_main")
+    up, dn = get(its, W, "UP"), get(its, W, "DN")
+    assert up["state"] == dn["state"] == "eligible" and up["statement"] == "checked_no_certain_misses_main"
+    assert [(r["kind"], r["o"], r["i"]) for r in R.events(up, roots)] == [("data", 3, 1)]      # not o2 (before W), o13
+    assert [(r["o"], r["i"]) for r in R.events(dn, roots)] == [(11, 0), (12, 1)]
+    man = R.export(tmp_path / "out", [up, dn], roots)
+    assert [x["records"] for x in man["read"]] == [1, 2] and man["read"][0]["statement"] == "checked_no_certain_misses_main"
+    assert man["use"] == "trades_tape_main" and man["windows"][0]["statement"] == "checked_no_certain_misses_main"
+
+
+@pytest.mark.parametrize("chain,tokens,state,statement", [
+    (("MISSING", 2), None, "not_eligible", "checked_certain_misses_main"),
+    (("INCONCLUSIVE", 0), None, "eligible", "not_checked"),
+    (("MISSING", 0), None, "invalid", None),                                 # outcome and counts disagree
+    (("SOMETHING", 0), None, "invalid", None),
+    (("NO_CERTAIN_MISS", 0), {"UP": UP, "DN": "999"}, "invalid", None),      # not this window's tokens
+])
+def test_chain_check_outcomes(tmp_path, chain, tokens, state, statement):
+    roots, drive = world(tmp_path, chain=chain, tokens=tokens)
+    produce(tmp_path, roots, drive)
+    it = get(items(tmp_path, roots, use="trades_tape_main"), W, "UP")
+    assert it["state"] == state and it["statement"] == statement
+    assert get(items(tmp_path, roots), W, "UP")["state"] == "eligible"      # book_m does not use the chain check
+
+
+def test_unchecked_windows_and_the_chain_day_label(tmp_path, monkeypatch):
+    roots, drive = world(tmp_path / "a", chain=None)
+    monkeypatch.setattr(E, "sampled", lambda w: False)
+    produce(tmp_path / "a", roots, drive)
+    it = get(items(tmp_path / "a", roots, use="trades_tape_main"), W, "UP")
+    assert it["state"] == "eligible" and it["statement"] == "not_checked"
+    (roots["chain"] / f"pm_chain_{W}.json").write_text(json.dumps({                 # a report appears later
+        "tool": "pm_chain_check.py", "window_ts": W, "tokens": {"UP": UP, "DN": DN},
+        "outcome": {"main": {"outcome": "MISSING", "core_groups": 100, "missing_certain_groups": 1}}}))
+    assert get(items(tmp_path / "a", roots, use="trades_tape_main"), W, "UP")["state"] == "stale"
+    assert get(items(tmp_path / "a", roots), W, "UP")["state"] == "eligible"     # not evidence of book_m
+    produce(tmp_path / "a", roots, drive)
+    it = get(items(tmp_path / "a", roots, use="trades_tape_main"), W, "UP")
+    assert it["state"] == "not_eligible" and it["statement"] == "checked_certain_misses_main"
+    roots, drive = world(tmp_path / "b", chain=None)
+    monkeypatch.setattr(E, "sampled", lambda w: w == W)
+    produce(tmp_path / "b", roots, drive)
+    assert get(items(tmp_path / "b", roots, use="trades_tape_main"), W, "UP")["state"] == "unknown"   # pending
+    (roots["chain"] / f"pm_chain_coverage_{H[:8]}.json").write_text(json.dumps({"windows": [
+        {"window_ts": W + k * 900, "checked": False, "reason": "no result"} for k in range(4)]}))
+    assert get(items(tmp_path / "b", roots, use="trades_tape_main"), W, "UP")["state"] == "unknown"   # C3: missing
+    # outranks stale until the label is rebuilt
+    produce(tmp_path / "b", roots, drive)
+    it = get(items(tmp_path / "b", roots, use="trades_tape_main"), W, "UP")
+    assert it["state"] == "eligible" and it["statement"] == "not_checked" and it["label_version"] == 2
+    (roots["chain"] / f"pm_chain_coverage_{H[:8]}_v2.json").write_text(json.dumps({"windows": [
+        {"window_ts": W, "checked": True, "sources": {"main": {"outcome": "MISSING"}}}]}))
+    produce(tmp_path / "b", roots, drive)
+    assert get(items(tmp_path / "b", roots, use="trades_tape_main"), W, "UP")["state"] == "invalid"   # result absent
+
+
+def test_the_trade_gate_ignores_book_only_reasons_but_not_the_clock(tmp_path):
+    roots, drive = world(tmp_path / "a", qualified=False, reasons=["no G10 evidence", "ledger ..123456: open poll",
+                                                                   "G10 coverage below the floors for ..000111"])
+    produce(tmp_path / "a", roots, drive)
+    assert get(items(tmp_path / "a", roots), W, "UP")["state"] == "not_eligible"
+    assert get(items(tmp_path / "a", roots, use="trades_tape_main"), W, "UP")["state"] == "eligible"
+    assert get(items(tmp_path / "a", roots, use="binance_trades"), W, None)["state"] == "eligible"
+    for bad in ("clock step or reversal", "inventory incomplete", "run failed", "a reason nobody listed"):
+        d = tmp_path / bad.replace(" ", "_")
+        roots, drive = world(d, qualified=False, reasons=["no G10 evidence", bad])
+        produce(d, roots, drive)
+        for use, leg in (("book_m", "UP"), ("trades_tape_main", "UP"), ("binance_trades", None)):
+            assert get(items(d, roots, use=use), W, leg)["state"] == "not_eligible", (bad, use)
+
+
+def test_unknown_time_on_one_leg_fails_only_that_legs_tape(tmp_path):
+    roots, drive = world(tmp_path, unknown_up=5_000_000)
+    produce(tmp_path, roots, drive)
+    its = items(tmp_path, roots, use="trades_tape_main")
+    assert get(its, W, "UP")["state"] == "not_eligible" and get(its, W, "DN")["state"] == "eligible"
+    assert get(its, W, "UP")["reasons"] == [{"input": "epochs", "state": "failed"}]
+
+
+# ---------------------------------------------------------------- part 2: binance_trades
+def test_binance_trades_reads_the_sessions_trades_in_w(tmp_path):
+    roots, drive = world(tmp_path)
+    produce(tmp_path, roots, drive)
+    it = get(items(tmp_path, roots, use="binance_trades"), W, None)
+    assert it["state"] == "eligible"
+    assert [r["event"]["t"] for r in R.events(it, roots)] == [2, 3]          # not W-5 s, not the BIN feed, not W+900 s
+    man = R.export(tmp_path / "out", [it], roots)
+    assert man["read"][0]["records"] == 2 and [x["hour"] for x in man["read"][0]["continuity"]] == [E.hname(H0 - 3600), H]
+
+
+@pytest.mark.parametrize("case,want", [("missing ids", "not_eligible"), ("delay", "not_eligible"),
+                                       ("absent", "unknown"), ("broken", "invalid"), ("other session", "not_eligible")])
+def test_binance_continuity_failures(tmp_path, case, want):
+    roots, drive = world(tmp_path)
+    p = roots["cont"] / f"continuity_{E.hname(H0 - 3600)}.json"
+    d = json.loads(p.read_text())
+    if case == "missing ids":
+        d["namespaces"]["dev"].update(complete=False, missing_ids=3)
+    elif case == "delay":
+        d["namespaces"]["dev"]["delay_ms"]["max"] = 130000.0
+    if case == "absent":
+        p.unlink()
+    elif case == "broken":
+        p.write_text("{")
+    else:
+        p.write_text(json.dumps(d))
+    if case == "other session":                                            # another dev session captured in H-1
+        od = roots["raw"] / "session_1792290000_cccc0003"
+        od.mkdir()
+        (od / f"spot_1792290000_cccc0003_{E.hname(H0 - 3600)}_001.jsonl.gz").write_bytes(gzip.compress(b""))
+    produce(tmp_path, roots, drive)
+    assert get(items(tmp_path, roots, use="binance_trades"), W, None)["state"] == want
+    assert get(items(tmp_path, roots, use="trades_tape_main"), W, "UP")["state"] == "eligible"   # not its evidence
+
+
+# ---------------------------------------------------------------- part 2: format, refusals
+def test_an_older_format_label_is_superseded_and_reads_unknown_meanwhile(tmp_path):
+    roots, drive = world(tmp_path)
+    produce(tmp_path, roots, drive)
+    p = tmp_path / "labels" / f"eligibility_{H}_v1.json"
+    d = json.loads(p.read_text())
+    for x in d["windows"]:
+        x.pop("trades_tape_main")
+        x.pop("binance_trades")
+    d["uses_supported"] = ["book_m"]
+    p.write_text(json.dumps(d))                                            # as part 1 wrote it
+    assert get(items(tmp_path, roots, use="trades_tape_main"), W, "UP")["state"] == "unknown"
+    assert get(items(tmp_path, roots), W, "UP")["state"] == "eligible"
+    assert produce(tmp_path, roots, drive) == [(H, "v2")]                  # the same evidence, the newer format
+    assert get(items(tmp_path, roots, use="trades_tape_main"), W, "UP")["state"] == "eligible"
+    assert produce(tmp_path, roots, drive) == []
+
+
+def test_unsupported_uses_are_refused(tmp_path):
+    with pytest.raises(ValueError, match="compacted"):
+        R.select(tmp_path, {}, W, W + 900, use="trades_tape_backup")
+    for use in ("book_utc", "trades_tape", "binance_trades_tau"):
+        with pytest.raises(ValueError):
+            R.select(tmp_path, {}, W, W + 900, use=use)
 
