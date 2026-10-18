@@ -57,7 +57,9 @@ next_item() {   # the oldest pending session-hour outside its backoff: prints "H
   for k in $(seq 20 -1 2); do
     c=$(date -u -d "$k hours ago" +%Y%m%d%H)
     for sd in $RAW/session_*; do
-      ls "$sd" 2>/dev/null | grep -q "_${c}_" || continue
+      # no pipe: under pipefail "ls | grep -q" fails at random when ls gets SIGPIPE after grep's early exit (exit 141),
+      # which skipped hours that have chunks (found 2026-10-18; the runner had it since QMS #129)
+      [ -n "$(find "$sd" -maxdepth 1 -name "*_${c}_*" -print -quit 2>/dev/null)" ] || continue
       sid=${sd##*/session_}
       [ -e "$OUT/session_$sid/segments_${sid}_$c.json" ] && continue
       [ -z "$(find $OUT/.backoff/${c}_$sid -mmin -$BACKOFF_MIN 2>/dev/null)" ] || continue

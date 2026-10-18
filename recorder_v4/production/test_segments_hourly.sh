@@ -157,4 +157,13 @@ FAKE_H=12 go
 check "6:SID then 6:SID2" '[ "$(items)" = "$H6:session_$SID $H6:session_$SID2" ]'
 rm -rf $SB
 
+echo "N: a large session directory: the hour check must not depend on a pipe (SIGPIPE under pipefail)"
+setup 6
+for i in $(seq 1 4000); do printf 'zz_%s_2026010100_%03d.jsonl.gz\n' $i 1; done | (cd $SB/raw/dev/session_$SID && xargs touch)
+: > $SB/raw/dev/session_$SID/aa_${SID}_${H6}_001.jsonl.gz                          # sorts first: grep exits early
+ok=1; for i in 1 2 3 4 5; do : > $SB/py.calls; rm -rf $(Q)/segments/session_$SID $(Q)/segments/.backoff; FAKE_H=12 go
+  [ "$(units)" = "$H6" ] || ok=0; done
+check "the hour with chunks is found on every one of 5 runs" '[ $ok = 1 ]'
+rm -rf $SB
+
 [ $fail = 0 ] && echo "ALL PASS" || { echo "FAILURES"; exit 1; }

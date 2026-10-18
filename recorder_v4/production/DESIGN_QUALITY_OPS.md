@@ -224,3 +224,13 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
     before every record (#138r3 N2).  Every open seal is attempted within ceil(open / 2) calls that no limit ends
     early (N1).
   - SWEEP_SINCE now also applies to the hours found in the session directories on the box.
+- **Patch 1 (QMS #140; found 2026-10-18 in the first worker runs):**
+  - The hour check `ls "$sd" | grep -q "_${HOUR}_"` ran under `set -o pipefail`.  When grep exits at its first
+    match, ls can get SIGPIPE (exit 141), so the pipeline failed at random (box: 141 in 3-4 of 5 tries per hour)
+    and hours that HAVE chunks were skipped.
+  - The runner had this since QMS #129.  It explains "nothing pending" while hours had no result, e.g.
+    2026101722-2026101804 of session 1792238196_b6ad44f2.
+  - The fix: a pipe-free check, `find "$sd" -maxdepth 1 -name "*_${HOUR}_*" -print -quit`.  Harness case N (4,000
+    files in the session directory) fails on 2f4eb2d and passes here.
+  - Skipped hours either get validated later or are recorded explicitly by the sweep.
+  - Installed by install_worker_p1.sh (only segments_hourly.sh).
