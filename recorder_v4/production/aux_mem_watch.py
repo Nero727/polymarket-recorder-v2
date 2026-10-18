@@ -1,31 +1,44 @@
-"""aux_mem_watch.py -- supervised clean restart of the aux recorder before its memory runs out, and a record of every
-aux interruption, planned or not (QMS #144 R1; DESIGN_QUALITY_OPS.md A7).
+"""aux_mem_watch.py -- supervised clean restart of the aux recorder before its memory runs out, and a persistent,
+reconciled record of every aux interruption, planned or not (QMS #144 R1, #145 R1; DESIGN_QUALITY_OPS.md A7).
 
 The aux process (recorder_v4_aux: Polymarket backup stream `pmb` and Binance trades `spot` into raw namespace
-`second`) grows its anonymous memory on a flattening curve that ends just above its 200 MiB cap: the kernel OOM-killed
-it on 2026-10-18 14:33:34 UTC after 26.6 h.  Swap stays off for both recorders (QMS #144 Q1).  The leak diagnosis
-remains its own task.
+`second`) grows its memory on a flattening curve that ends just above its 200 MiB cap: the kernel OOM-killed it on
+2026-10-18 14:33:34 UTC after 26.6 h.  Swap stays off for both recorders (QMS #144 Q1).  The leak diagnosis remains its
+own task.
 
-Every run (root, cron every 5 min at minutes 2, 7, ..., so never within 2 min of a quarter hour):
-  - unplanned: when the unit's ActiveEnterTimestamp moved since the last run and no planned restart of ours explains
-    it, one record kind `unplanned`, with the cause from the unit's journal since the last run (`oom-kill` when it says
-    so) and the gap;
-  - planned: when the unit is active and its anon memory >= RESTART_ANON_MIB, the free space on / is above the aux
-    disk guard plus a margin (so this never fights rv4prod-watch's guard), and no planned restart happened in the last
-    MIN_INTERVAL_S: an intent record `planned_start` is written first, then `systemctl restart` (clean SIGTERM shutdown;
-    TimeoutStopSec 3 min), then capture is verified to have resumed (a new session directory whose pmb and spot chunks
-    have a first envelope and keep growing, within VERIFY_S), and one record `planned` with the result;
+Every run (root, cron every 5 min at minutes 2, 7, ...: the start times avoid quarter hours, but a shutdown of up to
+3 min plus the verification can still cross one):
+  - detection, each opening an interruption (record kinds below, each with an id):
+      `planned_incomplete`  a planned restart whose run did not finish (found by the next run);
+      `unplanned`           the unit's ActiveEnterTimestamp moved, not by us and not by the restart of an interruption
+                            that is already open; the cause from the unit's journal since the last run (`oom-kill`);
+      `inactive`            the unit is not active (e.g. stopped by the disk guard, or failed) and no open
+                            interruption covers its session yet;
+  - planned restart: when the unit is active, its unreclaimable memory (anon + kernel + shmem) >= RESTART_MIB, the free
+    space on / is above the aux disk guard plus a margin (so this never fights rv4prod-watch's guard), and no planned
+    restart happened in the last MIN_INTERVAL_S: an intent record `planned_start` is written and the state saved first,
+    then `systemctl restart` (clean SIGTERM shutdown; TimeoutStopSec 3 min), then capture is verified to have resumed
+    within VERIFY_S (a new session whose pmb and spot chunks have a first envelope and keep growing), and a record
+    `planned` with the result; it opens an interruption like the kinds above;
+  - reconciliation of EVERY open interruption, every run, whether or not anything else changed (#145 R1): its start is
+    the earliest last envelope time of its old session over pmb and spot (start_bound `envelope`), or, while that is
+    unreadable, the earlier of the previous check and the detection (start_bound `previous check`); it is resolved by
+    the first later session that has a first envelope in every stream and is capturing (envelopes in every stream
+    within FRESH_S of this run, or a later session exists): one record `resolved` (linked by id) with the gap to the
+    latest of those first envelopes and the 15-min windows and UTC hours it overlaps.  While unresolved, a record
+    `open` gives the conservative coverage from the start through this run, each time that coverage grows; the
+    interruption stays in the state until resolved.  Stalls inside a running session are coverage.py's (receive gaps,
+    timelines), not this watch's;
   - the main recorder is never touched; its headroom below MAIN_WARN_MIB is printed as a warning.
-Gap of an interruption: from the earliest of the old session's last envelope times over the pmb and spot streams to
-the latest of the new session's first envelope times (wall time t of the envelopes; descriptive only, never used for
-admission), with the 15-min windows and UTC hours it overlaps.  A planned restart also records when it was issued.
-Every gap is a gap: nothing here makes namespace second complete for any window it overlaps (the research reader
-refuses trades_tape_backup and binance_trades; coverage and the chain check report the capture as it is).
+Envelope times are the recorder's wall time t, descriptive only, never used for admission.  Every gap is a gap:
+nothing here makes namespace second complete for any window (the research reader refuses trades_tape_backup and
+binance_trades; coverage and the chain check report the capture as it is).  The coverage of an interruption is its
+`resolved` record, or, while open, its latest `open` record.
 Records: /var/lib/rv4_auxwatch/interruptions.jsonl (root, fsync) and the same lines appended to
 /home/ubuntu/rv4_quality/health/aux_interruptions.jsonl (readable).  State: /var/lib/rv4_auxwatch/state.json.
 Usage: aux_mem_watch.py            Exit 0 = ok (also when nothing to do); 1 = error; 2 = a restart did not resume.
-       aux_mem_watch.py --backfill OLD_SESSION NEW_SESSION CAUSE     one `unplanned` record (backfilled) for an
-                                                                     interruption before the watch existed.
+       aux_mem_watch.py --backfill OLD_SESSION CAUSE     opens an `unplanned` interruption (backfilled) of OLD_SESSION
+                                                         from before the watch existed; the next run reconciles it.
 """
 from __future__ import annotations
 
@@ -45,11 +58,12 @@ RAW2 = Path("/srv/rv4prod/raw/second")
 STATE_DIR = Path("/var/lib/rv4_auxwatch")
 PUBLIC = Path("/home/ubuntu/rv4_quality/health/aux_interruptions.jsonl")
 MIB = 1 << 20
-RESTART_ANON_MIB = 170                     # cap 200 MiB; the steepest growth seen is ~18 MB/h (warm-up)
-MIN_INTERVAL_S = 3600                      # never two planned restarts within an hour
+RESTART_MIB = 170                          # cap 200 MiB; the steepest growth seen is ~18 MB/h (warm-up)
+MIN_INTERVAL_S = 3600                      # a restart-loop brake: never two planned restarts within an hour
 AUX_GUARD_B, DISK_MARGIN_B = 6_000_000_000, 500_000_000   # rv4prod_watch's AUX_MIN_FREE_B plus a margin
 MAIN_WARN_MIB = 100
 VERIFY_S, VERIFY_POLL_S = 120, 10
+FRESH_S = 300                              # a resolving session must have envelopes this recent (or a successor)
 STREAMS = ("pmb", "spot")
 WINDOW_S = 900
 
@@ -61,15 +75,20 @@ def read_int(p: Path) -> Optional[int]:
         return None
 
 
-def anon_bytes(cg: Path) -> Optional[int]:
+def stat_bytes(cg: Path, keys: tuple) -> Optional[int]:
+    """The sum of the memory.stat fields `keys` (a missing field counts 0; an unreadable file is None)."""
     try:
+        d = {}
         for ln in (cg / "memory.stat").read_text().splitlines():
             k, _, v = ln.partition(" ")
-            if k == "anon":
-                return int(v)
+            d[k] = int(v)
     except (OSError, ValueError):
         return None
-    return None
+    return sum(d.get(k, 0) for k in keys) if "anon" in d else None
+
+
+def resident(cg: Path) -> Optional[int]:
+    return stat_bytes(cg, ("anon", "kernel", "shmem"))
 
 
 def show(run: Callable, unit: str = UNIT) -> dict:
@@ -153,20 +172,12 @@ def last_t(sd: Path, stream: str) -> Optional[float]:
     return None
 
 
-def gap(old: Optional[Path], new: Optional[Path]) -> dict:
-    ends = [last_t(old, s) for s in STREAMS] if old else []
-    starts = [first_t(new, s) for s in STREAMS] if new else []
-    g0 = min(ends) if ends and None not in ends else None
-    g1 = max(starts) if starts and None not in starts else None
-    rec = {"gap_start_t": g0, "gap_end_t": g1, "gap_s": round(g1 - g0, 3) if g0 and g1 else None,
-           "old_last_t": dict(zip(STREAMS, ends)) if ends else None,
-           "new_first_t": dict(zip(STREAMS, starts)) if starts else None, "windows": None, "hours": None}
-    if g0 and g1:
-        w = int(g0 // WINDOW_S) * WINDOW_S
-        rec["windows"] = list(range(w, int(g1) + 1, WINDOW_S))
-        rec["hours"] = [time.strftime("%Y%m%d%H", time.gmtime(h * 3600)) for h in range(int(g0 // 3600),
-                                                                                        int(g1 // 3600) + 1)]
-    return rec
+def coverage(a: float, b: float) -> dict:
+    """The 15-min windows and UTC hours that [a, b] overlaps."""
+    w = int(a // WINDOW_S) * WINDOW_S
+    hours = range(int(a // 3600), int(b // 3600) + 1)
+    return {"windows": list(range(w, int(b) + 1, WINDOW_S)),
+            "hours": [time.strftime("%Y%m%d%H", time.gmtime(h * 3600)) for h in hours]}
 
 
 def resumed(new: Path, wait: Callable, now: Callable = time.time, deadline_s: float = VERIFY_S) -> bool:
@@ -216,6 +227,54 @@ class Records:
         os.replace(tmp, self.dir / "state.json")
 
 
+def open_interruption(st: dict, rec: Records, kind: str, iid: str, t: float, old_session: Optional[str],
+                      fallback_t: float, **detail) -> None:
+    """Record the detection and keep the interruption open in the state until reconcile() resolves it."""
+    rec.add({"kind": kind, "id": iid, "detected_t": t, "unit": UNIT, "old_session": old_session,
+             "streams": list(STREAMS), "namespace": "second", **detail})
+    st["open"].append({"id": iid, "kind": kind, "opened_t": t, "old_session": old_session, "start_t": None,
+                       "old_last_t": None, "fallback_t": min(fallback_t, t), "covered": []})
+
+
+def reconcile(st: dict, rec: Records, raw: Path, t: float) -> None:
+    """Resolve every open interruption whose capture has resumed; extend the coverage of the others (#145 R1)."""
+    keep = []
+    for it in st["open"]:
+        old = raw / it["old_session"] if it.get("old_session") else None
+        if it["start_t"] is None and old is not None and old.is_dir():
+            ends = [last_t(old, s) for s in STREAMS]
+            if None not in ends:
+                it["start_t"], it["old_last_t"] = min(ends), dict(zip(STREAMS, ends))
+        start = it["start_t"] if it["start_t"] is not None else it["fallback_t"]
+        bound = "envelope" if it["start_t"] is not None else "previous check"
+        new, firsts = None, None
+        later = [sd for sd in sessions(raw) if not it.get("old_session") or sd.name > it["old_session"]]
+        for k, sd in enumerate(later):
+            fs = [first_t(sd, s) for s in STREAMS]
+            if None in fs:
+                continue
+            if k == len(later) - 1 and not all((last_t(sd, s) or 0) >= t - FRESH_S for s in STREAMS):
+                break                                                 # it started but is not capturing now
+            new, firsts = sd, fs
+            break
+        if new is not None:
+            end = max(firsts)
+            rec.add({"kind": "resolved", "id": it["id"], "of": it["kind"], "resolved_t": t, "unit": UNIT,
+                     "old_session": it["old_session"], "new_session": new.name, "gap_start_t": start,
+                     "start_bound": bound, "gap_end_t": end, "gap_s": round(end - start, 3),
+                     "old_last_t": it["old_last_t"], "new_first_t": dict(zip(STREAMS, firsts)),
+                     "streams": list(STREAMS), "namespace": "second", **coverage(start, end)})
+            continue
+        cov = coverage(start, t)
+        if cov["windows"] != it["covered"]:
+            rec.add({"kind": "open", "id": it["id"], "of": it["kind"], "through_t": t, "unit": UNIT,
+                     "old_session": it["old_session"], "gap_start_t": start, "start_bound": bound,
+                     "streams": list(STREAMS), "namespace": "second", **cov})
+            it["covered"] = cov["windows"]
+        keep.append(it)
+    st["open"] = keep
+
+
 def run_once(run: Callable = subprocess.run, now: Callable = time.time, wait: Callable = time.sleep,
              cg: Path = CG, raw: Path = RAW2, rec: Optional[Records] = None,
              free_b: Callable = lambda: shutil.disk_usage("/").free) -> int:
@@ -224,41 +283,39 @@ def run_once(run: Callable = subprocess.run, now: Callable = time.time, wait: Ca
     u = show(run)
     st = rec.load()
     acg = cg / UNIT
-    anon = anon_bytes(acg) if acg.is_dir() else None
+    mem = resident(acg) if acg.is_dir() else None
     sess = sessions(raw)
     if st is None:                                                    # first run: the baseline, nothing to report
         st = {"active_enter": u["ActiveEnterTimestamp"], "checked": t, "session": sess[-1].name if sess else None,
-              "last_planned": 0.0, "planned_pending": None, "inactive_noted": False}
-    old = raw / st["session"] if st.get("session") else None
-    new = sess[-1] if sess and (old is None or sess[-1].name != old.name) else None
-    if st.get("planned_pending"):                                     # a planned restart whose run did not finish
-        rec.add({"kind": "planned_incomplete", "detected_t": t, "issued_t": st["planned_pending"], "unit": UNIT,
-                 "active_t": u["ActiveEnterTimestamp"], "old_session": old.name if old else None,
-                 "new_session": new.name if new else None, "streams": list(STREAMS), "namespace": "second",
-                 **gap(old, new)})
+              "last_planned": 0.0, "planned_pending": None, "open": []}
+    st.setdefault("open", [])
+    prev = float(st.get("checked") or t)
+    covered = {it.get("old_session") for it in st["open"]}
+    pend = st.get("planned_pending")
+    if pend:                                                          # a planned restart whose run did not finish
+        open_interruption(st, rec, "planned_incomplete", pend["id"], t, pend.get("old_session"), pend["t"],
+                          issued_t=pend["t"], active_t=u["ActiveEnterTimestamp"])
         st.update(planned_pending=None, active_enter=u["ActiveEnterTimestamp"])
-    elif u["ActiveEnterTimestamp"] != st.get("active_enter") and u["ActiveEnterTimestamp"] is not None:
-        rec.add({"kind": "unplanned", "detected_t": t, "unit": UNIT, "cause": journal_cause(run, st["checked"]),
-                 "inactive_t": u["InactiveEnterTimestamp"], "active_t": u["ActiveEnterTimestamp"],
-                 "old_session": old.name if old else None, "new_session": new.name if new else None,
-                 "streams": list(STREAMS), "namespace": "second", **gap(old, new)})
+    elif u["ActiveEnterTimestamp"] is not None and u["ActiveEnterTimestamp"] != st.get("active_enter"):
+        if st.get("session") not in covered:                          # else: the restart of an open interruption
+            open_interruption(st, rec, "unplanned", f"unplanned-{int(t)}", t, st.get("session"), prev,
+                              cause=journal_cause(run, prev), inactive_t=u["InactiveEnterTimestamp"],
+                              active_t=u["ActiveEnterTimestamp"])
         st["active_enter"] = u["ActiveEnterTimestamp"]
-    if u.get("ActiveState") != "active":                              # e.g. stopped by the disk guard, or failed
-        if not st.get("inactive_noted"):
-            rec.add({"kind": "inactive", "detected_t": t, "unit": UNIT, "state": u.get("ActiveState"),
-                     "inactive_t": u["InactiveEnterTimestamp"], "cause": journal_cause(run, st["checked"]),
-                     "streams": list(STREAMS), "namespace": "second"})
-            st["inactive_noted"] = True
-    else:
-        st["inactive_noted"] = False
-    st["session"] = sess[-1].name if sess else st.get("session")
+    covered = {it.get("old_session") for it in st["open"]}
+    if u.get("ActiveState") != "active" and st.get("session") and st["session"] not in covered:
+        open_interruption(st, rec, "inactive", f"inactive-{int(t)}", t, st["session"], prev,
+                          state=u.get("ActiveState"), inactive_t=u["InactiveEnterTimestamp"],
+                          cause=journal_cause(run, prev))
+    if u.get("ActiveState") == "active" and sess:
+        st["session"] = sess[-1].name
     rc = 0
     mcg = cg / "recorder_v4.service"
-    mmax, manon = read_int(mcg / "memory.max"), anon_bytes(mcg)
-    if mmax is not None and manon is not None and (mmax - manon) < MAIN_WARN_MIB * MIB:
-        print(f"WARN main recorder headroom {(mmax - manon) // MIB} MiB")
-    line = f"aux {u.get('ActiveState')} anon={None if anon is None else anon // MIB} MiB"
-    if u.get("ActiveState") == "active" and anon is not None and anon >= RESTART_ANON_MIB * MIB:
+    mmax, mres = read_int(mcg / "memory.max"), resident(mcg)
+    if mmax is not None and mres is not None and (mmax - mres) < MAIN_WARN_MIB * MIB:
+        print(f"WARN main recorder headroom {(mmax - mres) // MIB} MiB")
+    line = f"aux {u.get('ActiveState')} resident={None if mem is None else mem // MIB} MiB"
+    if u.get("ActiveState") == "active" and mem is not None and mem >= RESTART_MIB * MIB:
         why = None
         if t - float(st.get("last_planned") or 0) < MIN_INTERVAL_S:
             why = "a planned restart less than an hour ago"
@@ -267,10 +324,10 @@ def run_once(run: Callable = subprocess.run, now: Callable = time.time, wait: Ca
         if why:
             line += f"; restart due but suppressed: {why}"
         else:
-            old = sess[-1] if sess else None
-            rec.add({"kind": "planned_start", "t": t, "unit": UNIT, "anon_mib": anon // MIB,
-                     "threshold_mib": RESTART_ANON_MIB, "old_session": old.name if old else None})
-            st.update(planned_pending=t, last_planned=t)
+            iid, old = f"planned-{int(t)}", (sess[-1].name if sess else None)
+            rec.add({"kind": "planned_start", "id": iid, "t": t, "unit": UNIT, "resident_mib": mem // MIB,
+                     "threshold_mib": RESTART_MIB, "old_session": old})
+            st.update(planned_pending={"id": iid, "t": t, "old_session": old}, last_planned=t)
             rec.save(st)
             try:
                 restart_rc = run(["systemctl", "restart", UNIT], capture_output=True, text=True, timeout=300).returncode
@@ -278,40 +335,48 @@ def run_once(run: Callable = subprocess.run, now: Callable = time.time, wait: Ca
                 restart_rc = "timeout after 300 s"
             u2 = show(run)
             after = sessions(raw)
-            new = after[-1] if after and (old is None or after[-1].name != old.name) else None
+            new = after[-1] if after and (old is None or after[-1].name > old) else None
             ok = new is not None and resumed(new, wait, now)
-            rec.add({"kind": "planned", "issued_t": t, "done_t": now(), "unit": UNIT, "restart_rc": restart_rc,
-                     "anon_mib_before": anon // MIB, "active_t": u2["ActiveEnterTimestamp"],
-                     "old_session": old.name if old else None, "new_session": new.name if new else None,
-                     "resumed": ok, "streams": list(STREAMS), "namespace": "second", **gap(old, new)})
-            st.update(active_enter=u2["ActiveEnterTimestamp"], planned_pending=None,
-                      session=new.name if new else st.get("session"))
+            open_interruption(st, rec, "planned", iid, now(), old, t, issued_t=t, restart_rc=restart_rc,
+                              resident_mib_before=mem // MIB, active_t=u2["ActiveEnterTimestamp"],
+                              new_session=new.name if new else None, resumed=ok)
+            st.update(active_enter=u2["ActiveEnterTimestamp"], planned_pending=None)
+            if new is not None:
+                st["session"] = new.name
             line += f"; planned restart rc={restart_rc} resumed={ok}"
             rc = 0 if ok else 2
+    reconcile(st, rec, raw, now())
+    if st["open"]:
+        line += f"; OPEN interruptions: {', '.join(it['id'] for it in st['open'])}"
     st["checked"] = t
     rec.save(st)
     print(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t)), line, flush=True)
     return rc
 
 
-def backfill(old: str, new: str, cause: str, raw: Path = RAW2, rec: Optional[Records] = None,
-             now: Callable = time.time) -> dict:
+def backfill(old: str, cause: str, raw: Path = RAW2, rec: Optional[Records] = None, now: Callable = time.time) -> dict:
+    """Open an `unplanned` interruption of OLD (before the watch existed); reconcile() resolves it on the next run."""
     rec = rec or Records()
-    o, n = raw / old, raw / new
-    if not (o.is_dir() and n.is_dir()):
-        raise SystemExit("both session directories must exist")
-    r = {"kind": "unplanned", "backfilled": True, "detected_t": now(), "unit": UNIT, "cause": cause,
-         "old_session": old, "new_session": new, "streams": list(STREAMS), "namespace": "second", **gap(o, n)}
-    rec.add(r)
-    return r
+    if not (raw / old).is_dir():
+        raise SystemExit("the old session directory must exist")
+    st = rec.load()
+    if st is None:
+        raise SystemExit("run the watch once first (the baseline)")
+    st.setdefault("open", [])
+    t = now()
+    try:
+        fallback = float(old.split("_")[1])                           # the old session's start: the earliest bound
+    except (IndexError, ValueError):
+        fallback = 0.0
+    open_interruption(st, rec, "unplanned", f"unplanned-backfill-{int(t)}", t, old, fallback, cause=cause,
+                      backfilled=True)
+    rec.save(st)
+    return st["open"][-1]
 
 
 if __name__ == "__main__":
     import fcntl
     STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if sys.argv[1:2] == ["--backfill"] and len(sys.argv) == 5:
-        print(json.dumps(backfill(*sys.argv[2:5]), default=str))
-        sys.exit(0)
     with open(STATE_DIR / ".lock", "w") as lk:
         try:
             fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -319,6 +384,9 @@ if __name__ == "__main__":
             print("previous run still active; skipped")
             sys.exit(0)
         try:
+            if sys.argv[1:2] == ["--backfill"] and len(sys.argv) == 4:
+                print(json.dumps(backfill(sys.argv[2], sys.argv[3]), default=str))
+                sys.exit(0)
             sys.exit(run_once())
         except Exception as e:  # noqa: BLE001
             print(f"aux_mem_watch: ERROR {type(e).__name__}: {e}")

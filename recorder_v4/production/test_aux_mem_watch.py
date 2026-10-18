@@ -1,6 +1,8 @@
-"""Tests of aux_mem_watch.py (QMS #144 R1): baseline, planned restart with verified resume and gap, suppression,
-unplanned (OOM) detection, an inactive unit, an unfinished planned restart, a restart that does not resume, chunk
-selection, the main-recorder warning, backfill.  Run: python -m pytest -q test_aux_mem_watch.py
+"""Tests of aux_mem_watch.py (QMS #144 R1, #145 R1): baseline; planned restart with intent, result and a resolved gap;
+suppression; an unplanned (OOM) restart; detection before the new session exists, reconciled later with growing
+open coverage; an inactive unit kept open and resolved by its restart (no duplicate); an unfinished planned restart;
+a restart that does not resume stays open; chunk selection; the main-recorder warning; backfill.
+Run: python -m pytest -q test_aux_mem_watch.py
 """
 import gzip
 import json
@@ -36,7 +38,7 @@ def session(raw, sid, t_first, t_last, gz=True):
 class Box:
     """systemctl/journalctl stand-in, a cgroup tree, the raw namespace and the clock."""
 
-    def __init__(self, tmp, anon_mib=100, main_headroom_mib=300):
+    def __init__(self, tmp, mib=100, main_headroom_mib=300):
         self.t = T0
         self.cg = tmp / "cg"
         self.raw = tmp / "raw"
@@ -47,7 +49,7 @@ class Box:
         self.calls = []
         self.resume = True
         self.sid = 0
-        self.set_anon(anon_mib)
+        self.set_mem(mib)
         m = self.cg / "recorder_v4.service"
         m.mkdir(parents=True)
         (m / "memory.max").write_text(str(527 * MIB))
@@ -61,10 +63,10 @@ class Box:
         self.sid += 1
         return f"17923{self.sid:05d}_abcd{self.sid:04d}"
 
-    def set_anon(self, mib):
+    def set_mem(self, mib, kernel_mib=0):
         a = self.cg / A.UNIT
         a.mkdir(parents=True, exist_ok=True)
-        (a / "memory.stat").write_text(f"anon {mib * MIB}\nfile {3 * MIB}\n")
+        (a / "memory.stat").write_text(f"anon {(mib - kernel_mib) * MIB}\nfile {3 * MIB}\nkernel {kernel_mib * MIB}\n")
 
     def run(self, cmd, **kw):
         self.calls.append(cmd)
@@ -76,7 +78,7 @@ class Box:
             self.t += 8
             self.state.update(InactiveEnterTimestamp=self.t - 3, ActiveEnterTimestamp=self.t)
             self.cur = session(self.raw, self.next_sid(), self.t + 1, self.t + 3, gz=False)
-            self.set_anon(20)
+            self.set_mem(20)
             return SimpleNamespace(stdout="", returncode=0)
         if cmd[0] == "journalctl":
             return SimpleNamespace(stdout=self.journal, returncode=0)
@@ -97,6 +99,9 @@ class Box:
         p = self.rec.dir / "interruptions.jsonl"
         return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
 
+    def kinds(self):
+        return [x["kind"] for x in self.records()]
+
 
 def test_baseline_and_quiet_runs_write_no_record(tmp_path):
     b = Box(tmp_path)
@@ -104,83 +109,111 @@ def test_baseline_and_quiet_runs_write_no_record(tmp_path):
     assert b.records() == [] and not any(c[:2] == ["systemctl", "restart"] for c in b.calls)
 
 
-def test_a_planned_restart_records_intent_result_and_gap(tmp_path):
+def test_a_planned_restart_records_intent_result_and_a_resolved_gap(tmp_path):
     b = Box(tmp_path)
     b.once()
-    b.set_anon(175)
+    b.set_mem(172, kernel_mib=4)                                                        # anon 168 + kernel 4
     old = b.cur.name
     assert b.once() == 0
-    r = b.records()
-    assert [x["kind"] for x in r] == ["planned_start", "planned"]
-    p = r[1]
-    assert p["resumed"] is True and p["restart_rc"] == 0 and p["old_session"] == old and p["new_session"] == b.cur.name
-    assert p["gap_start_t"] == T0 - 5 and p["gap_end_t"] == T0 + 8 + 1 and p["gap_s"] == 14.0
-    assert p["windows"] == [T0 - T0 % 900] and p["hours"] == ["2026101814"]
-    assert (tmp_path / "public.jsonl").read_text().count("\n") == 2                    # the readable copy
-    assert b.once() == 0 and len(b.records()) == 2                                     # no unplanned for our restart
+    assert b.kinds() == ["planned_start", "planned", "resolved"]
+    s, p, r = b.records()
+    assert s["id"] == p["id"] == r["id"] and p["resumed"] is True and p["restart_rc"] == 0
+    assert p["old_session"] == old and p["new_session"] == b.cur.name and r["new_session"] == b.cur.name
+    assert r["gap_start_t"] == T0 - 5 and r["start_bound"] == "envelope" and r["gap_end_t"] == T0 + 8 + 1
+    assert r["gap_s"] == 14.0 and r["windows"] == [T0 - T0 % 900] and r["hours"] == ["2026101814"]
+    assert (tmp_path / "public.jsonl").read_text().count("\n") == 3                    # the readable copy
+    assert b.once() == 0 and len(b.records()) == 3 and b.rec.load()["open"] == []      # nothing open, no unplanned
 
 
 def test_restart_suppressed_within_an_hour_and_near_the_disk_guard(tmp_path):
     b = Box(tmp_path)
     b.once()
-    b.set_anon(175)
+    b.set_mem(175)
     b.once()
-    b.set_anon(180)
+    b.set_mem(180)
     b.t += 600
     b.once()                                                                          # 10 min later: suppressed
-    assert [x["kind"] for x in b.records()] == ["planned_start", "planned"]
+    assert b.kinds() == ["planned_start", "planned", "resolved"]
     c = Box(tmp_path / "c")
     c.once()
-    c.set_anon(190)
+    c.set_mem(190)
     c.once(free=6_200_000_000)
     assert c.records() == [] and not any(x[:2] == ["systemctl", "restart"] for x in c.calls)
 
 
-def test_an_oom_restart_is_recorded_as_unplanned_with_its_gap(tmp_path):
+def test_an_oom_restart_is_recorded_as_unplanned_and_resolved(tmp_path):
     b = Box(tmp_path)
     b.once()
     old = b.cur.name
     b.t += 300
     b.state.update(InactiveEnterTimestamp=T0 + 100, ActiveEnterTimestamp=T0 + 105, NRestarts="1")
-    b.cur = session(b.raw, b.next_sid(), T0 + 108, T0 + 200)
+    b.cur = session(b.raw, b.next_sid(), T0 + 108, T0 + 290)
     b.journal = "recorder_v4_aux.service: A process of this unit has been killed by the OOM killer.\n"
     b.once()
-    r = b.records()
-    assert [x["kind"] for x in r] == ["unplanned"]
-    assert r[0]["cause"] == "oom-kill" and r[0]["old_session"] == old and r[0]["new_session"] == b.cur.name
-    assert r[0]["gap_start_t"] == T0 - 5 and r[0]["gap_end_t"] == T0 + 108
+    assert b.kinds() == ["unplanned", "resolved"]
+    u, r = b.records()
+    assert u["cause"] == "oom-kill" and u["old_session"] == old and r["new_session"] == b.cur.name
+    assert r["gap_start_t"] == T0 - 5 and r["gap_end_t"] == T0 + 108
     b.once()
-    assert len(b.records()) == 1
+    assert len(b.records()) == 2
 
 
-def test_an_inactive_unit_is_recorded_once(tmp_path):
+def test_a_restart_seen_before_its_session_exists_is_reconciled_later(tmp_path):
+    b = Box(tmp_path)
+    b.once()
+    b.t += 300
+    b.state.update(InactiveEnterTimestamp=T0 + 100, ActiveEnterTimestamp=T0 + 290)
+    b.once()                                                                          # no new session yet
+    assert b.kinds() == ["unplanned", "open"]
+    o = b.records()[1]
+    assert o["gap_start_t"] == T0 - 5 and o["windows"] == [T0 - T0 % 900] and o["through_t"] == T0 + 300
+    b.t += 1200                                                                       # 20 min, still nothing
+    b.once()
+    assert b.kinds() == ["unplanned", "open", "open"] and len(b.records()[2]["windows"]) == 2   # coverage extended
+    b.t += 300
+    b.cur = session(b.raw, b.next_sid(), b.t - 60, b.t - 1)                            # capture resumed
+    b.once()                                                                          # ActiveEnter unchanged
+    assert b.kinds()[-1] == "resolved" and b.rec.load()["open"] == []
+    r = b.records()[-1]
+    assert r["of"] == "unplanned" and r["gap_end_t"] == b.t - 60 and len(r["windows"]) >= 3
+
+
+def test_an_inactive_unit_stays_open_and_its_restart_resolves_it(tmp_path):
     b = Box(tmp_path)
     b.once()
     b.state.update(ActiveState="inactive", InactiveEnterTimestamp=T0 + 50)
-    b.set_anon(190)
+    b.set_mem(190)
     b.once()
     b.once()
-    assert [x["kind"] for x in b.records()] == ["inactive"]
+    assert b.kinds() == ["inactive", "open"]                                          # once, with coverage
     assert not any(c[:2] == ["systemctl", "restart"] for c in b.calls)                # never starts a stopped unit
+    b.t += 900
+    b.state.update(ActiveState="active", ActiveEnterTimestamp=b.t - 10)
+    b.cur = session(b.raw, b.next_sid(), b.t - 9, b.t - 1)
+    b.set_mem(30)
+    b.once()
+    assert b.kinds() == ["inactive", "open", "resolved"]                             # no duplicate unplanned
 
 
 def test_an_unfinished_planned_restart_is_recorded_on_the_next_run(tmp_path):
     b = Box(tmp_path)
     b.once()
     st = b.rec.load()
-    st["planned_pending"] = T0
+    st["planned_pending"] = {"id": "planned-1", "t": T0, "old_session": b.cur.name}
     b.rec.save(st)
     b.once()
-    assert [x["kind"] for x in b.records()] == ["planned_incomplete"]
+    assert b.kinds() == ["planned_incomplete", "open"] and b.records()[0]["id"] == "planned-1"
 
 
-def test_a_restart_that_does_not_resume_exits_2(tmp_path):
+def test_a_restart_that_does_not_resume_stays_open(tmp_path, monkeypatch):
+    monkeypatch.setattr(A, "FRESH_S", 60)
     b = Box(tmp_path)
     b.resume = False
     b.once()
-    b.set_anon(175)
+    b.set_mem(175)
     assert b.once() == 2
-    assert b.records()[-1]["resumed"] is False
+    assert b.kinds() == ["planned_start", "planned", "open"] and b.records()[1]["resumed"] is False
+    assert len(b.rec.load()["open"]) == 1
 
 
 def test_chunk_selection_prefers_the_recovered_file_and_skips_a_torn_line(tmp_path):
@@ -200,9 +233,14 @@ def test_main_headroom_warning(tmp_path, capsys):
     assert "WARN main recorder headroom 50 MiB" in capsys.readouterr().out
 
 
-def test_backfill_records_a_past_interruption(tmp_path):
+def test_backfill_opens_an_interruption_the_next_run_resolves(tmp_path):
     b = Box(tmp_path)
-    new = session(b.raw, b.next_sid(), T0 + 9, T0 + 20)
-    r = A.backfill(b.cur.name, new.name, "oom-kill (2026-10-18 14:33:34 UTC)", raw=b.raw, rec=b.rec, now=lambda: T0)
-    assert r["backfilled"] is True and r["gap_start_t"] == T0 - 5 and r["gap_end_t"] == T0 + 9
-    assert b.records()[0]["kind"] == "unplanned"
+    old = b.cur.name
+    b.once()
+    b.cur = session(b.raw, b.next_sid(), T0 + 9, T0 + 20)
+    A.backfill(old, "oom-kill (2026-10-18 14:33:34 UTC)", raw=b.raw, rec=b.rec, now=lambda: T0 + 30)
+    b.t = T0 + 60
+    b.once()
+    assert b.kinds() == ["unplanned", "resolved"] and b.records()[0]["backfilled"] is True
+    r = b.records()[1]
+    assert r["gap_start_t"] == T0 - 5 and r["gap_end_t"] == T0 + 9

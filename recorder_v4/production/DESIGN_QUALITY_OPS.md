@@ -273,3 +273,21 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
   - a separately guarded G10 trial with bounded swap: device IO and both recorders' guards, aggregate swap
     reservation, no restore during the trial, numeric bounds fixed in advance, and a rollback that stops the active
     scope.
+- **#145 REVISE (R1) fixed: persistent reconciliation.**
+  - Every interruption (planned, planned_incomplete, unplanned, inactive, and a restart that did not resume) stays
+    open in the state until both boundaries are known.  Each run reconciles every open one, whether or not anything
+    else changed.
+  - The start is the old session's last envelope time (start_bound `envelope`).  While that is unreadable, it is the
+    previous check, or for a backfill the old session's start (start_bound `previous check`).
+  - An interruption resolves with the first later session that has a first envelope in every stream and is
+    capturing: envelopes within FRESH_S = 300 s, or a later session exists.
+  - While unresolved, an `open` record gives the conservative windows and hours through the current run, each time
+    they grow.  On resolution, a linked `resolved` record gives the final gap.
+  - The restart of an interruption that is already open (e.g. an inactive unit) is not a second interruption.
+  - Q1: the restart trigger counts anon + kernel + shmem, not anon alone.
+  - Framing corrected: the cron offsets avoid quarter hours only at the start; a shutdown can cross one.
+  - Stalls inside a running session remain coverage.py's to report.
+- **End-to-end dry run on the box** (2026-10-18 15:38 UTC, records into /tmp, removed; no restart, aux at 46 MiB):
+  - a baseline run;
+  - a backfill of the 14:33 OOM;
+  - a second run that resolved it: gap 8.8 s, start_bound envelope, nothing left open.
