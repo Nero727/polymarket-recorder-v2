@@ -611,3 +611,26 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
   day's seal is on Drive, so the raw data is not lost, only computing from the local copy.  Astra (#153r1): Drive
   retention and the precedence of evidence made later from a restore are not verified.  Existing outputs are skipped,
   not revalidated.  The failed disposition records the count and the last exit only.
+
+## A14. bin_windows memory fix (QMS #154, #154r1) -- INSTALLED 2026-10-19 21:40:14 UTC; and the state on 10-19
+- Finding (my sizing error): on busy hours bin_windows.py (#153r1) exceeded its 300 MB stage cap.  It was OOM-killed
+  11 times on 10-19; hours 2026101823, 2026101913 and 2026101914 got the runner's failed disposition (unknown).
+- Fix: compact typed arrays (about 40 bytes per trade).  Measured on the box:
+  - 2026101916: output identical to the old evidence except tool_sha256 and made_at, peak RSS 69 MiB;
+  - 2026101913: 578701 trades, peak 93 MiB, 4 windows contiguous;
+  - 2026101914: 659960 trades, peak 106 MiB.
+  Astra's notes: wall times are rounded to microseconds, values are limited to signed 64-bit, and conflicts are
+  detected by a 64-bit digest.  Out-of-range inputs can now fail an hour.
+- #154 R1 (fixed): the installer's parent recovers under the lock whenever a change has no verified restore, also when
+  die() had already written stopped.txt.  install_cov_m.sh has the same gap; it ran once (done), with no false record.
+- Re-runs (approved): one hour at a time, 2026101823 first, under the runner lock and scope, with binding checks.
+  The failed dispositions stay, and unknown windows stay unknown.
+- Also found on 10-19 (open):
+  - G10 failed (-9, over its 500 MiB) on every hour since 2026101820.  The data volume about doubled (pm stream
+    0.9-1.0 GB/h on 10-18 -> 1.5-2.1 GB/h).  Those hours validated without G10 evidence, so none of them qualifies for
+    book_m.  The swap trial (A7) resumed: one more baseline unit (units 4, because hour 17's does not count), then the
+    trial phase.
+  - rv4_summary.py has been OOM-killed at its 200 MB cap every 10 min since 2026-10-18 22:00 (123 kills).  The
+    summaries for 10-17 and 10-18 are missing; the labels themselves are written.
+  - Server closes 1013 "slow consumer" on the backup: 28 from 10-18 21:00 to 10-19 21:00 (coverage error details).
+    Cause not confirmed (A11).
