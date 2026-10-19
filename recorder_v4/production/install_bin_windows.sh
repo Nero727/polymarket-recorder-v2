@@ -15,7 +15,7 @@ I=/home/ubuntu/rv4_bin_windows_incoming; Q=/home/ubuntu/rv4_quality; L=/home/ubu
 CRON='32 * * * * /home/ubuntu/rv4_quality/bin_windows_hourly.sh >> /home/ubuntu/rv4_quality/bin_windows_hourly.log 2>&1'
 FILES="bin_windows.py bin_windows_hourly.sh"
 pin() { case $1 in
-  bin_windows.py) echo 1f4e42cf3d84e695eb22a65392d5b3f5349691916ce5e51af3d518129f500c50;;
+  bin_windows.py) echo 2209c84a8f439cd8aeeb5172b440c51c78cded0c9a22fa77f4fcc59b71363386;;
   bin_windows_hourly.sh) echo d0501741c2f19ca59ce5e419d02b6511e6b35e4ab1eebbd6c2e5b325d303d1c9;;
   esac; }
 

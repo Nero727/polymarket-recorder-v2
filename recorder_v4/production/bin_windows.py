@@ -34,6 +34,7 @@ Exit 0 written or present, 3 not ready, 4 no input for H, 5 inputs changed (retr
 from __future__ import annotations
 
 import bisect
+from array import array
 import calendar
 import gzip
 import hashlib
@@ -105,14 +106,19 @@ def verify(gz: Path, man: dict) -> bool:
     return hr.hexdigest() == man.get("raw_sha256") and n == man.get("raw_lines") and tail in (b"", b"\n")
 
 
+NONE = -(1 << 63)                                               # "no wall time" in the wall-time array
+
+
 class Trades:
-    """Every BTCUSDT trade event S received in the read range: per occurrence (m, id, T, t), in m order after
-    finish(); per id its smallest and largest m and the sha256 of its first payload; conflicting ids; and the m of
-    every malformed BIN_TRADE message."""
+    """Every BTCUSDT trade event S received in the read range, in compact typed arrays (QMS #154: about 40 bytes per
+    trade; tuples and a per-id dict exceeded the 300 MB stage cap on busy hours): per occurrence its m, trade id, trade
+    time T, wall time (us) and a 64-bit hash of its payload, in m order after finish(); per unique id (sorted) its
+    smallest and largest m; the conflicting ids (an id received with two different payloads); and the m of every
+    malformed BIN_TRADE message."""
 
     def __init__(self) -> None:
-        self.occ: list = []
-        self.span: dict = {}
+        self.m, self.id, self.T, self.wall = array("q"), array("q"), array("q"), array("q")
+        self.h = array("Q")
         self.conflicts: set = set()
         self.malformed_m: list = []
 
@@ -142,20 +148,37 @@ class Trades:
         if not ok:
             self.malformed_m.append(m)
             return
-        i, h = p["t"], hashlib.sha256(e["p"].encode()).hexdigest()
         wall = e.get("t")
-        self.occ.append((m, i, p["T"], float(wall) if type(wall) in (int, float) else None))
-        s = self.span.get(i)
-        if s is None:
-            self.span[i] = [m, m, h]
-        else:
-            s[0], s[1] = min(s[0], m), max(s[1], m)
-            if s[2] != h:
-                self.conflicts.add(i)
+        self.m.append(m)
+        self.id.append(p["t"])
+        self.T.append(p["T"])
+        self.wall.append(int(round(wall * 1e6)) if type(wall) in (int, float) else NONE)
+        self.h.append(int.from_bytes(hashlib.blake2b(e["p"].encode(), digest_size=8).digest(), "big"))
 
     def finish(self) -> None:
-        self.occ.sort(key=lambda o: (o[0], o[1]))
-        self.ms = [o[0] for o in self.occ]
+        n = len(self.m)
+        order = sorted(range(n), key=self.m.__getitem__)          # stable: equal m keep the read order
+        self.m, self.id, self.T, self.wall, self.h = (array(a.typecode, (a[k] for k in order))
+                                                      for a in (self.m, self.id, self.T, self.wall, self.h))
+        del order
+        self.uid, self.min_m, self.max_m = array("q"), array("q"), array("q")
+        first_h = None
+        for k in sorted(range(n), key=self.id.__getitem__):      # stable: per id in m order
+            i, mm, hh = self.id[k], self.m[k], self.h[k]
+            if self.uid and self.uid[-1] == i:
+                self.max_m[-1] = max(self.max_m[-1], mm)
+                if hh != first_h:
+                    self.conflicts.add(i)
+            else:
+                self.uid.append(i)
+                self.min_m.append(mm)
+                self.max_m.append(mm)
+                first_h = hh
+
+    def span(self, i: int) -> Optional[tuple]:
+        """(smallest m, largest m) of trade id i, or None when it was not received."""
+        k = bisect.bisect_left(self.uid, i)
+        return (self.min_m[k], self.max_m[k]) if k < len(self.uid) and self.uid[k] == i else None
 
 
 def pct(v: list, q: float) -> Optional[float]:
@@ -175,30 +198,30 @@ def runs(ids: list, lo: int, hi: int) -> list:
 
 
 def evaluate(tr: Trades, m0: int, m1: int) -> dict:
-    a, b = bisect.bisect_left(tr.ms, m0), bisect.bisect_left(tr.ms, m1)
-    inw = tr.occ[a:b]
+    a, b = bisect.bisect_left(tr.m, m0), bisect.bisect_left(tr.m, m1)
+    n = b - a
     bad = [x for x in tr.malformed_m if x is None or m0 <= x < m1]
-    ids = sorted({o[1] for o in inw})
+    ids = sorted(set(tr.id[a:b]))
     edges = {ids[0] - 1, ids[-1] + 1} if ids else set()
-    r = {"m0": m0, "m1": m1, "count": len(inw), "unique": len(ids), "dups_in_window": len(inw) - len(ids),
+    r = {"m0": m0, "m1": m1, "count": n, "unique": len(ids), "dups_in_window": n - len(ids),
          "first": ids[0] if ids else None, "last": ids[-1] if ids else None, "missing_ranges": [], "missing_ids": 0,
          "predecessor": None, "successor": None,
          "conflicting_ids": sorted((set(ids) | edges) & tr.conflicts)[:RANGES_CAP],   # #153 R1: with the witnesses
          "malformed_in_window": len(bad),
          "delay_ms": None}
-    if inw:
-        d = sorted(o[3] * 1000.0 - o[2] for o in inw if o[3] is not None)
+    if n:
+        d = sorted(tr.wall[k] / 1000.0 - tr.T[k] for k in range(a, b) if tr.wall[k] != NONE)
         r["delay_ms"] = {"p50": pct(d, 0.5), "p99": pct(d, 0.99), "max": round(d[-1], 1)} if d else None
         miss = runs(ids, ids[0], ids[-1])
         r["missing_ranges"], r["missing_ids"] = miss[:RANGES_CAP], sum(y - x + 1 for x, y in miss)
-        p, s = tr.span.get(ids[0] - 1), tr.span.get(ids[-1] + 1)
+        p, q_ = tr.span(ids[0] - 1), tr.span(ids[-1] + 1)
         if p is not None and p[0] < m0:
             r["predecessor"] = {"id": ids[0] - 1, "m": p[0]}
-        if s is not None and s[1] >= m1:
-            r["successor"] = {"id": ids[-1] + 1, "m": s[1]}
+        if q_ is not None and q_[1] >= m1:
+            r["successor"] = {"id": ids[-1] + 1, "m": q_[1]}
     if bad:
         r["status"], r["reason"] = "invalid", "malformed BIN_TRADE message received in W"
-    elif not inw:
+    elif not n:
         r["status"], r["reason"] = "not_eligible", "empty"
     elif r["conflicting_ids"]:
         r["status"], r["reason"] = "not_eligible", "conflict"
@@ -283,7 +306,7 @@ def collect(sd: Path, sid: str, hour: str, hp: str, hn: str, sp: Path, seg: dict
     res = {"tool": "bin_windows.py", "tool_sha256": sha256_file(Path(__file__)), "symbol": SYMBOL,
            "binding": {"session": sid, "hour": hour, "segments_result": {"file": sp.name, "sha256": sha256_file(sp)},
                        "chunks": chunks},
-           "problems": problems[:50], "trades_read": len(tr.occ), "conflicting_ids_in_read_range": len(tr.conflicts),
+           "problems": problems[:50], "trades_read": len(tr.m), "conflicting_ids_in_read_range": len(tr.conflicts),
            "made_at": time.time(), "windows": wins,
            "note": "receive-time trade-id evidence; not trade-time completeness and no delay bound"}
     out.mkdir(parents=True, exist_ok=True)
