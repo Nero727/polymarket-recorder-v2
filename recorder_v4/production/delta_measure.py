@@ -134,7 +134,7 @@ def run(raw_root: str, main_sd: str, back_sds: str, hours: str, out_json: str) -
            "made_at": time.time(), "hours": {}}
     all_m, all_b = {}, {}
     for hour in hours.split(","):
-        occ_m, occ_b, problems = {}, {}, []
+        occ_m, occ_b, problems, nchunks = {}, {}, [], {}
         for ns, sdn, stream, occ in [("dev", main_sd, "pm", occ_m)] + \
                 [("second", b, "pmb", occ_b) for b in back_sds.split(",")]:
             sd = root / ns / sdn
@@ -143,11 +143,16 @@ def run(raw_root: str, main_sd: str, back_sds: str, hours: str, out_json: str) -
                 continue
             cs, pr = chunks(sd, stream, hour)
             problems += pr
+            nchunks[f"{ns}/{sdn}"] = len(cs)                        # full chunks only (compacted ones are not read)
             for man, gz in sorted(cs, key=lambda c: c[0].get("first_ordinal") or 0):
                 for line in verified_lines(man, gz):
                     for m, ident in events(line):
                         occ.setdefault(ident, []).append(m)
-        res["hours"][hour] = {"problems": problems, **summary(occ_m, occ_b)}
+        if not nchunks.get(f"dev/{main_sd}"):
+            problems.append(f"no complete main pm chunk of {hour}")
+        if not any(v for k, v in nchunks.items() if k.startswith("second/")):
+            problems.append(f"no complete backup pmb chunk of {hour} (compacted by stage 3, or no session)")
+        res["hours"][hour] = {"problems": problems, "chunks": nchunks, **summary(occ_m, occ_b)}
         for src, dst in ((occ_m, all_m), (occ_b, all_b)):
             for k, v in src.items():
                 dst.setdefault(k, []).extend(v)

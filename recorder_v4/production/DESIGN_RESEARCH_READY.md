@@ -525,3 +525,25 @@ Each with a code review.
 - Q1 Do the canonical matching on U and the reset-gap locality argument close #150r1 R1?
 - Q2 Does session_boot attribution close #150r1 R2?
 - (#150r1 approved the design of H2-H4: Q2-Q4 YES; H4 now states C3's precedence, as noted.)
+
+**H1 DELTA measurement (H5 step 1; delta_measure.py, read-only; 2026-10-19).**  Main S = session_1792238196_b6ad44f2;
+backup = the aux sessions of each hour.  Pairs are byte-identical last_trade_price notifications (canonical JSON,
+including transaction_hash), paired with a provisional bound of 10 s.
+- 2026101916 (one aux session): 2959 pairs (main 2964, backup 2962); |d| p50 2.1 ms, p90 46 ms, p99 239 ms, p99.9
+  1.257 s, max 1.269 s; the backup was first in 50.8 %.  The run's JSON was not kept (my error); these figures are from
+  its printed summary.
+- 2026101904, 2026101911 (two aux sessions: the 11:47 restart) and 2026101920:
+  measurements/delta_2026101904_11_20.json.
+  - Overall: 11007 pairs (main 11050, backup 11041); |d| p50 3.6 ms, p90 135 ms, p99 1.72 s, p99.9 3.95 s, max
+    6.07 s; 98.1 % within 1 s, 99.2 % within 2 s, 99.98 % within 5 s.
+  - 2026101904: p99 3.55 s, p99.9 3.98 s; the backup was first in only 15 %.  The backup lagged by up to ~4 s in that
+    hour, which fits the slow-consumer pattern (A11; cause not confirmed).
+  - Unpaired: 43 main-only and 34 backup-only.  Each is either a notification missing on one connection or a pair
+    more than 10 s apart; not yet separated.
+- No identity was repeated in either source (with transaction_hash every notification was unique), so the reset-gap
+  segments are single identities and a wide DELTA has no merging risk in these hours.
+- Proposal for the producer review (not decided): DELTA = 10 s (p99.9 3.95 s plus margin, above the max 6.07 s).
+  Before fixing it: re-run with a larger probe bound to separate pairs beyond 10 s from one-sided notifications.
+- Two of the first run's hours (2026101815, 2026101821) had no full backup chunks left (stage 3 compacted them on
+  10-19 02:15; only ref pairs remain).  The tool reported nothing for them (my error), and they were mis-read as
+  zero backup occurrences.  It now records chunks per session-hour and flags hours without any.

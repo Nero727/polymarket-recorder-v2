@@ -1,0 +1,218 @@
+{
+ "tool": "delta_measure.py",
+ "probe_s": 10.0,
+ "main": "session_1792238196_b6ad44f2",
+ "backup": [
+  "session_1792356012_87efad33",
+  "session_1792410433_1a9952e7"
+ ],
+ "made_at": 1792446813.0254247,
+ "hours": {
+  "2026101904": {
+   "problems": [],
+   "chunks": {
+    "dev/session_1792238196_b6ad44f2": 5,
+    "second/session_1792356012_87efad33": 5,
+    "second/session_1792410433_1a9952e7": 0
+   },
+   "occurrences": {
+    "main": 3708,
+    "backup": 3674
+   },
+   "identities": {
+    "main": 3708,
+    "backup": 3674,
+    "repeated_main": 0,
+    "repeated_backup": 0
+   },
+   "pairs": 3673,
+   "main_only": 35,
+   "backup_only": 1,
+   "abs_d_s": {
+    "p50": 0.0749,
+    "p90": 0.2249,
+    "p99": 3.5509,
+    "p99.9": 3.9842,
+    "max": 4.0358
+   },
+   "signed_d_s": {
+    "p1": -0.2127,
+    "p50": 0.0738,
+    "p99": 3.5509
+   },
+   "backup_first_share": 0.1508,
+   "share_within_s": {
+    "0.25": 0.905255,
+    "0.5": 0.950994,
+    "1": 0.963518,
+    "2": 0.975769,
+    "5": 1.0
+   },
+   "largest_abs_d_s": [
+    3.9377,
+    3.9413,
+    3.9452,
+    3.9486,
+    3.9603,
+    3.9783,
+    3.9842,
+    4.0028,
+    4.0055,
+    4.0358
+   ]
+  },
+  "2026101911": {
+   "problems": [],
+   "chunks": {
+    "dev/session_1792238196_b6ad44f2": 6,
+    "second/session_1792356012_87efad33": 5,
+    "second/session_1792410433_1a9952e7": 1
+   },
+   "occurrences": {
+    "main": 2661,
+    "backup": 2681
+   },
+   "identities": {
+    "main": 2661,
+    "backup": 2681,
+    "repeated_main": 0,
+    "repeated_backup": 0
+   },
+   "pairs": 2654,
+   "main_only": 7,
+   "backup_only": 27,
+   "abs_d_s": {
+    "p50": 0.0018,
+    "p90": 0.0385,
+    "p99": 0.2282,
+    "p99.9": 0.5709,
+    "max": 0.9369
+   },
+   "signed_d_s": {
+    "p1": -0.2076,
+    "p50": -0.0012,
+    "p99": 0.1123
+   },
+   "backup_first_share": 0.734,
+   "share_within_s": {
+    "0.25": 0.991711,
+    "0.5": 0.998493,
+    "1": 1.0,
+    "2": 1.0,
+    "5": 1.0
+   },
+   "largest_abs_d_s": [
+    0.401,
+    0.4028,
+    0.4045,
+    0.4757,
+    0.4758,
+    0.4915,
+    0.544,
+    0.5709,
+    0.8929,
+    0.9369
+   ]
+  },
+  "2026101920": {
+   "problems": [],
+   "chunks": {
+    "dev/session_1792238196_b6ad44f2": 6,
+    "second/session_1792356012_87efad33": 0,
+    "second/session_1792410433_1a9952e7": 6
+   },
+   "occurrences": {
+    "main": 4681,
+    "backup": 4686
+   },
+   "identities": {
+    "main": 4681,
+    "backup": 4686,
+    "repeated_main": 0,
+    "repeated_backup": 0
+   },
+   "pairs": 4680,
+   "main_only": 1,
+   "backup_only": 6,
+   "abs_d_s": {
+    "p50": 0.0015,
+    "p90": 0.1376,
+    "p99": 1.1034,
+    "p99.9": 1.9309,
+    "max": 6.0672
+   },
+   "signed_d_s": {
+    "p1": -1.0478,
+    "p50": -0.0002,
+    "p99": 0.2041
+   },
+   "backup_first_share": 0.5374,
+   "share_within_s": {
+    "0.25": 0.932479,
+    "0.5": 0.951282,
+    "1": 0.983761,
+    "2": 0.999145,
+    "5": 0.999573
+   },
+   "largest_abs_d_s": [
+    1.7611,
+    1.8183,
+    1.8325,
+    1.8516,
+    1.89,
+    1.9309,
+    4.2166,
+    4.2295,
+    5.9226,
+    6.0672
+   ]
+  }
+ },
+ "overall": {
+  "occurrences": {
+   "main": 11050,
+   "backup": 11041
+  },
+  "identities": {
+   "main": 11050,
+   "backup": 11041,
+   "repeated_main": 0,
+   "repeated_backup": 0
+  },
+  "pairs": 11007,
+  "main_only": 43,
+  "backup_only": 34,
+  "abs_d_s": {
+   "p50": 0.0036,
+   "p90": 0.1352,
+   "p99": 1.7215,
+   "p99.9": 3.9452,
+   "max": 6.0672
+  },
+  "signed_d_s": {
+   "p1": -0.8756,
+   "p50": 0.0003,
+   "p99": 1.7215
+  },
+  "backup_first_share": 0.4558,
+  "share_within_s": {
+   "0.25": 0.937676,
+   "0.5": 0.962569,
+   "1": 0.980921,
+   "2": 0.991551,
+   "5": 0.999818
+  },
+  "largest_abs_d_s": [
+   3.9603,
+   3.9783,
+   3.9842,
+   4.0028,
+   4.0055,
+   4.0358,
+   4.2166,
+   4.2295,
+   5.9226,
+   6.0672
+  ]
+ }
+}
