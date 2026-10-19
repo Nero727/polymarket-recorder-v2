@@ -647,3 +647,20 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
   - "output unchanged" means the summary data for fixed inputs; tool_sha256 changes, and current-mode observations
     can vary if evidence changes during the read.
 - The summaries for 10-17 and 10-18 should appear with the next eligibility_run.sh runs (at most 2 days per run).
+
+## A16. G10 swap trial: FAILED, fail closed (2026-10-19 22:26 UTC)
+- Baselines (normal caps: 500 MiB, no swap):
+  - 2026101817: rc 1, a non-memory failure (A10); does not count;
+  - 2026101818 and 2026101819: rc 0;
+  - 2026101917: rc -9, after the data volume doubled.
+  The recorders were healthy throughout.  The worst 10-s io-stall window was 236-346 ms on 10-18 and 12 ms / 4 ms on
+  10-19; memory PSI <= 0.37 %.
+- The first trial stage (2026101918; 300 MiB RAM + 512 MiB swap) was stopped by StageWatch after 377 s: "root device
+  busy 85% over 8 s" (bound 80 %).  The swap peak was 330 MiB.  During the stage the worst io-stall window was main
+  203 ms and aux 285 ms, memory PSI main 0.45 %, live age 0.4 s.
+- G10_SWAP_TRIAL_FAILED was latched, and the unit was deferred and retried with the normal caps (as designed, A7 R3).
+  Acceptance bound 1 fails, so swap is not adopted.  At the current volume, G10 swapping saturates the disk the
+  recorders share.
+- Consequence: G10 at the 500 MiB cap passes quiet hours only (2026101919 produced evidence at 21:32).  Busy hours stay
+  without G10 evidence, so they do not qualify for book_m (recorded, not hidden).
+- Next: reduce G10's memory at code level (a design for review: profile book_verify on a busy hour first).
