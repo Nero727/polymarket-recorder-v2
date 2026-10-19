@@ -1,8 +1,10 @@
 #!/bin/bash
 # bin_windows.py memory fix (QMS #154): replaces /home/ubuntu/rv4_quality/bin_windows.py (installed at #153r1) with
 # the compact-array version, under the runner's own lock ($Q/.bin_windows.lock: no bin_windows run meanwhile).
-# Pinned old and new file; backup validated; restore verified; a lost outcome after the change is restored and
-# verified again (the corrected parent pattern of QMS #152 R1).  The runner, the cron line and the outputs stay.
+# Pinned old and new file; backup validated; restore verified.  #154 R1: whenever a change was recorded and neither
+# done nor a verified restore (restored.ok) exists -- also when die() had already written stopped.txt and was killed
+# before its restore finished -- the parent takes the lock again, restores and verifies, or reports RESTORE
+# INCOMPLETE.  The runner, the cron line and the outputs stay.
 # The workstation first copies bin_windows.py and this script into /home/ubuntu/rv4_bin_windows_mem_incoming/.
 # Run as: bash /home/ubuntu/rv4_bin_windows_mem_incoming/install_bin_windows_mem.sh
 set -u -o pipefail
@@ -55,13 +57,13 @@ SELF=$(readlink -f "$0")
 flock -w 1800 $Q/.bin_windows.lock bash "$SELF" --locked
 rc=$?
 [ -e $L/done ] && { echo "$F (compact arrays) installed; records in $L"; exit 0; }
-[ -e $L/stopped.txt ] && exit 1
-if [ -e $L/mutated ]; then
-  echo "the locked phase ended without an outcome after a change (exit $rc)" >> $L/stopped.txt
+if [ -e $L/mutated ] && [ ! -e $L/restored.ok ]; then   # #154 R1: a change without a verified restore, stopped.txt or not
+  echo "the locked phase ended after a change without a verified restore (exit $rc)" >> $L/stopped.txt
   flock -w 1800 $Q/.bin_windows.lock bash "$SELF" --recover
   [ -e $L/restored.ok ] || echo "RESTORE INCOMPLETE (or the lock was not obtained for it): see $L" >&2
   exit 1
 fi
+[ -e $L/stopped.txt ] && exit 1                     # its outcome is recorded: no change, or a verified restore
 echo "STOP: the locked phase did not run or changed nothing (exit $rc); nothing changed" >&2
 echo "locked phase without a change (exit $rc)" >> $L/stopped.txt; date -u +%FT%TZ > $L/restored.ok
 exit 1

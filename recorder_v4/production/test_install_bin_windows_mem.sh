@@ -32,6 +32,13 @@ if [ -e $SB/kill_child ] && [[ "$*" == *Trades* ]]; then      # the locked phase
 fi
 exec python "$@"
 EOF
+  cat > $SB/bin/cp <<'EOF'
+#!/bin/bash
+if [ -e $SB/kill_in_restore ] && [[ "$*" == *.restore* ]]; then  # die() wrote stopped.txt, then dies in its restore
+  rm -f $SB/kill_in_restore; kill -9 $PPID; exit 1
+fi
+exec /usr/bin/cp "$@"
+EOF
   chmod +x $SB/bin/*
   sed -e "s#/home/ubuntu#$SB/home#g" -e "s#mkdir -p -m 700#mkdir -p#" -e "s#^OLD=.*#OLD=$(sha $Q/bin_windows.py)#" \
       -e "s#^NEW=.*#NEW=$(sha $I/bin_windows.py)#" $HERE/install_bin_windows_mem.sh > $SB/install.sh
@@ -73,7 +80,7 @@ rm -rf $SB
 
 echo "G: the locked phase is killed after the change -> restored and verified under the lock (#152 R1)"
 setup; touch $SB/kill_child; rc=$(inst)
-check "exit 1, the old file back, restored.ok, the lost outcome recorded" '[ "$rc" = 1 ] && old && [ -e $(L)/restored.ok ] && grep -q "without an outcome" $(L)/stopped.txt && ! grep -q "nothing changed" $SB/out.txt'
+check "exit 1, the old file back, restored.ok, the lost outcome recorded" '[ "$rc" = 1 ] && old && [ -e $(L)/restored.ok ] && grep -q "without a verified restore" $(L)/stopped.txt && ! grep -q "nothing changed" $SB/out.txt'
 rm -rf $SB
 
 echo "H: killed after the change and the restore fails -> no restored.ok, a rerun refuses"
@@ -81,6 +88,12 @@ setup; touch $SB/kill_child $SB/drop_backup; rc=$(inst)
 check "exit 1, no restored.ok, RESTORE INCOMPLETE" '[ "$rc" = 1 ] && [ ! -e $(L)/restored.ok ] && grep -q "RESTORE INCOMPLETE" $SB/out.txt'
 rm -f $SB/kill_child; rc=$(inst)
 check "the rerun refuses" '[ "$rc" = 1 ] && grep -q "is not a restored failed run" $SB/out.txt'
+rm -rf $SB
+
+echo "I: die() wrote stopped.txt and is killed inside its restore -> the parent still restores and verifies (#154 R1)"
+T=$(mktemp -d); printf '"""no marker"""\nraise SystemExit(3)\n' > $T/bin_windows.py
+setup $T/bin_windows.py; touch $SB/kill_in_restore; rc=$(inst); rm -rf $T
+check "exit 1, the old file back, restored.ok, recovery recorded" '[ "$rc" = 1 ] && old && [ -e $(L)/restored.ok ] && grep -q "does not import" $(L)/stopped.txt && grep -q "without a verified restore" $(L)/stopped.txt'
 rm -rf $SB
 
 [ $fail = 0 ] && echo "ALL PASS" || { echo "FAILURES"; exit 1; }
