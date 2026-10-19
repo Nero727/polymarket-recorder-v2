@@ -634,3 +634,16 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
     summaries for 10-17 and 10-18 are missing; the labels themselves are written.
   - Server closes 1013 "slow consumer" on the backup: 28 from 10-18 21:00 to 10-19 21:00 (coverage error details).
     Cause not confirmed (A11).
+
+## A15. rv4_summary memory fix (QMS #155) -- INSTALLED 2026-10-19 21:48:49 UTC
+- rv4_summary.py 3372e760... (records rv4prod_records/install_summary_mem).  It now makes 24 hourly reads with slim
+  items instead of one whole-day read.  Labels reach 19 MB each, and a whole day exceeded the 200 MB scope; it was
+  OOM-killed every 10 min from 10-18 22:00 (123 kills).
+- Box measurement: 2 days in 8 s, peak RSS 107 MiB, so the 200 MB cap stays.  summary_20261016 is equal to the old
+  code's output in its labels and every use field.
+- Corrections (Astra #155):
+  - not "at most one hour's document": the comprehension variable keeps the previous item (with its _doc) while the
+    next read runs, so two hourly documents can overlap.  Retention is still bounded, not day-sized.
+  - "output unchanged" means the summary data for fixed inputs; tool_sha256 changes, and current-mode observations
+    can vary if evidence changes during the read.
+- The summaries for 10-17 and 10-18 should appear with the next eligibility_run.sh runs (at most 2 days per run).
