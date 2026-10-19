@@ -54,3 +54,14 @@ def test_the_observed_states_are_stored_and_the_semantics_stated(tmp_path, monke
     u = s["uses"]["book_m"]
     assert len(u["observed_items"]) == u["items"] and u["stale_hours"] == []
     assert sum(1 for x in u["observed_items"] if x["st"] == "eligible") == u["items_by_state"]["eligible"]
+
+
+def test_hourly_reads_give_the_same_items_as_one_day_read(tmp_path, monkeypatch):     # QMS #155
+    roots = build(tmp_path, monkeypatch)
+    for use in ("book_m", "trades_tape_main"):
+        day = [{k: it.get(k) for k in S.SLIM}
+               for it in S.R.select(tmp_path / "labels", roots, DAY0, DAY0 + 86400, use=use)]
+        hourly = [{k: it.get(k) for k in S.SLIM}
+                  for h in range(24) for it in S.R.select(tmp_path / "labels", roots, DAY0 + 3600 * h,
+                                                          DAY0 + 3600 * (h + 1), use=use)]
+        assert day == hourly and len(day) >= 96

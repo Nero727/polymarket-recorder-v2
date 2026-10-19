@@ -37,6 +37,7 @@ SINCE_DAY = "20261016"
 MAX_DAYS = 2
 STATES = ("eligible", "not_eligible", "unknown", "stale", "invalid", "not_captured")
 RANK = {s: i for i, s in enumerate(("eligible", "not_eligible", "stale", "not_captured", "unknown", "invalid"))}
+SLIM = ("window_ts", "hour", "session", "leg", "state", "statement", "label_file", "label_version", "label_sha256")
 
 
 def day_start(day: str) -> int:
@@ -57,7 +58,11 @@ def summarize(label_dir: Path, roots: dict, day: str, now: float) -> dict:
            "window_count_semantics": "best item state per window (any eligible session-leg); not complete-window "
                                      "coverage", "uses": {}}
     for use in R.USES:
-        items = R.select(label_dir, roots, t0, t0 + 86400, use=use)
+        # QMS #155: hour by hour (windows_between is half-open, so the 24 reads partition the day into the same
+        # items), keeping only the fields used below, so at most one hour's label document is held at a time
+        # (labels reach 19 MB; a whole day's parsed documents exceeded the 200 MB scope)
+        items = [{k: it.get(k) for k in SLIM}
+                 for h in range(24) for it in R.select(label_dir, roots, t0 + 3600 * h, t0 + 3600 * (h + 1), use=use)]
         by_window: dict = {}
         for it in items:
             by_window.setdefault(it["window_ts"], []).append(it)
