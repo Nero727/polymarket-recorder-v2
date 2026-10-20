@@ -1218,5 +1218,17 @@ change correct?  Q3 is the installer, derived from the approved pattern, correct
 - The scratch units are removed.
 **Verification after the change:** the sampler's stall and backlog for the recorders during the next busy G10
 stages, against the table above.
+**#163: APPROVE WITH CHANGES** (Astra, header-verified).
+- R1: before any change, both units' live cpu.weight must read exactly 100, and every baseline read (identity,
+  CPUWeight setting, drop-in paths) must succeed.  Otherwise the script stops with nothing changed.
+- R2: the rollback returns its outcome.  "rolled back" is written only after each unit's live weight and systemd
+  setting read 100.  Otherwise ROLLBACK INCOMPLETE names the units on stderr and in the record, with exit 2.
+- Added: an INT/TERM/HUP trap from the first change on, which rolls back the same way.
+- Notes applied: a weight is a relative share under contention, not strict priority; the sampler comparison is
+  confounded.
+- test_apply_recorder_cpuweight.sh (on the box, persistent scratch units, a sudo stub for the injections): A success;
+  B a live weight of 200 (stop, nothing changed); C a failed post-check (rolled back, verified, exit 1); D the rollback
+  failing too (ROLLBACK INCOMPLETE, exit 2, never "rolled back"); E TERM after the first change (rolled back,
+  verified); F a rerun refuses; G an inactive unit.  ALL PASS; the scratch units are removed.
 **Questions:** Q1 is the weight change safe for the recorders (no restart; nothing reserved)?  Q2 is the script
 correct, the rollback included?  Q3 is 1000 right, or should the stage scopes get a lower weight instead?
