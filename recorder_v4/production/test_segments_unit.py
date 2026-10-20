@@ -654,6 +654,14 @@ def test_the_swap_scope_command():
     assert "MemorySwapMax=0" in U.scope_cmd("rv4-g10-x", 500, 1800)
 
 
+def test_the_cpu_quota_follows_the_stage():                                       # QMS #162
+    assert "CPUQuota=100%" in U.scope_cmd("rv4-g10-x", 500, 1800)
+    assert "CPUQuota=100%" in U.scope_cmd("rv4-g10-x", 300, 1800, 512)             # the swap trial is a G10 stage too
+    seg = U.scope_cmd("rv4-seg-x", 300, 2400)
+    assert "CPUQuota=50%" in seg and "CPUQuota=100%" not in seg
+    assert sum(1 for x in seg if x.startswith("CPUQuota=")) == 1
+
+
 def test_the_trial_state_comes_from_the_flag_and_the_log(tmp_path):
     out = tmp_path / "out"
     out.mkdir()

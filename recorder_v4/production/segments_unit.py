@@ -19,7 +19,7 @@ Output: OUT_DIR/<session>/segments_<session>_<H>.json (+ segments.py's segments 
 
 G10 (DESIGN_QUALITY_OPS.md A5; QMS #133 APPROVE WITH CHANGES R1, R2), when --g10 names g10_bound.py and no G10_OFF
 file exists in OUT_DIR: g10_bound.py (approved, unchanged) runs first on the same view (the binding requires identical
-files) in its own named scope (G10_CAP_MIB, no swap, half a core, G10_MAX_S), then segments.py in its own named scope
+files) in its own named scope (G10_CAP_MIB, no swap, one core (#162), G10_MAX_S), then segments.py in its own named scope
 (SEG_CAP_MIB, RUN_MAX_S) with `--g10-evidence` of the file THIS run wrote (in its own temporary directory: never stale
 evidence).  All sizes are MiB (systemd's M, /proc/meminfo kB / 1024, cgroup bytes / 2^20).
   admission (R1), immediately before each stage, under the shared heavy lock held by segments_hourly.sh:
@@ -94,6 +94,10 @@ from typing import Optional
 FILE_RE = re.compile(r"^(?P<stream>[a-z]+)_(?P<session>.+)_(?P<hour>\d{10})_(?P<part>\d{3})\.(?P<rest>.+)$")
 RUN_MAX_S = 2400                                    # segments.py measured 16 min wall for a 3-hour view at half a core
 G10_MAX_S = 1800                                    # g10_bound.py measured 6.6 min CPU for a 3-hour view (one core)
+# The G10 stage's CPU quota (QMS #162; DESIGN_QUALITY_OPS.md A20): one full core.  Since the data volume doubled
+# (10-18 20:00), a busy hour needs ~1000 s of CPU (2026102015: 1008 s), more than half a core gives in G10_MAX_S.
+# The total CPU is the same; it ends sooner.  The segments stage keeps half a core.
+G10_CPU_PCT, STAGE_CPU_PCT = 100, 50
 SEG_CAP_MIB, G10_CAP_MIB = 300, 500                 # segments.py 220 MB, g10_bound.py 426 MB measured peaks; segments
                                                     # at 300 MiB without swap (QMS #144 Q3; DESIGN A7)
 G10_TRIAL_RAM_MIB, G10_TRIAL_SWAP_MIB = 300, 512    # the guarded G10 swap trial (QMS #144 R2-R4; DESIGN A7)
@@ -226,9 +230,11 @@ class Memory:
 
 def scope_cmd(name: str, cap_mib: int, max_s: int, swap_mib: int = 0) -> list:
     """A named, capped transient scope for one stage (it can be killed by name).  swap_mib > 0 only for the guarded
-    G10 swap trial (QMS #144 R2)."""
+    G10 swap trial (QMS #144 R2).  The CPU quota follows the stage named: G10_CPU_PCT for rv4-g10-*, else
+    STAGE_CPU_PCT (QMS #162)."""
+    cpu = G10_CPU_PCT if name.startswith("rv4-g10-") else STAGE_CPU_PCT
     return ["sudo", "-n", "systemd-run", "--quiet", "--scope", "--unit", name, "-p", f"MemoryMax={cap_mib}M",
-            "-p", f"MemorySwapMax={swap_mib}M" if swap_mib else "MemorySwapMax=0", "-p", "CPUQuota=50%",
+            "-p", f"MemorySwapMax={swap_mib}M" if swap_mib else "MemorySwapMax=0", "-p", f"CPUQuota={cpu}%",
             "-p", f"RuntimeMaxSec={max_s}",
             "sudo", "-n", "-u", "ubuntu", "nice", "-n", "19", "ionice", "-c3"]
 

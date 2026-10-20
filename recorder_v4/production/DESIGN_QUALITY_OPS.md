@@ -1128,3 +1128,46 @@ below: the chronology of 2026101720, "identical after the tool sha256 substituti
   behind the deadline.
 **Questions:** Q1 is the identity argument (json.dump against json.dumps) sound?  Q2 is the validation sufficient to
 install?  Q3 anything blocking in the catch-up?
+
+## A20. The G10 stage's CPU quota (design and code for QMS #162)
+**Facts (2026-10-20, after the lean package was installed at 17:26).**
+- The first two production G10 stages on it, 2026102015 (17:30-18:00) and 2026102016 (18:02-18:32), both ended at
+  RuntimeMaxSec 1800 ("Failed with result 'timeout'").  Each was at its CPU ceiling: 896.4 s and 897.8 s of the 900 s
+  that half a core gives in 30 minutes.
+- No OOM.  The scope's reported memory peak of 500.0M for 2026102016 includes the page cache of the chunks it read.
+  The process itself peaks around 120-140 MiB (A18 results).
+- Profile (g10_stacks.py: stack sampling every 50 ms; hour 2026102015; the stage's scope but RuntimeMaxSec 4200;
+  under the heavy lock): rc 0, 1008.3 s CPU, 2020.1 s wall, 26,167 samples.
+  - gzip decompression: 68% (exclusive gzip.py:read, the zlib time included);
+  - JSON decoding: about 11%;
+  - the replay and the checks: about 18%;
+  - ChunkStream iteration: 80% inclusive;
+  - loss_intervals (its two calls): 26% inclusive.
+- The box during a G10 stage: about 40% idle.  The recorders' own CPU pressure (cpu.pressure, some, avg10/avg60) is
+  1-7%.  The G10 scope was throttled 13,795 times (645 s) at its quota.
+- So the binding limit is the stage's own cap, not the box.
+**Change (segments_unit.py).**
+- scope_cmd chooses the quota from the stage named: CPUQuota G10_CPU_PCT=100 (one core) for rv4-g10-*, and
+  STAGE_CPU_PCT=50 for every other stage (segments).
+- G10_MAX_S stays 1800, so the worker's handoff and launch bounds are unchanged.
+- The total CPU per hour is unchanged: a busy hour still needs about 1000 s.  It ends sooner: about 1010 s of wall
+  on one uncontended core, against 1800.  The timed-out runs now spend 900 s each and give no evidence.
+- Test: test_the_cpu_quota_follows_the_stage (100% for G10, including the swap-trial scope; 50% for segments; one
+  CPUQuota each).  test_segments_unit.py: 48 pass.
+**Effects.**
+- The recorders keep the other core.  They run at nice 0, the stages at nice 19 (CFS weight 1024 against 15).
+- When other half-core hourly jobs overlap a G10 stage (timing.py at :07, coverage, bin_windows, labels, pm_chain),
+  the box is briefly over 2 cores of demand.  The niced jobs then yield to the recorders.
+- The 1013 analysis (due 10-21 about 13:00, from the sampler since 12:56) will show whether stage overlap
+  correlates with closes.  The quota can go back to half a core with the same installer pattern.
+**Install: install_unit_g10cpu.sh.**
+- It is install_worker_pkgcheck.sh (QMS #160r2-r5) with this file, its pins (old fe2450a6..., new b11086c1...), mode
+  644, and an import check that the installed module gives 100% to G10 and 50% to segments.
+- Its harness test_install_unit_g10cpu.sh is derived the same way: 11 cases, ALL PASS on the box.
+**Not in this change.**
+- The hours whose G10 failed keep their written results without G10 evidence: the OOMs since 2026101820, and the
+  timeouts of 2026102015 and 2026102016.  Re-running them would replace written results: a separate decision.
+- Less work per stage: sharing the duplicate ordinal pass would save about 13%.  Decompression dominates and comes
+  back on every pass over the view.  A later design.
+**Questions:** Q1 is one core for the G10 stage acceptable for the recorders under the stopping rule?  Q2 is the
+change correct?  Q3 is the installer, derived from the approved pattern, correct?
