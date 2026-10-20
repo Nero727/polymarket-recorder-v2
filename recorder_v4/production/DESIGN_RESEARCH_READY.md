@@ -559,3 +559,12 @@ including transaction_hash), paired with a provisional bound of 10 s.
   format-2 label is superseded as v(k+1) by the runner.
 - Box probe (2026102004, an override because the day was not sealed yet): 24518 events, ids contiguous and equal to
   the label's.  Astra: this approval confirms R1 statically, not live readiness.
+- **Re-probe with a 60 s bound (Astra #156 note; 2026-10-20; measurements/delta_2026102002_06_10_12_probe60.json).**
+  Hours 2026102002, 06, 10 and 12 (the 10-19 hours were already compacted by stage 3; the tool now flags hours
+  without full backup chunks):
+  - 10585 pairs; |d| p50 2.8 ms, p99 0.82 s, p99.9 3.36 s, max 4.11 s; 100 % within 5 s.  No pair lies between 5 and
+    60 s, so the unmatched notifications are one-sided, not pairs further apart.
+  - Unmatched: 118 main-only (112 in hour 10, which holds a planned aux restart: the backup's restart gap) and 20
+    backup-only.
+  - Over the 7 measured hours the largest |d| is 6.07 s.  DELTA = 10 s keeps a margin; it is still to be fixed in the
+    producer's review.

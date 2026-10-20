@@ -12,7 +12,7 @@ than one occurrence in a source, |d| quantiles (p50, p90, p99, p99.9, max), sign
 with |d| within 0.25 / 0.5 / 1 / 2 / 5 s, and the largest |d| pairs.  Which source received first is reported too.
 DELTA (for the reviewed producer) = p99.9 of |d| over the measured hours plus a margin, chosen in review; a large
 backup-only or main-only share is reported, never hidden.
-Usage: delta_measure.py RAW_ROOT MAIN_SESSION_DIRNAME BACKUP_SESSION_DIRNAME[,...] HOUR[,HOUR...] OUT_JSON
+Usage: delta_measure.py RAW_ROOT MAIN_SESSION_DIRNAME BACKUP_SESSION_DIRNAME[,...] HOUR[,HOUR...] OUT_JSON [PROBE_S]
 """
 from __future__ import annotations
 
@@ -107,7 +107,7 @@ def summary(occ_main: dict, occ_back: dict) -> dict:
     ds, ua, ub, top = [], 0, 0, []
     for ident in set(occ_main) | set(occ_back):
         a, b = sorted(occ_main.get(ident, [])), sorted(occ_back.get(ident, []))
-        pairs, x, y = greedy(a, b, int(PROBE_S * 1e9))
+        pairs, x, y = greedy(a, b, int(PROBE_S * 1e9))         # PROBE_S read at call time (module global)
         ua, ub = ua + x, ub + y
         for ma, mb in pairs:
             ds.append((mb - ma) / 1e9)
@@ -130,7 +130,8 @@ def summary(occ_main: dict, occ_back: dict) -> dict:
 
 def run(raw_root: str, main_sd: str, back_sds: str, hours: str, out_json: str) -> dict:
     root = Path(raw_root)
-    res = {"tool": "delta_measure.py", "probe_s": PROBE_S, "main": main_sd, "backup": back_sds.split(","),
+    res = {"tool": "delta_measure.py", "tool_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+           "probe_s": PROBE_S, "main": main_sd, "backup": back_sds.split(","),
            "made_at": time.time(), "hours": {}}
     all_m, all_b = {}, {}
     for hour in hours.split(","):
@@ -162,8 +163,10 @@ def run(raw_root: str, main_sd: str, back_sds: str, hours: str, out_json: str) -
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 6:
+    if len(sys.argv) not in (6, 7):
         print(__doc__.strip().splitlines()[-1])
         sys.exit(1)
-    r = run(*sys.argv[1:])
+    if len(sys.argv) == 7:
+        PROBE_S = float(sys.argv[6])                                  # a wider provisional bound (#156 note)
+    r = run(*sys.argv[1:6])
     print(json.dumps(r["overall"], indent=1))
