@@ -2575,3 +2575,96 @@ def test_a_server_close_frame_handed_to_on_error_is_recorded_with_its_code(tmp_p
                        "close_data_len": 12}
     assert errs[1]["err"] == "server_close" and errs[1]["close_code"] is None and errs[1]["close_data_len"] == 0
     assert errs[2] == {"err": "RuntimeError('boom')"}
+
+
+# ---- QMS #159: raw_replay.ordinal_gaps / loss_intervals, the lean enumeration against the original
+def _old_loss_intervals(session_dir, stream="pm", streams=None):
+    """A verbatim copy of loss_intervals before QMS #159 (the set enumeration), the reference for equivalence."""
+    recs = [(e, rec) for e, rec in rr._status_records(session_dir, streams) if rec.get("event") in rr.LOSS_EVENTS]
+    declared = [rr.loss_interval(rec, e["t"]) for e, rec in recs if rr.is_pm_loss(rec, stream)]
+    seen = set()
+    for s in rc.STREAMS:
+        seen.update(e["o"] for e in (streams[s] if streams is not None else rr.iter_envelopes(session_dir, s)))
+    gaps, prev, missing = [], 0, 0
+    for o in sorted(seen):
+        if o > prev + 1:
+            gaps.append((prev + 1, o - 1))
+            missing += o - 1 - prev
+        prev = o
+    all_bounded = [(rec["first_o"], rec["last_o"]) for _, rec in recs if rec.get("first_o") is not None]
+    pm_bounded = [(x["first_o"], x["last_o"]) for x in declared if x.get("first_o") is not None]
+    counts_close = missing == sum(int(rec.get("count") or 0) for _, rec in recs)
+    covered = all_bounded if counts_close else pm_bounded
+    out = list(declared)
+    for a, b in gaps:
+        if any(lo <= a and b <= hi for lo, hi in covered):
+            continue
+        out.append({"first_o": a, "last_o": b, "first_t": None, "last_t": None, "why": "undeclared_ordinal_gap"})
+    return out
+
+
+def _streams_from(ords: dict, losses=()):
+    """{stream: [envelopes]} with the given ordinals (other streams empty) and ctrl loss records."""
+    out = {s: [{"o": o, "t": float(o), "k": "msg", "p": "{}"} for o in ords.get(s, [])] for s in rc.STREAMS}
+    for k, rec in enumerate(losses):
+        out["ctrl"].append({"o": 10_000 + k, "t": 1.0, "k": "status", "p": json.dumps(rec)})
+    out["ctrl"].sort(key=lambda e: e["o"])
+    return out
+
+
+def test_ordinal_gaps_lean_equals_the_set_enumeration_on_random_streams():
+    import random
+    rnd = random.Random(159)
+    for _ in range(300):
+        pool = sorted(rnd.sample(range(1, 400), rnd.randint(0, 120)))
+        ords = {s: [] for s in rc.STREAMS}
+        for o in pool:
+            ords[rnd.choice(rc.STREAMS)].append(o)
+            if rnd.random() < 0.05:                                      # a repeat in another stream
+                ords[rnd.choice(rc.STREAMS)].append(o)
+        for s in ords:
+            ords[s].sort()
+        st = _streams_from(ords)
+        assert rr.ordinal_gaps(None, st) == rr._gaps_legacy([st[s] for s in rc.STREAMS])
+
+
+def test_ordinal_gaps_edge_cases():
+    empty = _streams_from({})
+    assert rr.ordinal_gaps(None, empty) == ([], 0)                          # no ordinal: no gap at all
+    st = _streams_from({"pm": [5, 6, 9], "ctrl": [7], "spot": [6, 6, 12]})
+    assert rr.ordinal_gaps(None, st) == ([(1, 4), (8, 8), (10, 11)], 7)       # the leading gap, no trailing gap
+
+
+def test_a_late_decrease_restarts_every_source_on_the_original_enumeration():
+    st = _streams_from({"pm": [1, 2, 30, 4], "spot": [3, 40]})              # pm decreases after provisional gaps
+    legacy = rr._gaps_legacy([st[s] for s in rc.STREAMS])
+    assert rr.ordinal_gaps(None, st) == legacy == ([(5, 29), (31, 39)], 34)
+
+
+def test_one_shot_sources_take_the_original_enumeration():
+    base = _streams_from({"pm": [2, 3], "spot": [5]})
+    reads = {"n": 0}
+
+    def once(xs):
+        for x in xs:
+            reads["n"] += 1
+            yield x
+    st = {s: once(v) for s, v in base.items()}
+    assert rr.ordinal_gaps(None, st) == ([(1, 1), (4, 4)], 2) and reads["n"] == 3   # read exactly once
+
+
+def test_loss_intervals_identical_for_pm_and_pmb_with_declared_losses():
+    ords = {"pm": [1, 2, 3, 8, 9, 20], "pmb": [4, 5, 21, 22], "spot": [6, 30]}
+    cases = [
+        [],                                                                         # every gap undeclared
+        [{"event": "overflow_invalid_interval", "stream": "pm", "first_o": 7, "last_o": 7, "count": 1}],
+        [{"event": "overflow_invalid_interval", "stream": "spot", "first_o": 10, "last_o": 19, "count": 10}],
+        [{"event": "write_failure_invalid_interval", "stream": "pmb", "first_o": 23, "last_o": 29, "count": 7},
+         {"event": "overflow_invalid_interval", "dropped_by_stream": {"pm": 3}, "first_o": 10, "last_o": 19,
+          "count": 10}],
+        [{"event": "overflow_invalid_interval", "stream": "pm", "first_o": 7, "last_o": 7, "count": 99}],   # counts off
+    ]
+    for losses in cases:
+        st = _streams_from(ords, losses)
+        for stream in ("pm", "pmb"):
+            assert rr.loss_intervals(None, stream, st) == _old_loss_intervals(None, stream, st), (losses, stream)

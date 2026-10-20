@@ -48,6 +48,7 @@ usage: python raw_replay.py <raw session dir>
 from __future__ import annotations
 
 import gzip
+import heapq
 import json
 import sys
 from collections import Counter
@@ -434,21 +435,88 @@ def _status_records(session_dir: str | Path, streams: Optional[dict] = None) -> 
             yield e, rec
 
 
+class _Disorder(Exception):
+    """A source yielded a smaller ordinal than its previous one: the merge is not valid (QMS #159 R1)."""
+
+
+def _checked(it) -> Iterator[int]:
+    """The ordinals of one source, which must not decrease; the source is closed when this generator ends."""
+    last = None
+    try:
+        for e in it:
+            o = e["o"]
+            if last is not None and o < last:
+                raise _Disorder
+            last = o
+            yield o
+    finally:
+        close = getattr(it, "close", None)
+        if close is not None:
+            close()
+
+
+def _gap_walk(ordinals) -> tuple[list, int]:
+    """(gaps, missing) of an ascending ordinal sequence with repeats removed by the caller: every run of absent ordinals
+    from 1 up to the greatest observed one (the leading gap included, no trailing gap)."""
+    gaps, prev, missing = [], 0, 0
+    for o in ordinals:
+        if o > prev + 1:
+            gaps.append((prev + 1, o - 1))
+            missing += o - 1 - prev
+        prev = o
+    return gaps, missing
+
+
+def _gaps_legacy(sources: list) -> tuple[list, int]:
+    """The original enumeration: every ordinal of every source in one set, then sorted."""
+    seen: set[int] = set()
+    for src in sources:
+        seen.update(e["o"] for e in src)
+    return _gap_walk(sorted(seen))
+
+
+def _gaps_lean(sources: list) -> tuple[list, int]:
+    """The same result in O(sources + gaps) memory (QMS #159): the sources' ordinals merged lazily (each source
+    ascending), adjacent repeats skipped as the set did.  Raises _Disorder if a source is not ascending."""
+    gens = [_checked(iter(src)) for src in sources]
+    try:
+        last = [None]
+
+        def dedup():
+            for o in heapq.merge(*gens):
+                if o != last[0]:
+                    last[0] = o
+                    yield o
+        return _gap_walk(dedup())
+    finally:
+        for g in gens:
+            g.close()
+
+
+def ordinal_gaps(session_dir: str | Path, streams: Optional[dict] = None) -> tuple[list, int]:
+    """(gaps, missing) of the session's global ordinals over every stream of raw_capture.STREAMS.  The lean merge is
+    used only when every source can be read again from its start (streams None: iter_envelopes is called anew; else no
+    source is a one-shot iterator); a source that is not ascending then restarts EVERY source from its beginning on
+    the original enumeration, discarding everything provisional.  One-shot sources take the original enumeration from
+    the start.  A source's own errors (e.g. g10_bound's ChunkStream STOP on a non-increasing ordinal) propagate."""
+    def sources() -> list:
+        return [streams[s] if streams is not None else iter_envelopes(session_dir, s) for s in raw_capture.STREAMS]
+    repeatable = streams is None or all(iter(streams[s]) is not streams[s] for s in raw_capture.STREAMS)
+    if not repeatable:
+        return _gaps_legacy(sources())
+    try:
+        return _gaps_lean(sources())
+    except _Disorder:
+        return _gaps_legacy(sources())
+
+
 def loss_intervals(session_dir: str | Path, stream: str = "pm", streams: Optional[dict] = None) -> list[dict]:
     """Declared loss intervals of `stream` (ctrl records) plus every undeclared gap in the session's global ordinals
     (every stream in raw_capture.STREAMS is enumerated, so a declared loss of another stream is not mistaken for an
     undeclared gap)."""
     recs = [(e, rec) for e, rec in _status_records(session_dir, streams) if rec.get("event") in LOSS_EVENTS]
     declared = [loss_interval(rec, e["t"]) for e, rec in recs if is_pm_loss(rec, stream)]
-    seen: set[int] = set()
-    for s in raw_capture.STREAMS:                 # `streams`: already-loaded envelopes (the analyser passes them)
-        seen.update(e["o"] for e in (streams[s] if streams is not None else iter_envelopes(session_dir, s)))
-    gaps, prev, missing = [], 0, 0
-    for o in sorted(seen):
-        if o > prev + 1:
-            gaps.append((prev + 1, o - 1))
-            missing += o - 1 - prev
-        prev = o
+    gaps, missing = ordinal_gaps(session_dir, streams)   # QMS #159: lean, identical to the set enumeration
     # Gaps inside a declared loss interval of ANY stream are explained only when the declared counts account for
     # every missing ordinal; otherwise only PM intervals explain gaps (conservative).
     all_bounded = [(rec["first_o"], rec["last_o"]) for _, rec in recs if rec.get("first_o") is not None]
