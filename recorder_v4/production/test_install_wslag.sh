@@ -1,7 +1,8 @@
 #!/bin/bash
 # Offline harness for install_wslag.sh (QMS #157) in a sandbox (paths and pins set by sed): success; the sampler
 # writes samples with read errors (undone); it writes nothing (undone); not the reviewed file; a file exists already;
-# a recorder not active; less free disk; the apply phase killed after a change (undone again by the parent).
+# a recorder not active; less free disk; the apply phase killed after a change (undone again by the parent);
+# the rollback's disable fails, a transitional state persists, pgrep fails, or a sampler process remains.
 # Stubs: sudo, systemctl (enable --now starts a fake sampler that writes scripted samples), sleep, df, python3.
 # Run from recorder_v4/production:  bash test_install_wslag.sh
 set -u
@@ -50,7 +51,7 @@ if [ -e $SB/kill_apply ] && [ "${2:-}" = - ]; then kill -9 $PPID; exit 1; fi
 exec python "$@"
 EOF
   printf '#!/bin/bash\nexit 0\n' > $SB/bin/sleep
-  printf '#!/bin/bash\nexit 1\n' > $SB/bin/pgrep
+  printf '#!/bin/bash\n[ -e $SB/pgrep_error ] && exit 2\n[ -e $SB/pgrep_match ] && exit 0\nexit 1\n' > $SB/bin/pgrep
   printf '#!/bin/bash\necho Avail; [ -e $SB/low_disk ] && echo 1000 || echo 20000000000\n' > $SB/bin/df
   chmod +x $SB/bin/*
   sed -e "s#/home/ubuntu#$SB/home#g" -e "s#/usr/local/lib/rv4prod#$SB/lib#g" -e "s#/var/lib/rv4_wslag#$SB/var/rv4_wslag#g" \
@@ -113,6 +114,16 @@ rm -rf $SB
 echo "J: the unit stays in a transitional state -> no restored.ok"
 setup; touch $SB/bad_samples $SB/stuck; rc=$(inst)
 check "exit 1, no restored.ok, not verified stopped" '[ "$rc" = 1 ] && [ ! -e $(L)/restored.ok ] && grep -q "not verified stopped" $(L)/stopped.txt'
+rm -rf $SB
+
+echo "K: pgrep itself fails during the rollback -> fail closed, no restored.ok (#157r2 R3)"
+setup; touch $SB/bad_samples $SB/pgrep_error; rc=$(inst)
+check "exit 1, no restored.ok, pgrep failure recorded, files kept" '[ "$rc" = 1 ] && [ ! -e $(L)/restored.ok ] && grep -q "pgrep failed (exit 2)" $(L)/stopped.txt && [ -e $SB/lib/ws_lag_sampler.py ]'
+rm -rf $SB
+
+echo "L: a sampler process is still found -> not verified stopped, no restored.ok"
+setup; touch $SB/bad_samples $SB/pgrep_match; rc=$(inst)
+check "exit 1, no restored.ok" '[ "$rc" = 1 ] && [ ! -e $(L)/restored.ok ] && grep -q "not verified stopped" $(L)/stopped.txt'
 rm -rf $SB
 
 [ $fail = 0 ] && echo "ALL PASS" || { echo "FAILURES"; exit 1; }

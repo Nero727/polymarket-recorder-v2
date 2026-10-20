@@ -63,6 +63,13 @@ def box(tmp_path, monkeypatch):
     return b
 
 
+def take(s):
+    """One sample, committed as if written."""
+    rec, changed, commit, _ = s.sample()
+    commit()
+    return rec, changed
+
+
 def sampler(box, pids, clock=None):
     return W.Sampler(box.proc, box.cg, lambda u: pids[u], clock or (lambda: 0.0))
 
@@ -71,7 +78,7 @@ def test_sample_reads_sockets_counters_and_lifecycle(box):
     box.unit(655, 639, "recorder_v4", [(111, 0, 4096), (222, 16, 0)], tcp6={222})
     box.unit(75599, 1178, "recorder_v4_aux", [(333, 0, 2_000_000)])
     s = sampler(box, {"recorder_v4": 655, "recorder_v4_aux": 75599})
-    rec, changed = s.sample()
+    rec, changed = take(s)
     m = rec["u"]["recorder_v4"]
     assert changed and rec["err"] == []
     assert m["socks"] == [[111, 4096, 0, "01"], [222, 0, 16, "01"]]           # tcp and tcp6, [inode, rx, tx, st]
@@ -83,7 +90,7 @@ def test_sample_reads_sockets_counters_and_lifecycle(box):
     assert m["netns"] == "net:[4026531840]" and m["start"] == 639                # self-identifying samples
     assert rec["sys"] == {"cpu_some_us": 5000, "load1": 1.5}
     box.unit(75599, 1178, "recorder_v4_aux", [(444, 0, 5)])                    # 333 closed, 444 opened
-    rec, changed = s.sample()
+    rec, changed = take(s)
     assert not changed and rec["ev"] == [
         {"ev": "open", "unit": "recorder_v4_aux", "inode": 444, "local": "6801A8C0:9C40", "remote": "CD221268:01BB"},
         {"ev": "gone", "unit": "recorder_v4_aux", "inode": 333, "remote": "CD221268:01BB", "last_rx": 2_000_000,
@@ -94,7 +101,7 @@ def test_incomplete_observations_are_unknown_and_infer_nothing(box, monkeypatch)
     box.unit(655, 639, "recorder_v4", [(111, 0, 0), (222, 0, 0)])
     box.unit(75599, 1178, "recorder_v4_aux", [(333, 0, 0)])
     s = sampler(box, {"recorder_v4": 655, "recorder_v4_aux": 75599})
-    s.sample()
+    take(s)
     real = W._readlink
 
     def denied(p):
@@ -102,15 +109,15 @@ def test_incomplete_observations_are_unknown_and_infer_nothing(box, monkeypatch)
             raise PermissionError(p)
         return real(p)
     monkeypatch.setattr(W, "_readlink", denied)
-    rec, _ = s.sample()
+    rec, _ = take(s)
     assert rec["u"]["recorder_v4"]["socks"] is None and any("fd 10" in e for e in rec["err"])
     assert rec["ev"] == []                                                     # no gone event inferred
     monkeypatch.setattr(W, "_readlink", real)
     (box.proc / "75599" / "net" / "tcp6").unlink()                             # one family unreadable
-    rec, _ = s.sample()
+    rec, _ = take(s)
     assert rec["u"]["recorder_v4_aux"]["socks"] is None and rec["ev"] == []
     box.unit(75599, 1178, "recorder_v4_aux", [(333, 0, 0)])                    # readable again, unchanged
-    rec, _ = s.sample()
+    rec, _ = take(s)
     assert rec["ev"] == [] and rec["u"]["recorder_v4"]["socks"] == [[111, 0, 0, "01"], [222, 0, 0, "01"]]
 
 
@@ -120,22 +127,22 @@ def test_identity_scopes_the_lifecycle(box):                                   #
     pids = {"recorder_v4": 655, "recorder_v4_aux": 75599}
     t = {"v": 0.0}
     s = sampler(box, pids, lambda: t["v"])
-    s.sample()
+    take(s)
     box.unit(75600, 9000, "recorder_v4_aux", [(333, 0, 0)])                    # a new process reusing inode 333
     pids["recorder_v4_aux"] = 75600
     t["v"] = W.PID_REFRESH_S
-    rec, changed = s.sample()
+    rec, changed = take(s)
     assert changed and [e["ev"] for e in rec["ev"]] == ["checkpoint"] and rec["ev"][0]["unit"] == "recorder_v4_aux"
     pids["recorder_v4_aux"] = None                                             # the unit becomes unavailable
     t["v"] = 2 * W.PID_REFRESH_S
-    rec, changed = s.sample()
+    rec, changed = take(s)
     assert changed and rec["u"]["recorder_v4_aux"] is None and s.ids["recorder_v4_aux"] is None
     pids["recorder_v4_aux"] = 75600
     t["v"] = 3 * W.PID_REFRESH_S
-    rec, _ = s.sample()
+    rec, _ = take(s)
     assert [e["ev"] for e in rec["ev"]] == ["checkpoint"]                      # back: a checkpoint, not "open"
     box.proc.joinpath("655", "net", "tcp").write_text(HDR + row(0, "6801A8C0:9C41", "0672E636:01BB", 0, 0, 111))
-    rec, _ = s.sample()                                                        # same inode, another tuple
+    rec, _ = take(s)                                                        # same inode, another tuple
     assert [e["ev"] for e in rec["ev"]] == ["gone", "open"]
 
 
@@ -149,7 +156,7 @@ def test_failed_reads_are_null_never_zero(box):
         if u == "recorder_v4_aux":
             raise RuntimeError("systemctl")
         return 655
-    rec, _ = W.Sampler(box.proc, box.cg, pid_of, lambda: 0.0).sample()
+    rec, _ = take(W.Sampler(box.proc, box.cg, pid_of, lambda: 0.0))
     m = rec["u"]["recorder_v4"]
     assert m["cpu_some_us"] is None and m["socks"] is None and rec["u"]["recorder_v4_aux"] is None
     assert any("cpu.pressure" in e for e in rec["err"]) and any("MainPID" in e for e in rec["err"])
@@ -162,11 +169,11 @@ def test_identity_change_is_flagged(box):
     pids = {"recorder_v4": 655, "recorder_v4_aux": 75599}
     t = {"v": 0.0}
     s = sampler(box, pids, lambda: t["v"])
-    assert s.sample()[1] is True and s.sample()[1] is False
+    assert take(s)[1] is True and take(s)[1] is False
     box.unit(75600, 9000, "recorder_v4_aux", [])                               # an aux restart: a new process
     pids["recorder_v4_aux"] = 75600
     t["v"] = W.PID_REFRESH_S                                                   # the MainPID is re-read
-    assert s.sample()[1] is True and s.ids["recorder_v4_aux"]["start"] == 9000
+    assert take(s)[1] is True and s.ids["recorder_v4_aux"]["start"] == 9000
 
 
 class Clock:
@@ -221,7 +228,7 @@ def test_disk_guard_pauses_and_resumes(box, tmp_path):
     W.run(st, s, wall=c.wall, mono=c.mono, sleep=c.sleep, free=freef, max_lines=3)
     recs = lines(next(st.glob("wslag_*.jsonl")))
     assert [x["k"] for x in recs][:3] == ["pause", "resume", "h"]             # nothing else during the pause
-    assert recs[1]["paused_s"] >= W.GUARD_EVERY_S and recs[2]["reason"] == "resume"
+    assert recs[1]["paused_s"] >= W.GUARD_EVERY_S and recs[2]["reason"] == "start"     # no header was written before
     first = next(x for x in recs if x["k"] == "s")
     assert [e["ev"] for e in first["ev"]] == ["checkpoint", "checkpoint"]     # tuples again after the resume
 
@@ -277,3 +284,72 @@ def test_a_slow_sample_counts_missed_seconds(box, tmp_path):
     W.run(st, Slow(), wall=c.wall, mono=c.mono, sleep=c.sleep, free=lambda: 10 * 2**30, max_lines=4)
     s = [x for x in lines(next(st.glob("wslag_*.jsonl"))) if x["k"] == "s"]
     assert [x["missed"] for x in s] == [0, 0, 2, 0] and s[1]["dur_ms"] >= 3500
+
+
+def test_unverified_processes_give_unknown_and_commit_nothing(box, monkeypatch):     # #157r2 R2a
+    box.unit(655, 639, "recorder_v4", [(111, 0, 0)])
+    box.unit(75599, 1178, "recorder_v4_aux", [(333, 0, 0)])
+    pids = {"recorder_v4": 655, "recorder_v4_aux": 75599}
+    s = sampler(box, pids)
+    take(s)
+    (box.proc / "75599" / "cgroup").write_text("0::/user.slice/other.scope\n")   # the PID now belongs elsewhere
+    rec, _, commit, _ = s.sample()
+    a = rec["u"]["recorder_v4_aux"]
+    assert a["socks"] is None and "cgroup" in a["unverified"] and rec["ev"] == []
+    commit()
+    assert s.socks["recorder_v4_aux"] is not None and s.ids["recorder_v4_aux"]["pid"] == 75599   # kept
+    box.unit(75599, 1178, "recorder_v4_aux", [(333, 0, 0)])
+    real = W.identity
+    n = {"k": 0}
+
+    def flaky(proc, pid, errs):                                                # the start time changes in between
+        r = real(proc, pid, errs)
+        if pid == 655:
+            n["k"] += 1
+            r = {**r, "start": 639 + n["k"]}
+        return r
+    monkeypatch.setattr(W, "identity", flaky)
+    rec, _, _, _ = s.sample()
+    assert "changed" in rec["u"]["recorder_v4"]["unverified"] and rec["u"]["recorder_v4"]["socks"] is None
+    monkeypatch.setattr(W, "identity", real)
+    box.unit(700, 5000, "recorder_v4", [(999, 0, 0)])                          # a new process at the same PID key
+    pids["recorder_v4"] = 655                                                  # but MainPID still names 655 ...
+    s.pids["recorder_v4"] = 700                                                # ... while the cache says 700
+    rec, _, _, _ = s.sample()
+    assert "MainPID" in rec["u"]["recorder_v4"]["unverified"]
+
+
+def test_a_rejected_write_commits_nothing_and_checkpoints_again(box, tmp_path, monkeypatch):   # #157r2 R2b
+    box.unit(655, 639, "recorder_v4", [(111, 0, 0)])
+    box.unit(75599, 1178, "recorder_v4_aux", [])
+    st = tmp_path / "st"
+    st.mkdir()
+    c = Clock(1792400000.0)
+    s = W.Sampler(box.proc, box.cg, lambda u: {"recorder_v4": 655, "recorder_v4_aux": 75599}[u], c.mono)
+    calls = {"k": 0}
+    real_write = W.Writer.write
+
+    def write(self, rec, marker=False):
+        calls["k"] += 1
+        if rec.get("k") == "s" and calls["k"] in (4, 5):                         # the 2nd sample is rejected
+            return False
+        return real_write(self, rec, marker)
+    monkeypatch.setattr(W.Writer, "write", write)
+    box_state = {"done": False}
+    real_sample = s.sample
+
+    def sample():
+        r = real_sample()
+        if not box_state["done"] and calls["k"] >= 2:                         # 111 closes, 222 opens meanwhile
+            box_state["done"] = True
+            box.unit(655, 639, "recorder_v4", [(222, 0, 0)])
+        return r
+    s.sample = sample
+    W.run(st, s, wall=c.wall, mono=c.mono, sleep=c.sleep, free=lambda: 20 * 2**30, max_lines=3)
+    recs = lines(next(st.glob("wslag_*.jsonl")))
+    ks = [x["k"] for x in recs]
+    assert "pause" in ks and "resume" in ks
+    after = recs[ks.index("resume") + 1:]
+    assert after[0]["k"] == "h"                                                # a header again
+    first = next(x for x in after if x["k"] == "s")
+    assert any(e["ev"] == "checkpoint" and e["unit"] == "recorder_v4" for e in first["ev"])

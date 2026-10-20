@@ -17,7 +17,7 @@ umask 022
 I=/home/ubuntu/rv4_wslag_incoming; LIB=/usr/local/lib/rv4prod; L=/home/ubuntu/rv4prod_records/install_wslag
 SD=/var/lib/rv4_wslag; UNITF=/etc/systemd/system/rv4-wslag.service; U=rv4-wslag.service
 pin() { case $1 in
-  ws_lag_sampler.py) echo 7f8971f23beb0e1f21c4517bcbc5ad60049305bedc0294507ae69651eaa2c87a;;
+  ws_lag_sampler.py) echo 770a8a1f0a892d403d65b97c41ae400f17e5b4ffe4de77723e065002a17d1492;;
   rv4-wslag.service) echo a535baf01cb0de727f9f50e3ff5e4ffdd4e505d34831e5a8e9983062aa34d4d6;;
   esac; }
 
@@ -26,8 +26,9 @@ stopped() {                     # disable --now must succeed; then, within 30 s:
   sudo -n systemctl disable --now $U > $L/disable.out 2>&1 || { echo "disable --now failed" >> $L/stopped.txt; return 1; }
   for k in $(seq 1 15); do
     st=$(systemctl is-active $U 2>/dev/null); en=$(systemctl is-enabled $U 2>/dev/null)
-    if { [ "$st" = inactive ] || [ "$st" = failed ]; } && [ "$en" = disabled ] \
-        && ! pgrep -f "$LIB/ws_lag_sampler.py" > /dev/null; then
+    pgrep -f "$LIB/ws_lag_sampler.py" > /dev/null; pr=$?         # #157r2 R3: 1 = no match, 0 = a process, else error
+    if [ $pr -gt 1 ]; then echo "pgrep failed (exit $pr)" >> $L/stopped.txt; return 1; fi
+    if { [ "$st" = inactive ] || [ "$st" = failed ]; } && [ "$en" = disabled ] && [ $pr = 1 ]; then
       return 0
     fi
     sleep 2

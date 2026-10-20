@@ -755,3 +755,14 @@ closes rarely coincide (1 of 39), which is exactly the gap the union tape (H1) c
   guard window.
 - Tests: pytest 9 passed; the installer harness passed cases A-J (I: a failing disable; J: a stuck transitional
   state).  The sandbox probe on the box: no errors, both recorders' sockets, two checkpoints.
+**#157r2 REVISE (R2a, R2b, R3), changed for #157r3** (my "R1-R4 fixed" and "the exact bound" claims at #157r2 were
+overstated):
+- R2a: each unit's observation is bracketed by two identity reads.  It is accepted only if they agree, the process is
+  in /system.slice/<unit>.service, and -- on any identity differing from the last accepted one -- a fresh MainPID query
+  still names it.  Otherwise the unit's evidence is null with `unverified` and nothing is committed.
+- R2b: sample() is side-effect free and returns a commit.  run() commits only after the header and the sample were
+  accepted.  A rejected write starts an unknown interval (a pause marker), and the header and a full checkpoint stay
+  pending until written.
+- R3: pgrep's exit status is checked: 1 = no process, 0 = wait, anything else fails closed before anything is moved.
+- Tests: pytest 11 passed; the installer harness passed A-L (K: pgrep error; L: a sampler process still found).  The
+  sandbox probe on the box: no errors, both recorders verified, two checkpoints.

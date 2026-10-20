@@ -19,6 +19,13 @@ What it records (#157 R2):
   - incomplete observations (#157r1 R1): a failed fd listing or fd readlink (other than an fd closed meanwhile), or a
     failed tcp OR tcp6 table, makes that unit's socket list null (unknown) with an error entry; no lifecycle event is
     inferred from it and the last complete baseline is kept; every other failed read is null plus an error entry too.
+  - verified process identity (#157r2 R2a): each unit's observation is bracketed by two identity reads and accepted
+    only when they agree, the process is in the unit's own cgroup, and -- whenever the identity differs from the last
+    accepted one -- MainPID is queried again and still names it.  Otherwise the unit's evidence is null with the
+    reason (`unverified`) and nothing about it is committed;
+  - committed only when written (#157r2 R2b): sample() returns the record and a commit of the new identities and
+    lifecycle baselines; run() applies it only after the record was accepted by the writer.  A rejected write starts
+    an unknown interval like a pause: a header and a full checkpoint stay pending until written.
 Bounds (#157 R3, #157r1 R4): every record (samples, headers, checkpoints, pause/resume markers) goes through one
 writer with a byte budget: the free space on / and the directory's size are re-checked every GUARD_EVERY_S seconds and
 after every GUARD_BYTES written; below FREE_MIN_B free or above DIR_MAX_B in the directory, writing pauses.  Only the
@@ -56,7 +63,7 @@ GUARD_EVERY_S = 30.0
 GUARD_BYTES = 256 * 2**10
 RESERVE_B = 64 * 2**10
 KEEP_DAYS = 7
-FORMAT = 2
+FORMAT = 3
 _readlink = os.readlink                                               # indirection for the offline tests
 
 
@@ -158,66 +165,92 @@ class Sampler:
         self.proc, self.cg_root, self.pid_of, self.mono = proc, cg_root, pid_of, mono
         self.pids: dict = {}
         self.pid_t = -1e18
-        self.ids: dict = {u: None for u in UNITS}
-        self.socks: dict = {u: None for u in UNITS}                   # the last complete baseline, or None
+        self.ids: dict = {u: None for u in UNITS}                     # the last accepted (written) identities
+        self.socks: dict = {u: None for u in UNITS}                   # the last written complete baselines
         self.checkpoint: dict = {u: True for u in UNITS}
 
     def checkpoint_all(self) -> None:
-        """The next sample writes a checkpoint for every unit (start, resume, day file) instead of open/gone."""
+        """The next written sample carries a checkpoint for every unit (start, resume, day file, a rejected write)."""
         self.checkpoint = {u: True for u in UNITS}
 
+    def refresh(self, u: str, errs: list) -> Optional[int]:
+        try:
+            self.pids[u] = self.pid_of(u)
+        except Exception as e:  # noqa: BLE001
+            errs.append(f"{u} MainPID: {type(e).__name__}")
+            self.pids[u] = None
+        return self.pids[u]
+
+    def observe(self, u: str, pid: int, errs: list) -> tuple:
+        """(identity, inodes, table, counters, unverified reason or None), bracketed by two identity reads and checked
+        against the unit's cgroup (#157r2 R2a)."""
+        a = identity(self.proc, pid, errs)
+        if a["cgroup"] != f"/system.slice/{u}.service":
+            return a, None, None, None, f"not in the unit's cgroup ({a['cgroup']})"
+        inodes = socket_inodes(self.proc, pid, errs)
+        table = tcp_table(self.proc, pid, errs) if inodes is not None else None
+        counters = cg_counters(self.cg_root, a["cgroup"], errs)
+        b = identity(self.proc, pid, errs)
+        if a != b or None in (a["start"], a["netns"]):
+            return a, None, None, None, "the process changed or could not be identified during the observation"
+        return a, inodes, table, counters, None
+
     def sample(self) -> tuple:
-        """(sample record, identity changed?)"""
+        """(record, identity changed?, commit).  Nothing is changed here; commit() applies the new identities and
+        baselines and must be called only after the record was written (#157r2 R2b)."""
         errs, events = [], []
         if self.mono() - self.pid_t >= PID_REFRESH_S:
             for u in UNITS:
-                try:
-                    self.pids[u] = self.pid_of(u)
-                except Exception as e:  # noqa: BLE001
-                    errs.append(f"{u} MainPID: {type(e).__name__}")
-                    self.pids[u] = None
+                self.refresh(u, errs)
             self.pid_t = self.mono()
         units, changed = {}, False
+        new_ids, new_socks, new_cp = dict(self.ids), dict(self.socks), dict(self.checkpoint)
         for u in UNITS:
             pid = self.pids.get(u)
             if not pid:
                 if self.ids[u] is not None:
                     changed = True
-                self.ids[u], self.socks[u], self.checkpoint[u] = None, None, True   # R2: no stale state carried
+                new_ids[u], new_socks[u], new_cp[u] = None, None, True
                 units[u] = None
                 continue
-            ident = identity(self.proc, pid, errs)
+            ident, inodes, table, counters, why = self.observe(u, pid, errs)
+            old = self.ids[u]
             key = (ident["pid"], ident["start"], ident["netns"])
-            if self.ids[u] is None or (self.ids[u]["pid"], self.ids[u]["start"], self.ids[u]["netns"]) != key \
-                    or self.ids[u] != ident:
+            if why is None and (old is None or (old["pid"], old["start"], old["netns"]) != key):
+                if self.refresh(u, errs) != pid:                     # MainPID must still name this process
+                    why = "the unit's MainPID no longer names this process"
+            if why:
+                units[u] = {"pid": pid, "start": ident["start"], "netns": ident["netns"], "unverified": why,
+                            "socks": None, "cpu_some_us": None, "usage_us": None, "mem_b": None, "pgscan": None,
+                            "refault": None}
+                new_cp[u] = True                                      # a checkpoint once verified again
+                continue
+            if old != ident:
                 changed = True
-                if self.ids[u] is None or (self.ids[u]["pid"], self.ids[u]["start"], self.ids[u]["netns"]) != key:
-                    self.socks[u], self.checkpoint[u] = None, True    # a new process: a new lifecycle scope
-                self.ids[u] = ident
-            inodes = socket_inodes(self.proc, pid, errs)
-            table = tcp_table(self.proc, pid, errs) if inodes is not None else None
+                if old is None or (old["pid"], old["start"], old["netns"]) != key:
+                    new_socks[u], new_cp[u] = None, True              # a new process: a new lifecycle scope
+                new_ids[u] = ident
             socks = None
-            if inodes is not None and table is not None and None not in key:
+            if inodes is not None and table is not None:
                 cur = {i: table[i] for i in sorted(inodes) if i in table}     # unix/udp sockets are not in it
                 socks = [[i, r[4], r[3], r[2]] for i, r in cur.items()]
-                if self.checkpoint[u] or self.socks[u] is None:
+                base = new_socks[u]
+                if new_cp[u] or base is None:
                     events.append({"ev": "checkpoint", "unit": u, "socks": [[i, r[0], r[1]] for i, r in cur.items()]})
-                    self.checkpoint[u] = False
+                    new_cp[u] = False
                 else:
-                    old = self.socks[u]
                     for i, r in cur.items():
-                        if i not in old or old[i][:2] != r[:2]:
-                            if i in old:
-                                events.append({"ev": "gone", "unit": u, "inode": i, "remote": old[i][1],
-                                               "last_rx": old[i][4], "last_tx": old[i][3]})
+                        if i not in base or base[i][:2] != r[:2]:
+                            if i in base:
+                                events.append({"ev": "gone", "unit": u, "inode": i, "remote": base[i][1],
+                                               "last_rx": base[i][4], "last_tx": base[i][3]})
                             events.append({"ev": "open", "unit": u, "inode": i, "local": r[0], "remote": r[1]})
-                    for i, r in old.items():
+                    for i, r in base.items():
                         if i not in cur:
                             events.append({"ev": "gone", "unit": u, "inode": i, "remote": r[1], "last_rx": r[4],
                                            "last_tx": r[3]})
-                self.socks[u] = cur
-            units[u] = {"pid": pid, "start": ident["start"], "netns": ident["netns"], "socks": socks,
-                        **cg_counters(self.cg_root, ident["cgroup"], errs)}
+                new_socks[u] = cur
+            units[u] = {"pid": pid, "start": ident["start"], "netns": ident["netns"], "socks": socks, **counters}
         sysd = {"cpu_some_us": None, "load1": None}
         t = read_text(self.proc / "pressure" / "cpu", errs, "pressure/cpu")
         if t:
@@ -225,7 +258,10 @@ class Sampler:
         t = read_text(self.proc / "loadavg", errs, "loadavg")
         if t:
             sysd["load1"] = float(t.split()[0])
-        return {"k": "s", "u": units, "sys": sysd, "ev": events, "err": errs}, changed
+
+        def commit() -> None:
+            self.ids, self.socks, self.checkpoint = new_ids, new_socks, new_cp
+        return {"k": "s", "u": units, "sys": sysd, "ev": events, "err": errs}, changed, commit, new_ids
 
 
 def header(proc: Path, ids: dict, reason: str) -> dict:
@@ -294,6 +330,12 @@ def run(state_dir: Path = STATE_DIR, sampler: Optional[Sampler] = None, wall: Ca
     written, paused_since, reason, it = 0, None, "start", 0
     nxt = mono()
     missed = 0
+
+    def pause(t0: float, tw: float, why: str) -> None:
+        nonlocal paused_since
+        if paused_since is None:                                      # an unknown interval begins
+            paused_since = t0
+            w.write({"k": "pause", "t": tw, "reason": why}, marker=True)
     while (max_lines is None or written < max_lines) and (max_iter is None or it < max_iter):
         it += 1
         now = mono()
@@ -304,27 +346,30 @@ def run(state_dir: Path = STATE_DIR, sampler: Optional[Sampler] = None, wall: Ca
         d = time.strftime("%Y%m%d", time.gmtime(tw))
         if d != w.day:
             w.open_day(d)
-            if paused_since is None:
-                reason = reason or "day"
+            reason = reason or "day"                                  # a header + checkpoint in the new file
         if not w.guard():
-            if paused_since is None:                                  # pausing: an unknown interval begins
-                paused_since = t0
-                w.write({"k": "pause", "t": tw, "reason": "free space or directory bound"}, marker=True)
+            pause(t0, tw, "free space or directory bound")
         else:
             if paused_since is not None:
                 w.write({"k": "resume", "t": tw, "paused_s": round(t0 - paused_since, 1)}, marker=True)
-                paused_since, reason = None, "resume"
+                paused_since, reason = None, reason or "resume"
             if reason:
-                s.checkpoint_all()                                    # R2: tuples again after start/day/resume
+                s.checkpoint_all()                                    # tuples again after start/day/resume
             late_ms = round((t0 - nxt) * 1000, 1)
-            rec, changed = s.sample()
+            rec, changed, commit, ids = s.sample()
             dur_ms = round((mono() - t0) * 1000, 1)
+            ok = True
             if reason or changed:
-                w.write({**header(s.proc, s.ids, reason or "identity"), "t": tw, "m": time.monotonic_ns()})
-            if w.write({**rec, "t": round(tw, 3), "m": time.monotonic_ns(), "late_ms": late_ms, "dur_ms": dur_ms,
-                        "missed": missed}):
+                ok = w.write({**header(s.proc, ids, reason or "identity"), "t": tw, "m": time.monotonic_ns()})
+            ok = ok and w.write({**rec, "t": round(tw, 3), "m": time.monotonic_ns(), "late_ms": late_ms,
+                                 "dur_ms": dur_ms, "missed": missed})
+            if ok:
+                commit()                                              # only what was written becomes the baseline
                 written += 1
-            reason = None
+                reason = None
+            else:                                                     # #157r2 R2b: a rejected write is unknown
+                pause(t0, tw, "a write was rejected by the bound")
+                reason = reason or "resume"                           # header + full checkpoint stay pending
         nxt += PERIOD_S
         after = mono()
         missed = 0
@@ -335,7 +380,7 @@ def run(state_dir: Path = STATE_DIR, sampler: Optional[Sampler] = None, wall: Ca
 
 def main(argv: list) -> int:
     if argv == ["--once"]:
-        rec, _ = Sampler().sample()
+        rec = Sampler().sample()[0]
         print(json.dumps(rec))
         return 0 if not rec["err"] else 2
     if argv:
