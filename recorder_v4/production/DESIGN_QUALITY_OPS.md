@@ -664,3 +664,6 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
 - Consequence: G10 at the 500 MiB cap passes quiet hours only (2026101919 produced evidence at 21:32).  Busy hours stay
   without G10 evidence, so they do not qualify for book_m (recorded, not hidden).
 - Next: reduce G10's memory at code level (a design for review: profile book_verify on a busy hour first).
+- A14 addendum (2026-10-20 08:29 UTC): my #154 bundle said that the runner would retry 2026101915 by itself after the
+  install.  Its third attempt came before the 21:40 install, so the hour got a failed disposition.  It was re-run once
+  by hand with the approved procedure: the runner lock and scope, binding checks all OK, 4 windows contiguous.
