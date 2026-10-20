@@ -1,5 +1,5 @@
 """rv4_research.py -- the enforced research reader (DESIGN_RESEARCH_READY.md C1-C5, E3-E4; QMS #139r2): part 1 `book_m`
-(QMS #142r2), part 2 `trades_tape_main` (QMS #143r1).  The only supported read path for research datasets built from
+(QMS #142r2), part 2 `trades_tape_main` (QMS #143r1), part 3 `binance_trades` (H4; QMS #150r2).  The only supported read path for research datasets built from
 recorder v4.
 
 Roots: the label's evidence keys are "<root>:<relative path>"; the caller maps the roots seg, cov, raw and seals (and
@@ -7,9 +7,8 @@ chain for trades_tape_main) to its copies (on the box: the producer's own direct
 
 select(label_dir, roots, start_ts, end_ts, use="book_m", as_of=None) -> list of items, one per expected
 (window, session, leg), plus one per window with no item (not_captured, unknown or invalid):
-  - uses: book_m, trades_tape_main.  Refused: binance_trades (QMS #143 R1: no sound bound ties the receive interval to
-    the trade times the continuity evidence counts), trades_tape_backup (the backup stream's chunks are compacted by
-    stage 3 and its namespace has no labels), and every other use;
+  - uses: book_m, trades_tape_main, binance_trades (one item per window and session, leg None).  Refused:
+    trades_tape_backup (the union tape of H1 replaces it) and every other use;
   - every 15-minute window starting in [start_ts, end_ts) is enumerated from the calendar, independently of the
     producer (E4).  A window whose hour has no label is `unknown`; a window no session captured is `not_captured`;
   - the newest label version of the hour is authoritative.  If it is unreadable or fails validation (tool, rule,
@@ -47,6 +46,12 @@ events(item, roots, override=None), book_m: C2 blocks:
     book for it, or a price_change with a change for it).
 events(), trades_tape_main: every last_trade_price event of the leg's asset in an envelope of the market's feed with
   m in [m0, m1), as `data`, in envelope order.
+events(), binance_trades: every BTCUSDT trade event of S's spot chunks bound in the label (each verified against its
+  gz_sha256 before it is read; every line parsed) with m in [m0, m1), as `data`, in m order.  While reading, the reader
+  checks the label's ids itself: the ids are first..last without a gap, their count is the label's, the predecessor
+  first-1 was received at m < m0 and the successor last+1 at m >= m1; any mismatch raises IntegrityError.  Claim:
+  no trade id between the received predecessor and successor is missing from S's capture, and the tape is exactly the
+  ids S received in [m0, m1).  Not claimed: trade-time completeness or a delay bound.
 For every use: every pm chunk read is a chunk of the view, verified against the label's bound gz_sha256 before it is
 read; a mismatch, a missing chunk, a view without pm chunks, or (book_m) an anchoring snapshot that is not a book of the
 asset raises IntegrityError.  A non-eligible item raises NotEligible unless override=Override(reason) is given.
@@ -69,18 +74,16 @@ from pathlib import Path
 from typing import Iterator, Optional
 
 RULE = "r2"
-USES = ("book_m", "trades_tape_main")
-REFUSED = {"trades_tape_backup": "not supported: the backup stream's chunks are compacted by stage 3 and its namespace "
-                                 "has no labels",
-           "binance_trades": "not supported: no sound bound ties the receive interval [m0, m1) to the trade times the "
-                             "continuity evidence counts (QMS #143 R1)"}
+USES = ("book_m", "trades_tape_main", "binance_trades")
+REFUSED = {"trades_tape_backup": "not supported: the union tape of H1 (not built yet) replaces it"}
+LEGLESS = ("binance_trades",)
 WINDOW_S, PRE_S = 900, 120
 LABEL_RE = re.compile(r"^eligibility_(?P<hour>\d{10})_v(?P<k>[1-9]\d*)\.json$")
 SHA_RE = re.compile(r"[0-9a-f]{64}")
 STATE_OF_INPUT = {"invalid": "invalid", "missing": "unknown", "failed": "not_eligible", "passed": "eligible"}
 PRECEDENCE = ("invalid", "unknown", "stale", "not_eligible", "eligible")
 STATEMENTS = {"passed": ("checked_no_certain_misses_main", "not_checked"), "failed": ("checked_certain_misses_main",)}
-IRRELEVANT_ROOTS = {"book_m": ("chain",), "trades_tape_main": ()}
+IRRELEVANT_ROOTS = {"book_m": ("chain", "bw"), "trades_tape_main": ("bw",), "binance_trades": ("chain",)}
 
 
 class NotEligible(Exception):
@@ -207,6 +210,8 @@ def required(use: str, w: int) -> set:
     if use == "book_m":
         hs = {hour_of(w - PRE_S), hour_of(w + WINDOW_S - 1)}
         return {("segments_result", None)} | {("coverage_dev", h) for h in hs} | {("seal", h[:8]) for h in hs}
+    if use == "binance_trades":
+        return {("segments_gate", None), ("coverage_dev", hour), ("seal", hour[:8]), ("bin_windows", None)}
     return {("segments_gate", None), ("coverage_dev", hour), ("seal", hour[:8]), ("chain_check_main", None)}
 
 
@@ -242,6 +247,8 @@ def evaluate(win: dict, leg: Optional[str], use: str = "book_m") -> tuple:
             reasons.append({"input": "segments_file", "state": "absent from the label"})
         derived_from_passed = up.get("segments_result") == "passed" and up.get("segments_file") == "passed"
         part = "admitted"
+    elif use in LEGLESS:                                              # no derived per-leg part: the inputs decide
+        return worst(states), reasons
     else:
         chain = next((x for x in inputs if x.get("kind") == "chain_check_main"), None)
         if chain is not None and chain.get("state") in STATEMENTS \
@@ -301,7 +308,7 @@ def select(label_dir, roots: dict, start_ts: float, end_ts: float, use: str = "b
                           "reasons": [{"label": "the window is neither covered nor not_captured"}]})
             continue
         for win in wins:
-            for leg in ("UP", "DN"):
+            for leg in ((None,) if use in LEGLESS else ("UP", "DN")):
                 state, reasons = evaluate(win, leg, use)
                 if stale and PRECEDENCE.index("stale") < PRECEDENCE.index(state):
                     state = "stale"
@@ -378,10 +385,56 @@ def events(item: dict, roots: dict, override: Optional[Override] = None) -> Iter
         yield from book_events(item, win, raw_session)
         return
     m0, m1 = mapped(win)
+    if use == "binance_trades":
+        yield from binance_events(win, raw_session, m0, m1)
+        return
     asset = win[use]["legs"][item["leg"]]["asset"]
     for env, idx, ev in feed_events(win.get("view_chunks") or [], raw_session, f"PM:{win['slug']}", "pm_"):
         if m0 <= env["m"] < m1 and str(ev.get("event_type")) == "last_trade_price" and str(ev.get("asset_id")) == asset:
             yield {"kind": "data", "o": env["o"], "i": idx, "t": env["t"], "m": env["m"], "event": ev}
+
+
+def binance_events(win: dict, raw_session: Path, m0: int, m1: int) -> Iterator[dict]:
+    """The BTCUSDT trades S received in [m0, m1), from the label's bound spot chunks, checked against the label's ids."""
+    ids = (win.get("binance_trades") or {}).get("ids")
+    if not isinstance(ids, dict) or not ids.get("chunks") or (ids.get("m0"), ids.get("m1")) != (m0, m1):
+        raise IntegrityError("the label has no binance_trades ids for this window's mapping")
+    out, span = [], {}
+    for c in sorted(ids["chunks"], key=lambda c: str(c.get("file"))):
+        p = raw_session / str(c.get("file"))
+        try:
+            data = p.read_bytes()
+        except OSError:
+            raise IntegrityError(f"chunk {c.get('file')} is missing")
+        if hashlib.sha256(data).hexdigest() != c.get("gz_sha256"):
+            raise IntegrityError(f"chunk {c.get('file')} does not match the label's bound gz_sha256")
+        with gzip.open(io.BytesIO(data), "rt", encoding="utf-8") as fh:
+            for line in fh:
+                try:
+                    env = json.loads(line)
+                except ValueError:
+                    raise IntegrityError(f"an unparseable line in {c.get('file')}")
+                if not isinstance(env, dict) or env.get("f") != "BIN_TRADE" or env.get("k") != "msg":
+                    continue
+                if type(env.get("m")) is not int:
+                    raise IntegrityError(f"a BIN_TRADE envelope without an exact m in {c.get('file')}")
+                ev = json.loads(env["p"])
+                if not (isinstance(ev, dict) and ev.get("e") == "trade" and ev.get("s") == "BTCUSDT"
+                        and type(ev.get("t")) is int and type(ev.get("T")) is int):
+                    if m0 <= env["m"] < m1:
+                        raise IntegrityError(f"a malformed BIN_TRADE message in W at m {env['m']}")
+                    continue
+                lo, hi = span.get(ev["t"], (env["m"], env["m"]))
+                span[ev["t"]] = (min(lo, env["m"]), max(hi, env["m"]))
+                if m0 <= env["m"] < m1:
+                    out.append((env["m"], env["o"], env["t"], ev))
+    got = sorted({x[3]["t"] for x in out})                           # (m, o, wall t, event): the event's trade id
+    pred, succ = span.get((ids.get("first") or 0) - 1), span.get((ids.get("last") or 0) + 1)
+    if not got or (got[0], got[-1], len(out)) != (ids.get("first"), ids.get("last"), ids.get("count")) \
+            or len(got) != got[-1] - got[0] + 1 or pred is None or pred[0] >= m0 or succ is None or succ[1] < m1:
+        raise IntegrityError("the chunks do not reproduce the label's contiguous ids and edge witnesses")
+    for m, o, t, ev in sorted(out, key=lambda x: (x[0], x[1])):
+        yield {"kind": "data", "o": o, "t": t, "m": m, "event": ev}
 
 
 def book_events(item: dict, win: dict, raw_session: Path) -> Iterator[dict]:
@@ -427,6 +480,11 @@ def details(it: dict) -> dict:
     win, use = it["_win"], it["use"]
     if use == "book_m":
         return {"admitted_segments": (win["legs"][it["leg"]].get("admitted") or {}).get("segments")}
+    if use == "binance_trades":
+        return {"ids": {k: v for k, v in (win[use].get("ids") or {}).items() if k != "chunks"},
+                "claim": "no trade id between the received predecessor and successor is missing from S's capture; "
+                         "the tape is exactly the ids S received in [m0, m1); not trade-time completeness, no delay "
+                         "bound", "mapped": win.get("mapped")}
     chain = next((x for x in win[use]["inputs"] if x.get("kind") == "chain_check_main"), {})
     return {"statement": it.get("statement"), "statement_scope": chain.get("scope"),
             "epochs": win[use]["legs"][it["leg"]].get("epochs"), "mapped": win.get("mapped")}

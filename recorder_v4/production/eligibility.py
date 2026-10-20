@@ -1,5 +1,6 @@
 """eligibility.py -- research labels (DESIGN_RESEARCH_READY.md C1-C5, E1-E3; QMS #139r2): part 1 `book_m` (QMS #142r2),
-part 2 `trades_tape_main` (QMS #143r1).
+part 2 `trades_tape_main` (QMS #143r1), part 3 `binance_trades` (DESIGN_RESEARCH_READY.md H4; QMS #150r1/#150r2,
+evidence by bin_windows.py, QMS #153r1/#154r1).
 
 One label per UTC hour H (labels/eligibility_<H>_v<k>.json, written once; a later version names the sha256 of the one
 it supersedes).  It covers every window starting in H, for every main (dev) session with chunks in H (found in the raw
@@ -48,9 +49,20 @@ receive-time tape in D_m; venue timestamps are carried, never used.  Inputs:
                    of [m0, m1) and no loss bracket lies in it (segments.py: unknown = no epoch open, or a loss onset
                    bracket).  This is recorded epoch coverage, not trade completeness.  Book validity (excluded,
                    quarantined) does not matter here.
-Not built: `binance_trades` (QMS #143 R1: the continuity evidence is counted by trade time T, and no sound bound ties
-the receive interval [m0, m1) to T; the use stays refused until one is designed), and trades_tape(backup) (the backup
-stream's chunks are compacted by stage 3 and its namespace has no labels).
+`binance_trades` (part 3, H4): S's BTCUSDT trade events received in [m0, m1) -- a receive-time tape in D_m; trade time
+T is carried, never used (this supersedes #143's trade-time containment for this receive-time use only).  Inputs:
+  segments_gate    as for trades_tape_main (the validated clock mapping);
+  coverage_dev     S status ok in H;
+  seal             the day seal of H, as above;
+  bin_windows      bin_windows_<S>_<H>.json of bin_windows.py, bound to S, H and the CURRENT segments result's sha256
+                   (another sha256: stale evidence, `invalid`), every chunk of its binding verified, and its window
+                   entry: `contiguous` passes (the ids received in [m0, m1) are contiguous, the predecessor first-1 was
+                   received at m < m0 and the successor last+1 at m >= m1, no conflicting duplicate, at least one
+                   trade); `not_eligible` fails with its reason; `unknown` is missing; `invalid` is invalid.  Without an
+                   evidence file, a runner disposition (.absent.json / .failed.json) or nothing is `missing`; an evidence
+                   file always takes precedence over a disposition.
+No per-leg part: the tape is the symbol's, not a token's.  The record keeps the window's ids (first, last, count) for the
+reader's own check.  Not built: trades_tape(backup) -- the union tape of H1 replaces it.
 Evidence generation G: every evidence path consulted, with sha256, size and mtime (None when absent), and the Drive
 seal md5 values used.
 
@@ -73,8 +85,8 @@ from pathlib import Path
 from typing import Optional
 
 RULE = "r2"
-LABEL_FORMAT = 2
-USES = ["book_m", "trades_tape_main"]
+LABEL_FORMAT = 3
+USES = ["book_m", "trades_tape_main", "binance_trades"]
 SINCE = "2026101600"                      # the first labelled hour (hourly validation started 20261016)
 DEADLINE_S = 22 * 3600                    # after the end of H (20 h validation window + sweep)
 MAX_BUILDS = 12
@@ -110,12 +122,14 @@ class Store:
     """The evidence directories, with a record of every file consulted (the evidence generation G).  Files are named
     by root and relative path ("seg:session_x/segments_x_H.json"), so a reader elsewhere maps the roots to its copies."""
 
-    def __init__(self, seg: Path, cov: Path, raw: Path, seals: Path, drive_md5, chain: Path) -> None:
+    def __init__(self, seg: Path, cov: Path, raw: Path, seals: Path, drive_md5, chain: Path,
+                 bw: Optional[Path] = None) -> None:
         """drive_md5: the Drive seal listing {name: md5}, None (unavailable), or a callable that lists it on first
-        use (one Drive call per run, and only when a label is built)."""
+        use (one Drive call per run, and only when a label is built).  bw: the bin_windows evidence directory."""
         self.seg, self.cov, self.raw, self.seals, self.chain = seg, cov, raw, seals, chain
+        self.bw = bw if bw is not None else seg.parent / "bin_windows"
         self._drive, self._drive_loaded = drive_md5, not callable(drive_md5)
-        self.roots = {"seg": seg, "cov": cov, "raw": raw, "seals": seals, "chain": chain}
+        self.roots = {"seg": seg, "cov": cov, "raw": raw, "seals": seals, "chain": chain, "bw": self.bw}
         self.g: dict = {}
         self.snaps: dict = {}
         self.sess: dict = {}
@@ -314,10 +328,49 @@ def chain_record(st: Store, w: int, assets: dict) -> dict:
     return rec
 
 
+BW_STATES = {"contiguous": "passed", "not_eligible": "failed", "unknown": "missing", "invalid": "invalid"}
+
+
+def bin_record(st: Store, sid: str, hour: str, w: int, seg_sha: Optional[str]) -> tuple:
+    """(bin_windows input record, the window's ids for the reader or None) -- part 3, H4."""
+    p = st.bw / f"bin_windows_{sid}_{hour}.json"
+    state, doc, h = st.load(p)
+    rec = {"kind": "bin_windows", "file": st.rel(p), "sha256": h, "state": state, "detail": None}
+    if state == "missing":
+        disp = [d for d in ("absent", "failed") if st.see(st.bw / f"bin_windows_{sid}_{hour}.{d}.json") is not None]
+        rec["detail"] = f"no evidence file; runner disposition: {disp[0]}" if disp else "no evidence file yet"
+        return rec, None
+    if state != "passed":
+        rec["detail"] = "the evidence file is unreadable"
+        return rec, None
+    b = (doc or {}).get("binding") if isinstance(doc, dict) else None
+    if not isinstance(b, dict) or doc.get("tool") != "bin_windows.py" or b.get("session") != sid or b.get("hour") != hour:
+        rec.update(state="invalid", detail="not bound to this session and hour")
+        return rec, None
+    if seg_sha is None or (b.get("segments_result") or {}).get("sha256") != seg_sha:
+        rec.update(state="invalid", detail="bound to another segments result (stale evidence)")
+        return rec, None
+    chunks = b.get("chunks")
+    if not isinstance(chunks, list) or not chunks or not all(isinstance(c, dict) and c.get("verified") is True
+                                                             for c in chunks):
+        rec.update(state="invalid", detail="its binding lists a chunk that was not verified")
+        return rec, None
+    entry = next((x for x in doc.get("windows") or [] if isinstance(x, dict) and x.get("window_ts") == w), None)
+    if entry is None or entry.get("status") not in BW_STATES:
+        rec.update(state="invalid", detail="the window is not in the evidence file")
+        return rec, None
+    rec.update(state=BW_STATES[entry["status"]], detail=None if entry["status"] == "contiguous" else
+               {"status": entry["status"], "reason": entry.get("reason")})
+    ids = {k: entry.get(k) for k in ("m0", "m1", "first", "last", "count", "unique", "predecessor", "successor")}
+    ids["chunks"] = [{"file": c.get("file"), "gz_sha256": c.get("gz_sha256")} for c in chunks]
+    return rec, ids
+
+
 def window_record(st: Store, sid: str, hour: str, w: int) -> dict:
     inputs, legs = [], {}
     rp = st.seg / f"session_{sid}" / f"segments_{sid}_{hour}.json"
     state, res, h = st.load(rp)
+    res_sha = h if state == "passed" else None                         # the result's own sha256 (h is reused below)
     rec = {"kind": "segments_result", "file": st.rel(rp), "sha256": h, "state": state, "detail": None}
     gate = {"kind": "segments_gate", "file": st.rel(rp), "sha256": h, "state": state, "detail": None}
     win = None
@@ -404,11 +457,13 @@ def window_record(st: Store, sid: str, hour: str, w: int) -> dict:
         legs[name] = {"asset": asset, "admitted_ns_by_segments_py": lg.get("admitted_ns"),
                       "admitted": {"state": a_state, "segments": segs}}
     chain = chain_record(st, w, assets)
+    brec, bids = bin_record(st, sid, hour, w, res_sha)
     return {"window_ts": w, "session": sid, "slug": (win or {}).get("slug"), "cid": (win or {}).get("cid"),
             "mapped": (win or {}).get("mapped"), "view_chunks": (res or {}).get("inputs") if win is not None else None,
             "inputs": inputs, "legs": legs,
             "trades_tape_main": {"inputs": [dict(gate), dict(cov[hour]), dict(seals[hour[:8]]), chain],
-                                 "statement": chain["statement"], "legs": tlegs}}
+                                 "statement": chain["statement"], "legs": tlegs},
+            "binance_trades": {"inputs": [dict(gate), dict(cov[hour]), dict(seals[hour[:8]]), brec], "ids": bids}}
 
 
 def build(st: Store, hour: str, prev: Optional[tuple], now: float) -> dict:

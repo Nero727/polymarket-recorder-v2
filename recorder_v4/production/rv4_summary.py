@@ -115,9 +115,12 @@ if __name__ == "__main__":
     ap.add_argument("label_dir")
     for k in ("seg", "cov", "raw", "seals", "chain"):
         ap.add_argument(f"--{k}", required=True)
+    ap.add_argument("--bw", help="the bin_windows evidence directory (default: SEG's parent / bin_windows)")
     a = ap.parse_args()
     try:
-        for d in run(Path(a.label_dir), {k: getattr(a, k) for k in ("seg", "cov", "raw", "seals", "chain")}):
+        roots = {k: getattr(a, k) for k in ("seg", "cov", "raw", "seals", "chain")}
+        roots["bw"] = a.bw or str(Path(a.seg).parent / "bin_windows")    # the producer's layout (eligibility.py)
+        for d in run(Path(a.label_dir), roots):
             print(f"summary {d}: written", flush=True)
     except Exception as e:  # noqa: BLE001
         print(f"rv4_summary: ERROR {type(e).__name__}: {e}")

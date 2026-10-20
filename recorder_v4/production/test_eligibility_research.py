@@ -1,5 +1,5 @@
-"""Tests of eligibility.py and rv4_research.py: part 1 book_m, part 2 trades_tape_main (DESIGN_RESEARCH_READY.md
-C1-C5, E1-E4; QMS #139r2, #142, #143r1).
+"""Tests of eligibility.py and rv4_research.py: part 1 book_m, part 2 trades_tape_main, part 3 binance_trades
+(DESIGN_RESEARCH_READY.md C1-C5, E1-E4, H4; QMS #139r2, #142, #143r1, #150r2).
 
 A fixture session with three hours of pm and spot chunks for one market, its validation result and segments file,
 coverage files, the day seal, a Drive md5 listing and a chain-check report.
@@ -50,10 +50,14 @@ ENVS = [  # (o, t offset from W, payload); the trades never touch a book, so the
     (8, 60, ev_pc(UP)), (9, 70, ev_book(UP)), (10, 80, ev_pc(UP)), (11, 90, ev_ltp(DN)),
     (12, 100, [ev_pc(UP, DN), ev_ltp(DN)]), (13, 1000, ev_ltp(UP)),
 ]
-SPOT = [  # (o, t offset from W, feed, payload)
-    (100, -5, "BIN_TRADE", {"e": "trade", "t": 1}), (101, 5, "BIN_TRADE", {"e": "trade", "t": 2}),
-    (102, 10, "BIN", {"e": "bookTicker"}), (103, 899, "BIN_TRADE", {"e": "trade", "t": 3}),
-    (104, 900, "BIN_TRADE", {"e": "trade", "t": 4}),
+def trade(i, dt):
+    return {"e": "trade", "s": "BTCUSDT", "t": i, "T": int((W + dt) * 1000) - 120, "p": "1", "q": "1"}
+
+
+SPOT = [  # (o, t offset from W, feed, payload): ids 2..3 inside W, 1 before it, 4 after it
+    (100, -5, "BIN_TRADE", trade(1, -5)), (101, 5, "BIN_TRADE", trade(2, 5)),
+    (102, 10, "BIN", {"e": "bookTicker"}), (103, 899, "BIN_TRADE", trade(3, 899)),
+    (104, 900, "BIN_TRADE", trade(4, 900)),
 ]
 SEGS = [
     {"asset": UP, "start": (1, 0), "end": (5, 0), "end_reason": "rebase"},
@@ -68,8 +72,8 @@ def tof(o):
 
 
 def world(tmp, quarantined_up=(), cov_status="ok", seal_status="complete", qualified=True, reasons=(), unknown_up=0,
-          chain=("NO_CERTAIN_MISS", 0), tokens=None):
-    roots = {k: tmp / k for k in ("seg", "cov", "raw", "seals", "chain")}
+          chain=("NO_CERTAIN_MISS", 0), tokens=None, bw="contiguous"):
+    roots = {k: tmp / k for k in ("seg", "cov", "raw", "seals", "chain", "bw")}
     for p in roots.values():
         p.mkdir(parents=True, exist_ok=True)
     sd = roots["raw"] / f"session_{SID}"
@@ -106,9 +110,19 @@ def world(tmp, quarantined_up=(), cov_status="ok", seal_status="complete", quali
                       {"leg": "DN", "asset": DN, "quarantined_epochs": [], "admitted_ns": 1,
                        "mapped_elapsed_ns": span, "unknown_ns": 0, "unknown_s_by_reason": {}}]}]
     wins += [{"window_ts": W + k * 900, "status": "unvalidated", "reason": "not inside the view"} for k in (1, 2, 3)]
-    (ss / f"segments_{SID}_{H}.json").write_text(json.dumps({
+    rp = ss / f"segments_{SID}_{H}.json"
+    rp.write_text(json.dumps({
         "session": SID, "hour": H, "inputs": chunks, "windows": wins,
         "segments_file": {"file": sf.name, "sha256": hashlib.sha256(sf.read_bytes()).hexdigest()}}))
+    if bw:                                                    # bin_windows.py's evidence (H4)
+        spot = [dict(c, verified=True) for c in chunks if c["file"].startswith("spot_")]
+        entry = {"window_ts": W, "status": bw, "reason": None if bw == "contiguous" else "gap", "m0": m(W),
+                 "m1": m(W + 900), "first": 2, "last": 3, "count": 2, "unique": 2,
+                 "predecessor": {"id": 1, "m": m(W - 5)}, "successor": {"id": 4, "m": m(W + 900)}}
+        (roots["bw"] / f"bin_windows_{SID}_{H}.json").write_text(json.dumps({
+            "tool": "bin_windows.py", "binding": {"session": SID, "hour": H, "segments_result": {
+                "file": rp.name, "sha256": hashlib.sha256(rp.read_bytes()).hexdigest()}, "chunks": spot},
+            "windows": [entry] + [{"window_ts": W + k * 900, "status": "unknown"} for k in (1, 2, 3)]}))
     for hh in (E.hname(H0 - 3600), H):
         (roots["cov"] / f"coverage_dev_{hh}.json").write_text(json.dumps({"sessions": {f"session_{SID}": {
             "status": cov_status, "problems": []}}}))
@@ -124,7 +138,7 @@ def world(tmp, quarantined_up=(), cov_status="ok", seal_status="complete", quali
 
 
 def store(roots, drive):
-    return E.Store(roots["seg"], roots["cov"], roots["raw"], roots["seals"], drive, roots["chain"])
+    return E.Store(roots["seg"], roots["cov"], roots["raw"], roots["seals"], drive, roots["chain"], roots["bw"])
 
 
 @pytest.fixture(autouse=True)
@@ -494,11 +508,67 @@ def test_an_older_format_label_is_superseded_and_reads_unknown_meanwhile(tmp_pat
 
 
 def test_unsupported_uses_are_refused(tmp_path):
-    with pytest.raises(ValueError, match="compacted"):
+    with pytest.raises(ValueError, match="union tape"):
         R.select(tmp_path, {}, W, W + 900, use="trades_tape_backup")
-    with pytest.raises(ValueError, match="R1"):
-        R.select(tmp_path, {}, W, W + 900, use="binance_trades")              # QMS #143 R1
     for use in ("book_utc", "trades_tape", "binance_trades_tau"):
         with pytest.raises(ValueError):
             R.select(tmp_path, {}, W, W + 900, use=use)
 
+
+
+# ---------------------------------------------------------------- part 3: binance_trades (H4)
+def bt_item(tmp, roots):
+    return next(x for x in R.select(tmp / "labels", roots, W, W + 3600, use="binance_trades")
+                if x["window_ts"] == W and x["session"] == SID)
+
+
+def test_binance_label_inputs_and_the_reader(tmp_path):
+    roots, drive = world(tmp_path)
+    produce(tmp_path, roots, drive)
+    rec = next(x for x in label(tmp_path)["windows"] if x["window_ts"] == W)["binance_trades"]
+    kinds = {x["kind"]: x["state"] for x in rec["inputs"]}
+    assert kinds == {"segments_gate": "passed", "coverage_dev": "passed", "seal": "passed", "bin_windows": "passed"}
+    assert (rec["ids"]["first"], rec["ids"]["last"], rec["ids"]["count"]) == (2, 3, 2)
+    it = bt_item(tmp_path, roots)
+    assert it["state"] == "eligible" and it["leg"] is None
+    evs = list(R.events(it, roots))
+    assert [e["event"]["t"] for e in evs] == [2, 3] and all(e["kind"] == "data" for e in evs)
+    others = [x for x in R.select(tmp_path / "labels", roots, W, W + 3600, use="binance_trades") if x["window_ts"] != W]
+    assert {x["state"] for x in others} <= {"not_eligible", "unknown"}
+
+
+def test_binance_evidence_states(tmp_path):
+    roots, drive = world(tmp_path / "a", bw="not_eligible")
+    produce(tmp_path / "a", roots, drive)
+    assert bt_item(tmp_path / "a", roots)["state"] == "not_eligible"
+    roots, drive = world(tmp_path / "b", bw=None)                           # no evidence, a disposition
+    (roots["bw"] / f"bin_windows_{SID}_{H}.absent.json").write_text("{}")
+    produce(tmp_path / "b", roots, drive)
+    rec = next(x for x in label(tmp_path / "b")["windows"] if x["window_ts"] == W)["binance_trades"]
+    b = next(x for x in rec["inputs"] if x["kind"] == "bin_windows")
+    assert b["state"] == "missing" and "absent" in b["detail"]
+    assert bt_item(tmp_path / "b", roots)["state"] == "unknown"
+
+
+def test_binance_evidence_bound_to_another_result_is_invalid(tmp_path):
+    roots, drive = world(tmp_path)
+    p = roots["bw"] / f"bin_windows_{SID}_{H}.json"
+    doc = json.loads(p.read_text())
+    doc["binding"]["segments_result"]["sha256"] = "0" * 64                 # computed on another segments result
+    p.write_text(json.dumps(doc))
+    produce(tmp_path, roots, drive)
+    assert bt_item(tmp_path, roots)["state"] == "invalid"
+
+
+def test_the_binance_reader_checks_the_chunks_and_ids(tmp_path):
+    roots, drive = world(tmp_path)
+    produce(tmp_path, roots, drive)
+    it = bt_item(tmp_path, roots)
+    it["_win"]["binance_trades"]["ids"]["count"] = 3                         # the label and the chunks disagree
+    with pytest.raises(R.IntegrityError):
+        list(R.events(it, roots))
+    it = bt_item(tmp_path, roots)
+    f = roots["raw"] / f"session_{SID}" / f"spot_{SID}_{H}_001.jsonl.gz"
+    f.write_bytes(f.read_bytes() + b"x")                                     # a tampered chunk
+    with pytest.raises(R.IntegrityError):
+        list(R.events(it, roots))
