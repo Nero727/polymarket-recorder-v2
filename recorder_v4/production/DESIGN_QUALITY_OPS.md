@@ -1237,3 +1237,29 @@ stages, against the table above.
   verified); F a rerun refuses; G an inactive unit.  ALL PASS; the scratch units are removed.
 **Questions:** Q1 is the weight change safe for the recorders (no restart; nothing reserved)?  Q2 is the script
 correct, the rollback included?  Q3 is 1000 right, or should the stage scopes get a lower weight instead?
+
+## A22. Disk margin in the evening (2026-10-20; an operational note, no code change)
+**What happened.**
+- At 20:38 free space was 7.6 GB and falling.  The sampler paused itself three times at its 7 GiB floor (pause/resume
+  markers: 30 s at 20:09, 185 s at 20:20, 276 s at 20:29).
+- The thresholds below it:
+  - aux_mem_watch skips a planned aux restart below 6.5 GB (the aux was at 163 MiB of its 170 MiB restart point);
+  - rv4prod-watch stops the aux below 6.0 GB, and recovery is off, so it stays stopped until started by hand;
+  - the main recorder's floor is 1.5 GB.
+- With the operator's yes, the nightly sync_rv4raw.sh ran early (20:51:35-21:08:08), under its own rules: it md5-checks
+  everything (dev 1100 files, second 570, none missing or different) and deletes only pairs older than RETAIN_MIN
+  whose day seal is on Drive.  It deleted 606 files (3458 MB), and free space went to 10.78 GB.
+**My error.**  I first projected "6 GB by about 21:55" from a 2-minute du/df sample (about 1.26 GB/h).  The open chunk
+files (.part) are plain JSONL and are compressed only at rotation: a pm .part of 102 MB becomes a gz of about 26 MB.
+So the sample overstated the net rate by about 2-3x.
+**The real rates** (gz bytes per hour of data, from the files on the box):
+- dev (main): 105-200 MB/h, the same on 10-19 and 10-20;
+- second (aux backup pmb): about the same, until stage 3 compacts it about 29 h after the hour (10-19's is nearly
+  gone);
+- the legacy v4 log (raw_v4/recorder_<sid>_<day>.jsonl): uncompressed all day, 2.37 GB by 21:00; compressed at
+  midnight (10-19's is 165 MB);
+- net: about 0.3-0.5 GB/h in busy hours.  The day's average is 13 GB free after the 00:55 cleanup down to 7.4 GB at
+  20:55, about 0.28 GB/h.
+- The evening low point would probably have reached the aux guard around midnight.
+**Follow-up (a design for Astra, after the 1013 analysis).**  The largest daytime consumer that can be removed is the
+legacy v4 log: compress it hourly, or retire it if the task-7 sync no longer needs it.
