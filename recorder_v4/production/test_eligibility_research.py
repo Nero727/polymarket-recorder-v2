@@ -608,3 +608,14 @@ def test_the_binance_reader_rejects_conflicting_duplicates_and_keeps_identical_o
     produce(tmp_path / "b", roots, drive)
     evs = list(R.events(bt_item(tmp_path / "b", roots), roots))
     assert [e["event"]["t"] for e in evs] == [2, 2, 3]
+
+
+def test_write_once_streams_the_same_bytes_as_dumps(tmp_path):                       # QMS #161
+    roots, drive = world(tmp_path)
+    assert produce(tmp_path, roots, drive) == [(H, "v1")]
+    doc = label(tmp_path)
+    doc["extra"] = {"path": tmp_path / "x", "text": "\u00e9\u2013 non-ASCII", "big": 2 ** 70, "f": 0.1, "n": None}
+    q = tmp_path / "again" / "x.json"
+    E.write_once(q, doc)
+    text = q.read_bytes().replace(os.linesep.encode(), b"\n")          # as write_text did: os.linesep on disk
+    assert text == json.dumps(doc, indent=1, default=str).encode("ascii") and len(doc["windows"]) == 4

@@ -517,10 +517,13 @@ def changed(st: "Store", stats: dict) -> bool:
 
 
 def write_once(p: Path, doc: dict) -> None:
+    """The label's text is streamed (json.dump: the same encoder, arguments and bytes as json.dumps) -- with indent,
+    json.dumps joins a list of every small chunk, several times the label's size in memory (QMS #161)."""
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(f".{p.name}.tmp{os.getpid()}")
-    tmp.write_text(json.dumps(doc, indent=1, default=str))
-    with open(tmp, "r+b") as fh:
+    with open(tmp, "w") as fh:
+        json.dump(doc, fh, indent=1, default=str)
+        fh.flush()
         os.fsync(fh.fileno())
     os.link(tmp, p)
     tmp.unlink()
@@ -568,6 +571,7 @@ def run(label_dir: Path, st: Store, now: Optional[float] = None, max_builds: int
                 prev_digest, prev_uses = digest(pdoc["evidence_generation"]), pdoc.get("uses_supported")
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 prev_digest = None                                    # an invalid newest version: supersede it
+            pdoc = None                    # only its digest and uses are kept: never alive during the build (#161)
             try:
                 stats = json.loads((cache / f"{hour}.json").read_text())
             except (OSError, ValueError):
@@ -589,6 +593,7 @@ def run(label_dir: Path, st: Store, now: Optional[float] = None, max_builds: int
         tmp = cache / f".{hour}.json.tmp{os.getpid()}"
         tmp.write_text(json.dumps(doc["evidence_generation"]))
         os.replace(tmp, cache / f"{hour}.json")
+        doc = None                         # the next hour's build never holds this one (#161)
     return out
 
 

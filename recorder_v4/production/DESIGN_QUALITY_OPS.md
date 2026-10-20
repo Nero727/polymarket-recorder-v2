@@ -817,3 +817,50 @@ overstated):
 - Adopt only if the busy hour completes inside 500 MiB.  If it does not, the next allocation site is profiled
   (BookReplay and the _ConnReplay structures) and a further design follows; nothing else changes meanwhile.
 **Questions:** Q1 is the equivalence argument sound?  Q2 (a) or (b)?  Q3 is the validation sufficient?
+
+## A19. Label build memory (QMS #161): the label runner killed every 10 minutes since 2026-10-20 13:51 UTC
+**Facts.**
+- eligibility_run.sh runs eligibility.py in a 200M scope with no swap.  Since 13:51 every run has been killed by the
+  memory cgroup (anon-rss about 203 MB).  The last labels written were the format-3 v2 labels of 2026101717..19, at
+  13:50 (the #158 rebuild).
+- The run stops at 2026101720, the first hour after the data volume doubled (10-18 20:00).  Its v1 label is
+  19,015,500 B with 39,372 admitted segments; the legs' segment lists are 89% of the bytes.
+- Every later hour waits behind it, because the run is one process and goes deadline-first.  At 15:20:
+  - 2026101600..2026101719 (44 hours) are at format 3;
+  - 2026101720..2026101914 (43 hours) are still format 2 v1;
+  - 2026101915 and 2026101916 are past their deadline and have no label.
+- The evidence is intact.  A build finds the sessions from the raw listing OR the day seal, so a raw deletion does not
+  change a later label.
+**Cause, measured on the box (2026101720).**
+- The build alone peaks at 174 MiB (a 600M probe scope).  The parts: about 39k segment dicts, then
+  json.dumps(indent=1), which with an indent uses the pure-Python encoder and joins a list of every small chunk, then
+  the 18 MB string.
+- run() parses the previous version (19 MB) only for its digest and keeps it alive during the build.  The previous
+  hour's document is also alive during the next build.
+- The old code reproduces the kill in the production scope (15:12:40 UTC, anon-rss 202,872 kB).  In a 450M scope it
+  completes, with a peak of 233.0 MiB.
+**Fix (eligibility.py; output unchanged).**
+- write_once streams json.dump into its temp file: the same encoder and arguments as json.dumps, so the same bytes.
+- run() keeps only the previous version's digest and uses; the parsed document is dropped before the build.  Each
+  hour's document is dropped before the next hour.
+- The label format, the rule and the uses are unchanged, so the install supersedes no label.  New labels' tool_sha256
+  names the new file.
+**Validation.**
+- Tests: 36 pass.  A new test checks that write_once's bytes equal json.dumps's for a built label, extended with
+  non-ASCII text, a Path (default=str), a 2**70 int, a float and None.
+- On the box, the new code in the production scope built 2026101720 v2 and 2026101721 v1, with a peak of 80.3 MiB in
+  42.7 s.  The old code (450M scope, the same time and the same seeded v1) built the same two labels.  They are
+  byte-identical with the tool sha256 substituted (it appears once in each).
+- Install: install_labels_mem.sh under $Q/.eligibility.lock, with the corrected parent of #154 R1.  Its harness passes
+  8 cases.
+**After the install.**
+- 45 builds are due, at 12 per run: about four runs (about 40 min).
+- RuntimeMaxSec is 300 s, and 12 busy builds may take up to about 240 s.  A run cut short keeps every label already
+  linked (write_once is link-based), and the next run continues.  A cut inside a write leaves only a dot-temp file.
+**Not in this change (notes).**
+- Every segment repeats its feed and asset (78 characters), so a compact label would be about half the size.  That
+  is a format change, for later.
+- The kills were visible only in the runner's log.  The health upload could carry the newest labelled hour and its lag
+  behind the deadline.
+**Questions:** Q1 is the identity argument (json.dump against json.dumps) sound?  Q2 is the validation sufficient to
+install?  Q3 anything blocking in the catch-up?
