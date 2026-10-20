@@ -713,3 +713,27 @@ close) and the recorder's CPU-pressure growth.
 - Otherwise: mixed; report both and decide per finding.
 **Capture protection meanwhile:** each close costs one connection a few seconds until it reconnects.  Main and backup
 closes rarely coincide (1 of 39), which is exactly the gap the union tape (H1) covers.
+**#157 APPROVE WITH CHANGES; the implementation (for #157r1):**
+- R1: no cause verdicts.  The analysis will report observed receive backlog / no observed backlog / insufficient
+  evidence per close.  1 MiB, 64 KiB and 80 % are exploratory summaries only.  tcp_rmem max is only a ceiling.  Low
+  Recv-Q does not exclude brief stalls, TLS or userspace buffering, or path effects.
+- R2: ws_lag_sampler.py records:
+  - a header (format, sha256, config, boot id, and per unit the PID, start time, cgroup and netns) at start, at every
+    day change and at every identity change;
+  - per second: the UTC and monotonic time, the delay against the schedule, the sample's own duration, the seconds
+    missed, and per unit the PID, start time, [inode, rx_queue, tx_queue, state] of every TCP socket (tcp and tcp6,
+    from the process's own net tables), cpu.pressure, usage_usec, memory.current, pgscan and workingset_refault_file;
+  - socket open/gone events with the tuple and the last queues.
+  Every failed read is null plus an error entry.  The analysis joins closes to connections by the unit and the time
+  window, keeps 1013, 1001 and unknown separate, and reports eligible and excluded counts with the observation time.
+- R3: a root unit, read-only except /var/lib/rv4_wslag:
+  - CapabilityBoundingSet CAP_SYS_PTRACE CAP_DAC_READ_SEARCH; NoNewPrivileges; ProtectSystem=strict;
+    ProtectHome; PrivateTmp; the kernel-tunables, modules and cgroups protections; AF_UNIX only;
+  - Nice 10, idle IO, CPUQuota 5 %, MemoryMax 50M; Restart=on-failure every 60 s, at most 5 per hour;
+  - no dependency on the recorders;
+  - it pauses below 7 GiB free or above 400 MiB in its directory; 7 days kept, no compression (about 50 MB/day
+    expected).
+  The sandbox was verified on the box: one --once sample inside a transient unit with the same properties read both
+  recorders' sockets with no errors.
+- R4: withdrawn: close-time separation does not show union coverage.  The union interval rules of H1 (epoch
+  evidence, both connections' gaps, actual overlap) decide completeness.  No recorder tuning from this evidence alone.

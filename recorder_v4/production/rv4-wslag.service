@@ -1,0 +1,29 @@
+[Unit]
+Description=rv4: socket receive backlog and CPU pressure of the recorders, once a second (1013 diagnosis, QMS #157)
+# Read-only on /proc and the cgroups; it has no dependency on the recorders and never starts, stops or tunes them.
+StartLimitIntervalSec=3600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/local/lib/rv4prod/ws_lag_sampler.py
+Nice=10
+IOSchedulingClass=idle
+CPUQuota=5%
+MemoryMax=50M
+MemorySwapMax=0
+ProtectSystem=strict
+ReadWritePaths=/var/lib/rv4_wslag
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target
