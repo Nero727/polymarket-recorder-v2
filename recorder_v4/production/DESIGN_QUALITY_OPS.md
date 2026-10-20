@@ -1180,3 +1180,43 @@ install?  Q3 anything blocking in the catch-up?
   back on every pass over the view.  A later design.
 **Questions:** Q1 is one core for the G10 stage acceptable for the recorders under the stopping rule?  Q2 is the
 change correct?  Q3 is the installer, derived from the approved pattern, correct?
+
+## A21. The recorders' CPU weight (design for QMS #163; operator yes 2026-10-20)
+**Facts (2026-10-20).**
+- The first one-core G10 stage, 2026102017 (19:50:05-20:04:04, 804.5 s CPU), completed with evidence.  Sampler
+  (ws_lag_sampler, 1 s) by window:
+
+  | window | main: cpu | main: stall | main: rxq>0 | main: rxq p99 | aux: stall | aux: rxq p99 |
+  |---|---|---|---|---|---|---|
+  | no G10, 19:20-19:50 | 0.17 core | 3.5% | 10% of samples | 16.7 KB | 1.9% | 3.1 KB |
+  | G10 at half a core, 18:02-18:32 | 0.19 | 6.5% | 12% | 25.7 KB | 3.8% | 5.8 KB |
+  | G10 at one core, 19:50-20:04 | 0.27 | 14.7% | 38% | 62.9 KB | 8.2% | 37.2 KB |
+
+- The cause is not separated: the one-core window spans the 20:00 boundary, and the recorders' own load was about 50%
+  higher.  Whether any close followed is part of the 1013 analysis.
+- Nothing favours the recorders today.  Both recorder services, cron.service (every cron job runs there), the
+  rv4-*/run-* stage scopes and rv4-wslag are siblings in system.slice, all at cpu.weight 100.  Root level: system.slice
+  100, user.slice 100.  Nice orders processes only inside one cgroup (#162).
+**Change.**
+- `systemctl set-property recorder_v4.service CPUWeight=1000` and the same for recorder_v4_aux.service.  Each is live
+  and needs no restart: the cgroup's cpu.weight now, plus a persistent drop-in
+  /etc/systemd/system.control/<unit>.d/50-CPUWeight.conf.
+- Under contention, each recorder cgroup gets 10x the share of a weight-100 sibling.  When the recorders are idle,
+  nothing is reserved, and G10 keeps the spare CPU.
+**Execution (apply_recorder_cpuweight.sh).**
+- Before: each unit is active; its MainPID, ActiveEnterTimestamp and drop-in paths are recorded; it has no control
+  drop-in yet.  Otherwise it stops with nothing changed.
+- After: cpu.weight is 1000; MainPID and ActiveEnterTimestamp are unchanged; the drop-in holds CPUWeight=1000.
+- Any failure after the first change sets both units back to 100, checks them, and STOPs.  The records directory is
+  exclusive.
+- Rollback by hand: `set-property <unit> CPUWeight=100`, never `systemctl revert` (it removes drop-ins).
+**Tested on the box.**
+- Two persistent scratch units: applied, weight 1000, drop-ins written, the same PIDs and start times.
+- A rerun refuses; a unit with a control drop-in, and an inactive unit, give nothing changed; the hand rollback gives
+  100.
+- Two transient units (set-property writes no drop-in for them): the post-check failed, and the script rolled back.
+- The scratch units are removed.
+**Verification after the change:** the sampler's stall and backlog for the recorders during the next busy G10
+stages, against the table above.
+**Questions:** Q1 is the weight change safe for the recorders (no restart; nothing reserved)?  Q2 is the script
+correct, the rollback included?  Q3 is 1000 right, or should the stage scopes get a lower weight instead?
