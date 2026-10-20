@@ -818,6 +818,79 @@ overstated):
   (BookReplay and the _ConnReplay structures) and a further design follows; nothing else changes meanwhile.
 **Questions:** Q1 is the equivalence argument sound?  Q2 (a) or (b)?  Q3 is the validation sufficient?
 
+## A18 results: the lean loss_intervals, built and validated (for the QMS #160 code review)
+**#159: APPROVE WITH CHANGES (R1, R2).**  What was built, and where:
+- d89706f: the package files (raw_replay.py, test_recorder_v4.py, SHA256SUMS) and g10_validate.py.
+- 0ee5951: install_pkg_lean.sh and its harness.
+- 5b2298e: the ChunkStream STOP tests (test_g10_chunkstream.py).  I missed this R2 item at d89706f.
+**R1 as built (raw_replay.ordinal_gaps, used by loss_intervals).**
+- The lean path is taken only when every source is repeatable: streams None (iter_envelopes is called anew), or every
+  stream object's iter() is not the object itself.
+- The lean path, in order:
+  - _checked per-stream generators: a decrease raises _Disorder; the source is closed when the generator ends;
+  - heapq.merge;
+  - adjacent deduplication;
+  - _gap_walk: prev=0 gives the leading gap; there is no trailing gap.
+- On _Disorder, every generator is closed (finally), and nothing provisional is returned.  The original set
+  enumeration then reruns over fresh sources from their beginning.
+- One-shot sources (iter(x) is x) take the original enumeration before anything is consumed.
+- Only _Disorder is caught; ChunkStream's STOP (SystemExit) propagates.
+- The rest of loss_intervals is unchanged: the declared intervals, counts_close and covered.
+- Memory is O(streams + gaps) in the merge.  The default iter_envelopes path still materializes each stream (#159
+  note).
+**R2 as built.**
+- The package tests (127 pass: test_recorder_v4.py 119, test_rv4_aux.py 8) cover:
+  - random multi-stream sets with cross-stream repeats (300 draws);
+  - the edge cases: no ordinal, the leading gap, a repeat within a stream, no trailing gap;
+  - a late decrease after provisional gaps;
+  - one-shot sources, read exactly once;
+  - loss_intervals for pm and pmb against a verbatim copy of the old function, under five declared-loss cases: PM,
+    non-PM, mixed with dropped_by_stream, and mismatching counts.
+- test_g10_chunkstream.py (4 pass):
+  - ordered ChunkStreams take the lean path and give the original result;
+  - a repeat inside a chunk, a repeat across chunks, and overlapping chunks are each a STOP from both ordinal_gaps and
+    loss_intervals, and the fallback never runs.
+- On the box: g10_validate.py ran in the G10 stage's scope (500M, no swap, CPUQuota 50%, nice 19, ionice idle), under
+  the heavy lock.
+  - Quiet hour 2026101922, the same view for both:
+    - old: rc 0, peak 455.0 MiB, 1264.9 s;
+    - new: rc 0, peak 122.2 MiB, 1600.7 s;
+    - the evidence is identical, and the binding differs only in sha256sums;
+    - the old-bound evidence checked against the new package is not bound ("other rule version").
+  - Busy hour 2026102004, new code only: rc 0, peak 139.2 MiB, 1560.1 s.  The production old code was OOM-killed on
+    this hour at 07:06.
+**CPU time.**  Not a correctness question; it is reported because of RuntimeMaxSec 1800.
+- The two quiet runs consumed 625.4 s (old) and 785.4 s (new) of CPU (systemd scope accounting), both at the 50%
+  quota.
+- The old code's production run of the same hour (04:21) consumed 648.3 s.  Its other three successful production
+  runs (2026101919..21) consumed 612.7-647.4 s.  So the new run's +160 s is outside the old code's spread.
+- Isolated benchmark (bench_g10_gaps.py; one hour of 1,852,666 envelopes; the heavy lock held), CPU seconds:
+  - parse only 26.5;
+  - legacy 30.8 and 34.1;
+  - lean 34.8 and 34.6;
+  - the outputs are identical.
+  The merge costs about 2 s per pass per hour, inside the 3.3 s spread of two identical legacy passes.  That is
+  roughly 10-15 s per G10 run (two calls over a three-hour view).
+- The rest of the +160 s is not explained.  There is one new-code quiet run only, and the cause is not established.
+- Margin: 1600.7 s and 1560.1 s against 1800 s.  A stage that reaches 1800 s fails closed: the stage has a record,
+  and the hour's windows have no G10 evidence.  That is today's state of every busy hour, through OOM
+  (2026102012 and 2026102013 were killed in production at 15:17 and 15:45).
+- Not in this change: both _ConnReplay calls compute the same all-stream ordinal_gaps, which is two full passes over
+  the view.  Sharing one would save a pass (about 80 s of CPU at about 14 us per envelope).  It is a book_verify
+  change: a later design.
+**Install (install_pkg_lean.sh).**
+- It runs under the aux watch's lock and the heavy lock.
+- Its steps:
+  - checks the old and new pins, and that the copy matches its manifest;
+  - validates the backups;
+  - replaces atomically;
+  - verifies the new manifest and the import.
+- It uses the corrected parent of #154 R1, and its harness passes 8 cases.
+- Neither recorder imports raw_replay, so nothing restarts.
+- After the install, the production G10 runs are observed (rc, CPU, wall time) for the first busy hours.
+**Questions:** Q1 does the build meet R1 and R2?  Q2 install now, given the CPU facts, or run more first?  Q3 is
+anything wrong in the installer?
+
 ## A19. Label build memory (QMS #161): the label runner killed every 10 minutes since 2026-10-20 13:51 UTC
 **#161: APPROVE, no required changes** (Astra, header-verified; design and code in one round).  **INSTALLED
 2026-10-20 15:22:53 UTC** (install_labels_mem.sh, exit 0; eligibility.py 7dcc2725...).  Astra's notes are applied
