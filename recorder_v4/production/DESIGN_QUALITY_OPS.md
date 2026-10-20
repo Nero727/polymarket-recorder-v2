@@ -1130,6 +1130,15 @@ below: the chronology of 2026101720, "identical after the tool sha256 substituti
 install?  Q3 anything blocking in the catch-up?
 
 ## A20. The G10 stage's CPU quota (design and code for QMS #162)
+**#162: APPROVE, no required changes** (Astra, header-verified).  **INSTALLED 2026-10-20 19:34:58 UTC**
+(install_unit_g10cpu.sh, exit 0; segments_unit.py b11086c1...).  Astra's framing corrections, applied:
+- CPUQuota=100% is a ceiling, not a reserved core.
+- Nice does not order CPU between cgroups.  The recorders' services and system.slice all have cpu.weight 100
+  (read 19:34), so nothing favours the recorders over a stage.  The protection is spare capacity (2 cores, the
+  recorders about a quarter of one), and it is not guaranteed.  A lower CPUWeight for the stage scopes is the lever
+  if the 1013 analysis shows contention.
+- cpu.pressure measures stalls, not use.  The 41% idle was a five-second reading, and about 1010 s is an estimate.
+- A completed validation costs about 1008 s of CPU against about 900 s for a timeout.
 **Facts (2026-10-20, after the lean package was installed at 17:26).**
 - The first two production G10 stages on it, 2026102015 (17:30-18:00) and 2026102016 (18:02-18:32), both ended at
   RuntimeMaxSec 1800 ("Failed with result 'timeout'").  Each was at its CPU ceiling: 896.4 s and 897.8 s of the 900 s
