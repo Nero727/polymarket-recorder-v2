@@ -1182,6 +1182,11 @@ install?  Q3 anything blocking in the catch-up?
 change correct?  Q3 is the installer, derived from the approved pattern, correct?
 
 ## A21. The recorders' CPU weight (design for QMS #163; operator yes 2026-10-20)
+**#163r1: APPROVE, no required changes** (Astra, header-verified).  **APPLIED 2026-10-20 20:14:42 UTC**
+(apply_recorder_cpuweight.sh 2b01516e..., exit 0).  Both units are at cpu.weight 1000, with drop-ins
+/etc/systemd/system.control/<unit>.d/50-CPUWeight.conf.  There was no restart: recorder_v4 MainPID 655 (since 10-17
+11:56:34) and recorder_v4_aux MainPID 205973 (since 10-20 10:32:11) are unchanged.  Astra's note: the signal trap
+ends before the done marker, and harness E shows TERM only.
 **Facts (2026-10-20).**
 - The first one-core G10 stage, 2026102017 (19:50:05-20:04:04, 804.5 s CPU), completed with evidence.  Sampler
   (ws_lag_sampler, 1 s) by window:
