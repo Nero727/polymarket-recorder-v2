@@ -819,12 +819,17 @@ overstated):
 **Questions:** Q1 is the equivalence argument sound?  Q2 (a) or (b)?  Q3 is the validation sufficient?
 
 ## A19. Label build memory (QMS #161): the label runner killed every 10 minutes since 2026-10-20 13:51 UTC
+**#161: APPROVE, no required changes** (Astra, header-verified; design and code in one round).  **INSTALLED
+2026-10-20 15:22:53 UTC** (install_labels_mem.sh, exit 0; eligibility.py 7dcc2725...).  Astra's notes are applied
+below: the chronology of 2026101720, "identical after the tool sha256 substitution", the catch-up as an estimate.
 **Facts.**
 - eligibility_run.sh runs eligibility.py in a 200M scope with no swap.  Since 13:51 every run has been killed by the
   memory cgroup (anon-rss about 203 MB).  The last labels written were the format-3 v2 labels of 2026101717..19, at
   13:50 (the #158 rebuild).
-- The run stops at 2026101720, the first hour after the data volume doubled (10-18 20:00).  Its v1 label is
-  19,015,500 B with 39,372 admitted segments; the legs' segment lists are 89% of the bytes.
+- The run stops at 2026101720 (2026-10-17 20:00 UTC; correction #161: not the hour the data volume doubled, which
+  was 10-18 20:00).  Its v1 label is 19,015,500 B with 39,372 admitted segments; the legs' segment lists are 89% of
+  the bytes.  It is the largest label of all (the next is 2026101802 at 6,161,471 B), so the probe below covers the
+  largest rebuild of the backlog.
 - Every later hour waits behind it, because the run is one process and goes deadline-first.  At 15:20:
   - 2026101600..2026101719 (44 hours) are at format 3;
   - 2026101720..2026101914 (43 hours) are still format 2 v1;
@@ -840,7 +845,8 @@ overstated):
 - The old code reproduces the kill in the production scope (15:12:40 UTC, anon-rss 202,872 kB).  In a 450M scope it
   completes, with a peak of 233.0 MiB.
 **Fix (eligibility.py; output unchanged).**
-- write_once streams json.dump into its temp file: the same encoder and arguments as json.dumps, so the same bytes.
+- write_once streams json.dump into its temp file: the same encoder and arguments as json.dumps, so the same text for
+  the same document.
 - run() keeps only the previous version's digest and uses; the parsed document is dropped before the build.  Each
   hour's document is dropped before the next hour.
 - The label format, the rule and the uses are unchanged, so the install supersedes no label.  New labels' tool_sha256
@@ -850,11 +856,12 @@ overstated):
   non-ASCII text, a Path (default=str), a 2**70 int, a float and None.
 - On the box, the new code in the production scope built 2026101720 v2 and 2026101721 v1, with a peak of 80.3 MiB in
   42.7 s.  The old code (450M scope, the same time and the same seeded v1) built the same two labels.  They are
-  byte-identical with the tool sha256 substituted (it appears once in each).
+  identical after the tool sha256 substitution (it appears once in each); the whole files differ in that value.
 - Install: install_labels_mem.sh under $Q/.eligibility.lock, with the corrected parent of #154 R1.  Its harness passes
   8 cases.
 **After the install.**
-- 45 builds are due, at 12 per run: about four runs (about 40 min).
+- 45 builds are due, at 12 per run: about four runs (about 40 min) -- an estimate; the backlog's progress is
+  observed after the install.
 - RuntimeMaxSec is 300 s, and 12 busy builds may take up to about 240 s.  A run cut short keeps every label already
   linked (write_once is link-based), and the next run continues.  A cut inside a write leaves only a dot-temp file.
 **Not in this change (notes).**
