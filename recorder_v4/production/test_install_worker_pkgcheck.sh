@@ -2,7 +2,7 @@
 # Harness for install_worker_pkgcheck.sh (QMS #160r2), on Linux with the real flock and setsid, in a sandbox: the old
 # worker is segments_hourly.sh at OLD_REV's content in OLD_FILE, the new one is this directory's.  Stubs:
 #   install  can pause, write a corrupt copy, or kill the supervisor (this child goes on);
-#   cp       can kill the locked phase inside a restore, or fail every restore copy;
+#   cp       can kill the locked phase inside a restore, fail every restore copy, or fail the backup;
 #   sha256sum  can kill the locked phase at its verification, after the change;
 #   flock    a wrapper: it can fail, or change the installed file while waiting.
 # Cases:
@@ -15,7 +15,8 @@
 #   H  die() is killed inside its restore;
 #   J  a second invocation during a run;
 #   K  the supervisor is killed and the locked phase completes: nothing undone;
-#   N  every restore fails: RESTORE INCOMPLETE, a rerun refuses, --rescue restores.
+#   N  every restore fails: RESTORE INCOMPLETE, a rerun refuses, --rescue restores;
+#   Q  the backup fails: STOP, unchanged.ok and no restored.ok (nothing was changed).
 # Run on the box:  OLD_FILE=<the old segments_hourly.sh> bash test_install_worker_pkgcheck.sh
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -51,6 +52,7 @@ EOF
 #!/bin/bash
 if [ -e $SB/kill_in_restore ] && [[ "$*" == *.restore* ]]; then rm -f $SB/kill_in_restore; kill -9 $PPID; exit 1; fi
 if [ -e $SB/restore_fails ] && [[ "$*" == *.restore* ]]; then exit 1; fi
+if [ -e $SB/backup_fails ] && [[ "$*" == *segments_hourly.sh.tmp* ]]; then exit 1; fi
 exec $REAL_CP "$@"
 EOF
   cat > $SB/bin/sha256sum <<'EOF'
@@ -128,6 +130,11 @@ rc2=$(inst)
 check "a rerun refuses" '[ "$rc2" = 1 ] && grep -q "is not a restored or unchanged failed run" $SB/out.txt'
 rm -f $SB/restore_fails; rc3=$(inst --rescue)
 check "--rescue restores and verifies" '[ "$rc3" = 0 ] && grep -q "old worker is back" $SB/out.txt && old_in && [ -e $(L)/restored.ok ]'
+rm -rf $SB
+
+echo "Q: the backup fails -> STOP; unchanged.ok, no restored.ok (nothing was changed)"
+setup; touch $SB/backup_fails; rc=$(inst)
+check "exit 1, the old worker, unchanged.ok, no restored.ok, no mutation" '[ "$rc" = 1 ] && old_in && [ -e $(L)/unchanged.ok ] && [ ! -e $(L)/restored.ok ] && [ ! -e $(L)/mutated ] && grep -q "nothing was changed" $SB/out.txt'
 rm -rf $SB
 
 [ $fail = 0 ] && echo "ALL PASS" || { echo "FAILURES"; exit 1; }

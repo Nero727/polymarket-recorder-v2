@@ -4,11 +4,11 @@
 # incoming files are the package's; the worker script is this directory's segments_hourly.sh.  Paths and pins are
 # set by sed and python3.
 # Stubs:
-#   sudo      drops -n;
+#   sudo      drops -n; runs the installer's process scan with the real sudo (as root);
 #   setpriv   drops its options;
 #   flock     a wrapper around the real one: it can fail, or change a file while waiting;
 #   python3   can kill the locked phase at its import check, or fail it;
-#   cp        can kill the locked phase inside a restore, or fail every restore copy;
+#   cp        can kill the locked phase inside a restore, fail every restore copy, or fail the first backup;
 #   install   can pause, or kill between replacements: the locked phase, the supervisor, or both;
 #   mkdir     can pause before the records directory is created.
 # A consumer behaves like the worker: it waits for a lock, checks the copy against its manifest, and records "used" or
@@ -25,7 +25,8 @@
 #   L    a second invocation before the first creates its records;
 #   M    both supervised processes are killed between replacements (consumers wait);
 #   N    every restore fails (consumers wait), and the session's recovery fails too: refusal everywhere, then --rescue;
-#   P    the worker's package check is not installed: STOP before any change.
+#   P    the worker's package check is not installed: STOP before any change;
+#   Q    the first backup fails: STOP, unchanged.ok and no restored.ok (nothing was changed).
 # Run on the box:  OLD_DIR=<dir with the three old files> bash test_install_pkg_lean.sh [INSTALLER]
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -45,7 +46,12 @@ setup() {
   (cd $PKG && for f in $(cut -d'*' -f2 SHA256SUMS); do mkdir -p $P/$(dirname $f); cp $f $P/$f; done)
   for f in $FILES; do cp $OLD_DIR/$f $P/$f; cp $PKG/$f $I/$f; done
   cp $HERE/segments_hourly.sh $SB/home/rv4_quality/segments_hourly.sh
-  printf '#!/bin/bash\n[ "$1" = -n ] && shift\nexec "$@"\n' > $SB/bin/sudo
+  cat > $SB/bin/sudo <<'EOF'
+#!/bin/bash
+[ "$1" = -n ] && shift
+if [ "$1" = /usr/bin/python3 ] && [ "$2" = -I ] && [ "$3" = - ]; then exec /usr/bin/sudo -n "$@"; fi   # the scan, as root
+exec "$@"
+EOF
   printf '#!/bin/bash\nwhile [[ "$1" == --* ]]; do shift; done\nexec "$@"\n' > $SB/bin/setpriv
   cat > $SB/bin/flock <<'EOF'
 #!/bin/bash
@@ -65,6 +71,7 @@ EOF
 #!/bin/bash
 if [ -e $SB/kill_in_restore ] && [[ "$*" == *.restore* ]]; then rm -f $SB/kill_in_restore; kill -9 $PPID; exit 1; fi
 if [ -e $SB/restore_fails ] && [[ "$*" == *.restore* ]]; then exit 1; fi
+if [ -e $SB/backup_fails ] && [[ "$*" == *raw_replay.py.tmp* ]]; then exit 1; fi
 exec $REAL_CP "$@"
 EOF
   cat > $SB/bin/install <<'EOF'
@@ -225,6 +232,11 @@ rm -rf $SB
 echo "P: the worker's package check is not installed -> STOP before any change"
 setup; echo "# old worker" >> $SB/home/rv4_quality/segments_hourly.sh; rc=$(inst)
 check "exit 1, the old files, no mutation" '[ "$rc" = 1 ] && olds && [ ! -e $(L)/mutated ] && grep -q "package check" $(L)/stopped.txt'
+rm -rf $SB
+
+echo "Q: the first backup fails -> STOP; unchanged.ok, no restored.ok (nothing was changed)"
+setup; touch $SB/backup_fails; rc=$(inst)
+check "exit 1, the old files, unchanged.ok, no restored.ok, no mutation" '[ "$rc" = 1 ] && olds && [ -e $(L)/unchanged.ok ] && [ ! -e $(L)/restored.ok ] && [ ! -e $(L)/mutated ] && grep -q "backup of raw_replay.py" $(L)/stopped.txt && grep -q "nothing was changed" $SB/out.txt'
 rm -rf $SB
 
 [ $fail = 0 ] && echo "ALL PASS" || { echo "FAILURES"; exit 1; }

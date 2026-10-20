@@ -26,6 +26,7 @@ NEW=b0b11474f45f071496b0cac3b3dbec8b72b7c2844bfb449bd7ad1646f7f1bed4
 SELF=$(readlink -f "$0")
 
 restore_once() {
+  [ -e $L/mutated ] || { date -u +%FT%TZ > $L/unchanged.ok; return 0; }   # nothing was changed: no restore to claim
   if [ -e $L/mutated ]; then
     cp -p $L/$F.before $Q/.$F.restore && mv -f $Q/.$F.restore $Q/$F || return 1
     [ "$(sha256sum $Q/$F | cut -c1-64)" = "$OLD" ] || return 1
@@ -43,7 +44,9 @@ restore() {
 die() {
   echo "STOP: $*" >&2; echo "$*" >> $L/stopped.txt
   restore || true
-  [ -e $L/restored.ok ] && echo "the old worker is back; a rerun may follow" >&2 || echo "RESTORE INCOMPLETE: see $L" >&2
+  if [ -e $L/restored.ok ]; then echo "the old worker is back; a rerun may follow" >&2
+  elif [ -e $L/unchanged.ok ]; then echo "nothing was changed; a rerun may follow" >&2
+  else echo "RESTORE INCOMPLETE: see $L" >&2; fi
   exit 1
 }
 preflight() {

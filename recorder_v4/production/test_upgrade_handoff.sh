@@ -8,7 +8,9 @@
 #   1  the old worker starts and pauses before its lock attempt;
 #   2  the worker is upgraded (install_worker_pkgcheck.sh);
 #   3  the package install, with an injection that would leave a mixed copy (both supervised processes killed
-#      between replacements): it drains, finds the old invocation, and STOPs before any change;
+#      between replacements), while the old invocation stays paused: (a) the process scan fails with no output and
+#      a nonzero exit; (b) the scan reports itself incomplete; (c) the real root scan finds the old invocation.  Each
+#      is a STOP before any change (#160r3);
 #   4  the old invocation is released: its batch runs only on the coherent old copy;
 #   5  with no old invocation left, the package install with every restore failing leaves a mixed copy: the new
 #      worker refuses it (no stage); --rescue restores; the new worker runs again on the coherent copy;
@@ -35,10 +37,11 @@ for f in $FILES; do cp $OLD_DIR/$f $P/$f; cp $PKG/$f $IP/$f; done
 for k in 12 11 10 9 8 7 6 5 4 3 2; do : > $SB/raw/dev/session_$SID/pm_${SID}_$(hr $k)_001.jsonl.gz; done
 : > $Q/g10_bound.py; : > $SB/py.calls
 paths=(-e "s#/home/ubuntu#$SB/home#g" -e "s#/var/lib/rv4_auxwatch#$SB/varlib#g" -e "s#/srv/rv4prod/raw/dev#$SB/raw/dev#g"
-       -e "s#/var/lib/rv4_seal/dev#$SB/seal#g" -e "s#/usr/bin/python3#python3#g" -e "s#mkdir -m 700#mkdir#"
-       -e 's#case $(date -u +%H) in#case ${FAKE_H:-$(date -u +%H)} in#')
-sed "${paths[@]}" $OLD_FILE > $Q/segments_hourly.sh; chmod 755 $Q/segments_hourly.sh          # the old worker, installed
-sed "${paths[@]}" $HERE/segments_hourly.sh > $IW/segments_hourly.sh                           # the new worker, incoming
+       -e "s#/var/lib/rv4_seal/dev#$SB/seal#g" -e "s#mkdir -m 700#mkdir#")
+wpaths=("${paths[@]}" -e "s#/usr/bin/python3#python3#g"                     # the workers only: their stages reach the stub
+        -e 's#case $(date -u +%H) in#case ${FAKE_H:-$(date -u +%H)} in#')
+sed "${wpaths[@]}" $OLD_FILE > $Q/segments_hourly.sh; chmod 755 $Q/segments_hourly.sh         # the old worker, installed
+sed "${wpaths[@]}" $HERE/segments_hourly.sh > $IW/segments_hourly.sh                          # the new worker, incoming
 OLDW=$(sha256sum $Q/segments_hourly.sh | cut -c1-64); NEWW=$(sha256sum $IW/segments_hourly.sh | cut -c1-64)
 sed "${paths[@]}" -e "s#^OLD=[0-9a-f]\{64\}#OLD=$OLDW#" -e "s#^NEW=[0-9a-f]\{64\}#NEW=$NEWW#" \
     $HERE/install_worker_pkgcheck.sh > $IW/install_worker_pkgcheck.sh
@@ -72,6 +75,11 @@ cat > $SB/bin/sudo <<'EOF'
 #!/bin/bash
 if [[ "$*" == *systemd-run* ]]; then while [ $# -gt 0 ] && [ "$1" != python3 ]; do shift; done; [ $# -gt 0 ] || exit 0; fi
 [ "${1:-}" = -n ] && shift
+if [ "$1" = /usr/bin/python3 ] && [ "$2" = -I ] && [ "$3" = - ]; then          # the installer's process scan
+  [ -e $SB/scan_fails ] && { cat > /dev/null; exit 1; }                         # no output, nonzero
+  [ -e $SB/scan_incomplete ] && { cat > /dev/null; echo "INCOMPLETE /proc/1/fd: simulated"; exit 2; }
+  exec /usr/bin/sudo -n "$@"                                                    # the real scan, as root
+fi
 exec "$@"
 EOF
 cat > $SB/bin/flock <<'EOF'
@@ -118,10 +126,19 @@ echo "2: the worker is upgraded"
 bash $IW/install_worker_pkgcheck.sh > $SB/w_out.txt 2>&1; rc=$?
 check "exit 0; the installed worker is the new one" '[ "$rc" = 0 ] && cmp -s $IW/segments_hourly.sh $Q/segments_hourly.sh'
 
-echo "3: the package install with a mixed-copy injection -> it drains, finds the old invocation, STOPs before any change"
-touch $SB/kill_both; rc=$(pkg); rm -f $SB/kill_both
+echo "3a: a failed scan (no output, exit 1) with the old invocation alive -> STOP before any change"
+touch $SB/kill_both $SB/scan_fails; rc=$(pkg); rm -f $SB/scan_fails
+check "exit 1, the scan named as incomplete, unchanged.ok, no mutation, the old coherent copy" \
+  '[ "$rc" = 1 ] && grep -q "the process scan did not complete (exit 1)" $LP/stopped.txt && [ ! -e $LP/mutated ] && [ -e $LP/unchanged.ok ] && olds'
+echo "3b: an incomplete scan (exit 2) with the old invocation alive -> STOP before any change"
+touch $SB/scan_incomplete; rc=$(pkg); rm -f $SB/scan_incomplete
+check "exit 1, the scan named as incomplete, unchanged.ok, no mutation, the old coherent copy" \
+  '[ "$rc" = 1 ] && grep -q "the process scan did not complete (exit 2)" $LP/stopped.txt && [ ! -e $LP/mutated ] && [ -e $LP/unchanged.ok ] && olds'
+echo "3c: the real root scan -> it finds the old invocation, drains, STOPs before any change"
+rc=$(pkg); rm -f $SB/kill_both
 check "exit 1, older worker invocations named, no change recorded, unchanged.ok, the old coherent copy" \
   '[ "$rc" = 1 ] && grep -q "older worker invocations still run" $LP/stopped.txt && [ ! -e $LP/mutated ] && [ -e $LP/unchanged.ok ] && olds'
+check "the old invocation is still paused, before its lock attempt" '[ -e $SB/old_at_lock ] && [ ! -e $SB/old_rc ]'
 
 echo "4: the old invocation is released -> its batch sees only the coherent old copy"
 rm -f $SB/pause_old; wait

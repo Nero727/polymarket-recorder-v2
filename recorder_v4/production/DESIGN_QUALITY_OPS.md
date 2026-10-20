@@ -1010,6 +1010,36 @@ installer is blocked by two findings:
   No stage at any step saw a mixed copy.  ALL PASS (12 checks).  The installer harnesses still pass (10 and 16
   cases).
 
+**#160r3: REVISE.**  RC1-upgrade-handoff stays open.
+- old_workers discarded the scan's errors: the exit status and stderr of `sudo -n find` inside a for-list.  A failed
+  or incomplete scan looked empty, and drain also accepted a failure of old_workers.
+- Non-blocking: when the first backup failed, die() wrote restored.ok without any restore.
+**#160r4.**
+- The scan (old_workers) is one root Python pass (`sudo -n /usr/bin/python3 -I -`, the program on stdin) over every
+  /proc/PID/fd/N.  It prints each descriptor whose target is the worker path, or that path " (deleted)", with another
+  inode than the installed file.
+  - A process or descriptor that is gone when examined is skipped: listdir, readlink or stat fails and the path no
+    longer exists.
+  - Anything else that cannot be examined is printed as INCOMPLETE, with exit 2.
+  - A failure of sudo, python3 or the stat of the installed file is a nonzero exit.
+- drain STOPs before any change on every nonzero exit, with unchanged.ok.
+- Checked on the box: as root, three scans completed with exit 0.  As ubuntu, the scan reports INCOMPLETE (Errno 13
+  on other users' /proc/PID/fd) and exits 2, so an unprivileged scan fails closed.
+- Markers: restore_once writes unchanged.ok when no change was recorded (the first backup failed), never restored.ok.
+  The same applies in install_worker_pkgcheck.sh.  Case Q in both installer harnesses.
+- The handoff regression gains 3a and 3b, with the old invocation paused before its lock attempt and the both-killed
+  injection set:
+  - 3a: the scan fails with no output and exit 1;
+  - 3b: the scan reports itself incomplete (exit 2);
+  - 3c: the real root scan finds the old invocation.
+  Each is a STOP before any change: unchanged.ok, no mutated, the coherent old copy.  The old invocation stays paused
+  through all three.  Released, its batch ran on the coherent copy only; no stage at any step saw a mixed copy.
+  ALL PASS (15 checks).  The installer harnesses pass: 11 cases (worker) and 17 (package), with the scan running
+  as root through the real sudo.
+- My harness error on the way: the handoff harness's sed turned the installer's /usr/bin/python3 into python3 (meant
+  for the workers only), so its first r4 run scanned unprivileged.  That run failed closed (exit 2 INCOMPLETE ->
+  STOP), and the sed now applies to the workers only.
+
 ## A19. Label build memory (QMS #161): the label runner killed every 10 minutes since 2026-10-20 13:51 UTC
 **#161: APPROVE, no required changes** (Astra, header-verified; design and code in one round).  **INSTALLED
 2026-10-20 15:22:53 UTC** (install_labels_mem.sh, exit 0; eligibility.py 7dcc2725...).  Astra's notes are applied

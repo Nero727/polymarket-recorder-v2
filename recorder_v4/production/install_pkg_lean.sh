@@ -11,9 +11,9 @@
 #   - Old worker code is drained before any change (QMS #160r2 RC1).  A worker invocation that opened an older
 #     segments_hourly.sh (a deleted or different inode in /proc/*/fd) still runs the unchecked code.  Inside both
 #     locks, the locked phase waits up to DRAIN_S for every such process to end; any that reaches flock -n meanwhile
-#     fails and exits.  If any remains, the run STOPs before any change.  New invocations run the installed checking
-#     worker (its hash is in the preflight).  So no older worker exists when the copy is first changed, and none can
-#     start after.
+#     fails and exits.  If any remains, or the scan cannot be completed (#160r3), the run STOPs before any change.
+#     New invocations run the installed checking worker (its hash is in the preflight).  So no older worker exists
+#     when the copy is first changed, and none can start after.
 #   - Both locks (the aux watch's and the worker's heavy lock) are taken once by root flock processes.  setpriv drops
 #     to ubuntu without closing descriptors (sudo would close them), so the supervisor AND the locked phase hold both
 #     locks.  Either one alone keeps them held (#160r2).
@@ -55,6 +55,7 @@ new() { case $1 in
 
 restore_once() {
   local ok=1 f
+  [ -e $L/mutated ] || { date -u +%FT%TZ > $L/unchanged.ok; return 0; }   # nothing was changed: no restore to claim
   if [ -e $L/mutated ]; then
     for f in $(tac $L/mutated); do
       cp -p $L/$f.before $P/.$f.restore && mv -f $P/.$f.restore $P/$f || ok=0
@@ -75,7 +76,9 @@ restore() {                                 # up to 3 attempts; restored.ok only
 die() {
   echo "STOP: $*" >&2; echo "$*" >> $L/stopped.txt
   restore || true
-  [ -e $L/restored.ok ] && echo "the old package files are back; a rerun may follow" >&2 || echo "RESTORE INCOMPLETE: see $L" >&2
+  if [ -e $L/restored.ok ]; then echo "the old package files are back; a rerun may follow" >&2
+  elif [ -e $L/unchanged.ok ]; then echo "nothing was changed; a rerun may follow" >&2
+  else echo "RESTORE INCOMPLETE: see $L" >&2; fi
   exit 1
 }
 preflight() {
@@ -89,20 +92,58 @@ preflight() {
     || { echo "the worker's package check (install_worker_pkgcheck.sh) is not installed"; return 1; }
   python3 -I -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" $I/raw_replay.py || { echo "syntax"; return 1; }
 }
-old_workers() {   # live processes holding an older segments_hourly.sh: a deleted or different inode (QMS #160r2 RC1)
-  local cur f
-  cur=$(stat -c %d:%i $Q/segments_hourly.sh) || { echo "the worker script cannot be read"; return 0; }
-  for f in $(sudo -n find /proc/[0-9]*/fd -maxdepth 1 -lname "$Q/segments_hourly.sh*" 2>/dev/null); do
-    [ "$(sudo -n stat -L -c %d:%i $f 2>/dev/null)" = "$cur" ] || echo "$f"
-  done
+old_workers() {   # QMS #160r2/#160r3 RC1: every descriptor of every live process, as root
+  # Prints each /proc/PID/fd/N that holds an older segments_hourly.sh (the path, or the path " (deleted)", with another
+  # inode than the installed file).  Exit 0 only after a complete enumeration.  A process or descriptor that is gone
+  # when it is examined is skipped (it holds nothing).  Anything else that cannot be examined is printed as INCOMPLETE,
+  # with exit 2.  Any failure of sudo or python3 is a nonzero exit too.
+  sudo -n /usr/bin/python3 -I - "$Q/segments_hourly.sh" <<'PY'
+import os, sys
+cur = sys.argv[1]
+st = os.stat(cur)
+key = (st.st_dev, st.st_ino)
+old, gaps = [], []
+for pid in os.listdir("/proc"):
+    if not pid.isdigit():
+        continue
+    d = "/proc/" + pid + "/fd"
+    try:
+        fds = os.listdir(d)
+    except OSError as e:
+        if not os.path.exists("/proc/" + pid):
+            continue
+        gaps.append(d + ": " + str(e))
+        continue
+    for fd in fds:
+        p = d + "/" + fd
+        try:
+            t = os.readlink(p)
+            if t not in (cur, cur + " (deleted)"):
+                continue
+            s = os.stat(p)
+        except OSError as e:
+            if not os.path.lexists(p):
+                continue
+            gaps.append(p + ": " + str(e))
+            continue
+        if (s.st_dev, s.st_ino) != key:
+            old.append(p)
+for p in old:
+    print(p)
+for g in gaps:
+    print("INCOMPLETE " + g)
+sys.exit(2 if gaps else 0)
+PY
 }
-drain() {        # inside the locks: wait for every older worker invocation to end; 1 if any remains
-  local t0=$SECONDS left
-  while left=$(old_workers) && [ -n "$left" ]; do
-    [ $((SECONDS - t0)) -lt $DRAIN_S ] || { echo "older worker invocations still run:" $left; return 1; }
+drain() {        # inside the locks: wait for every older worker invocation to end; 1 if any remains or the scan fails
+  local t0=$SECONDS out rc
+  while :; do
+    out=$(old_workers); rc=$?
+    [ $rc = 0 ] || { echo "the process scan did not complete (exit $rc):" $out; return 1; }
+    [ -z "$out" ] && return 0
+    [ $((SECONDS - t0)) -lt $DRAIN_S ] || { echo "older worker invocations still run:" $out; return 1; }
     sleep 2
   done
-  return 0
 }
 locks() {   # both locks held by root flock processes; setpriv keeps their descriptors for every process below
   sudo -n flock -w 600 $AUXLOCK flock -w 3600 $HEAVY setpriv --reuid=ubuntu --regid=ubuntu --init-groups \
