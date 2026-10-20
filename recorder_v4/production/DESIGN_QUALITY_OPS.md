@@ -667,3 +667,49 @@ P3 -> P2a -> P1 with conditions R1-R5.  Built:
 - A14 addendum (2026-10-20 08:29 UTC): my #154 bundle said that the runner would retry 2026101915 by itself after the
   install.  Its third attempt came before the 21:40 install, so the hour got a failed disposition.  It was re-run once
   by hand with the approved procedure: the runner lock and scope, binding checks all OK, 4 windows contiguous.
+
+## A17. Diagnosing the 1013 "slow consumer" closes (design for QMS #157; Astra #156 priority 1)
+**Evidence so far (read-only, 2026-10-18 21:00 .. 10-20 09:27 UTC):**
+- Backup: 39 server closes (codes 1013 and 1001).  Main (10-10 build, no codes): 12 close frames.  Only one main
+  close lies within 60 s of a backup close (0.3 s apart).  So the two connections mostly close independently, and
+  the backup about 3x as often.
+- The closed feed is always the window in progress.  The offsets from the window start spread over 8..781 s; none
+  falls in the last 2 minutes.
+- Background jobs are not over-represented at the backup closes:
+
+  | job | share of closes | share of time |
+  |---|---|---|
+  | pmb_ref | 10 % | 14 % |
+  | worker G10 | 10 % | 16 % |
+  | coverage | 3 % | 4 % |
+  | bin_windows | 3 % | 3 % |
+
+  31 of the 39 closes happened during no tracked job.  The worker's segments stage is not yet in this check.
+- Both recorders wait for CPU.  Their cgroup cpu.pressure "some" totals are 5.6 % of wall time (main, 69 h) and
+  3.2 % (aux, 11 h); the system's cpu "some" avg300 was 9 % at 09:30.  Main shows 22 M file refaults: page-cache churn
+  at its memory cap.
+- The DELTA pairs show the backup up to ~4-6 s behind main in some hours (2026101904: the backup was first in only
+  15 % of pairs).
+- The kernel's receive buffer can grow to 14.8 MB per socket (tcp_rmem max).  A "send buffer full" close therefore
+  means either that our process left MBs unread (Recv-Q), or that the server or Cloudflare closed for its own
+  reasons while we kept up.  Sampled once, idle: every Recv-Q was 0.
+**Design: ws_lag_sampler.py** (a root system unit, read-only; Nice 10, CPUQuota 5 %, MemoryMax 50M).  Once a second:
+- per TCP socket of either recorder process (inodes from /proc/PID/fd, matched with /proc/net/tcp; MainPID from
+  systemctl): the remote address, rx_queue and tx_queue (bytes);
+- per recorder cgroup: the cpu.pressure some total, cpu.stat usage_usec, memory.current, and memory.stat pgscan and
+  workingset_refault_file;
+- system-wide: /proc/pressure/cpu and /proc/loadavg.
+- It writes compact JSON lines to /var/lib/rv4_wslag/wslag_<D>.jsonl (about 26 MB/day).  Day files are gzipped the
+  next day and kept 7 days.
+- It never touches the recorders, their units or the raw tree.
+**Analysis after >= 24 h**, per close (backup closes from the coverage error records, main closes from the legacy
+log): over the 30 s before the close, the closed connection's maximum rx_queue (the socket that disappears at the
+close) and the recorder's CPU-pressure growth.
+**Decision rule, fixed now:**
+- If rx_queue exceeded 1 MiB in the 30 s before >= 80 % of the closes, the cause is local: we consumed too slowly.
+  Candidate fixes then target the recorder: CPU weight or nice, worker quotas, and the read path.
+- If rx_queue stayed below 64 KiB before >= 80 % of the closes, the cause is not our consumption (server or proxy
+  side).  Then the remedy is faster reconnection and the union tape's redundancy; the cause cannot be fixed locally.
+- Otherwise: mixed; report both and decide per finding.
+**Capture protection meanwhile:** each close costs one connection a few seconds until it reconnects.  Main and backup
+closes rarely coincide (1 of 39), which is exactly the gap the union tape (H1) covers.
