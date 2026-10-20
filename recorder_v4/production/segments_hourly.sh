@@ -20,6 +20,7 @@
 # Handoff bound for a waiting restore (#138 Q138-1): the flag is checked before every item, so at most the running unit
 # remains -- G10 1800 s (+300 s backstop, ~105 s stop confirmation) + 30 s scope check + wait 600 s (+ one poll) +
 # segments 2400 s (+300 s, ~105 s) + 30 s -- plus the upload (timeout 300 s): <= ~100 min of the restore's 2 h wait.
+# Under the lock, the package copy is checked against its manifest first (QMS #160r2): a mismatch means no batch.
 # The nightly maintenance window 00:00-02:59 UTC is kept free (QMS #130 Q130-2).  Results go to Drive "Recorder v4
 # quality/segments" when something new was written.  Logs are bounded: this log rotates once at 20 MB, decisions.jsonl
 # at 5 MB.
@@ -37,6 +38,11 @@ off && { echo "$(now) the worker is switched off (.worker_off); skipped"; exit 0
 want && { echo "$(now) a restore is waiting for the heavy lock; yielded"; exit 0; }
 exec 9> $Q/.heavy.lock
 flock -n 9 || { echo "$(now) another heavy job runs (restore or a validation batch); skipped"; exit 0; }
+# QMS #160r2: the package copy must match its manifest before anything in this batch reads it.  A package install that
+# was interrupted, or whose restore failed, leaves a mixed copy, and that fails here: no sweep, no unit, no evidence,
+# this record; every later run checks again.  Every installer that changes $PKG holds this lock while it changes it.
+(cd $PKG && sha256sum -c --quiet --strict SHA256SUMS) > /dev/null 2>&1 \
+  || { echo "$(now) the package $PKG does not match its manifest (an install interrupted or a restore failed); no batch"; exit 0; }
 [ "$(stat -c %s $LOG 2>/dev/null || echo 0)" -le 20000000 ] || mv -f $LOG $LOG.1    # bounded log (#137 R5)
 mkdir -p $OUT/.backoff
 find $OUT -maxdepth 1 -type d -name 'segview_*' -mmin +180 -exec rm -rf {} + 2>/dev/null   # a killed unit's view (no

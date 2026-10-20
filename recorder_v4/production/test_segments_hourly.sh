@@ -3,7 +3,8 @@
 # order and size (attempts), one session-hour per unit, backoff, consecutive deferrals, exit 4, restore yielding (before
 # and during a batch, also between two sessions of one hour), the off switch, the maintenance window, disk, live or
 # unknown stage scopes, the lock, the gated and bounded sweep, the bounded upload and its retry, stale views, G10=off,
-# the lease, log rotation, restore_test.sh's flag, and the sweep in its own capped scope (#138r1).  Stubs: python3
+# the lease, log rotation, restore_test.sh's flag, the sweep in its own capped scope (#138r1), and the package copy
+# checked against its manifest before a batch (#160r2, case O).  Stubs: python3
 # (segments_unit.py: exit codes from a table), sudo (runs the command at the end of a scope line), flock, systemctl,
 # df, rclone, nice, timeout.  Run from recorder_v4/production (an LF export):  bash test_segments_hourly.sh
 set -u
@@ -16,6 +17,8 @@ setup() {   # setup K... : chunks of the hours K hours ago in session SID
   SB=$(mktemp -d); export SB SID
   mkdir -p $SB/bin $SB/home/rv4_quality/segments $SB/raw/dev/session_$SID
   : > $SB/home/rv4_quality/g10_bound.py; : > $SB/rc.table; : > $SB/py.calls; : > $SB/rclone.calls
+  mkdir -p $SB/home/rv4_7b; echo "x = 1" > $SB/home/rv4_7b/raw_replay.py                 # a coherent package copy
+  (cd $SB/home/rv4_7b && sha256sum -b raw_replay.py > SHA256SUMS)
   for k in "$@"; do : > $SB/raw/dev/session_$SID/pm_${SID}_$(hr $k)_001.jsonl.gz; done
   cat > $SB/bin/python3 <<'EOF'
 #!/bin/bash
@@ -164,6 +167,15 @@ for i in $(seq 1 4000); do printf 'zz_%s_2026010100_%03d.jsonl.gz\n' $i 1; done 
 ok=1; for i in 1 2 3 4 5; do : > $SB/py.calls; rm -rf $(Q)/segments/session_$SID $(Q)/segments/.backoff; FAKE_H=12 go
   [ "$(units)" = "$H6" ] || ok=0; done
 check "the hour with chunks is found on every one of 5 runs" '[ $ok = 1 ]'
+rm -rf $SB
+
+echo "O: the package copy does not match its manifest -> no batch, a record; matching again -> the batch runs (#160r2)"
+setup 6; echo "x = 2" > $SB/home/rv4_7b/raw_replay.py; FAKE_H=12 go
+check "a changed file: no sweep, no unit, the record" '[ ! -s $SB/py.calls ] && grep -q "does not match its manifest" $SB/out.txt'
+rm -f $SB/home/rv4_7b/SHA256SUMS; FAKE_H=12 go
+check "a missing manifest: no sweep, no unit" '[ ! -s $SB/py.calls ]'
+(cd $SB/home/rv4_7b && sha256sum -b raw_replay.py > SHA256SUMS); FAKE_H=12 go
+check "coherent again: the sweep and the unit run" 'grep -q "^sweep" $SB/py.calls && [ "$(units)" = "$H6" ]'
 rm -rf $SB
 
 [ $fail = 0 ] && echo "ALL PASS" || { echo "FAILURES"; exit 1; }

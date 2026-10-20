@@ -1,25 +1,30 @@
 #!/bin/bash
-# The lean loss_intervals into the aux/quality package copy (QMS #159/#160/#160r1; DESIGN_QUALITY_OPS.md A18): replaces
-# raw_replay.py, test_recorder_v4.py and SHA256SUMS in /home/ubuntu/rv4_7b.  The aux recorder (which runs from this
-# copy) does not import raw_replay, so it is not restarted; the main recorder (/home/ubuntu/rv4) is not touched.
+# The lean loss_intervals into the aux/quality package copy (QMS #159/#160/#160r1/#160r2; DESIGN_QUALITY_OPS.md A18):
+# replaces raw_replay.py, test_recorder_v4.py and SHA256SUMS in /home/ubuntu/rv4_7b.  The aux recorder (which runs from
+# this copy) does not import raw_replay, so it is not restarted; the main recorder (/home/ubuntu/rv4) is not touched.
+#   - Consumption fails closed (#160r2): the only reader of these files, the validation worker (segments_hourly.sh,
+#     under the heavy lock), refuses a batch while the copy does not match its manifest.  Every mixed state fails that
+#     check.  The preflight requires that worker version (install_worker_pkgcheck.sh first).
 #   - The whole run is in its own session (setsid: no terminal signal reaches it).  It owns the installer lock
-#     $R/.install_pkg_lean.lock for its whole lifecycle, and it creates its records directory exclusively
-#     (QMS #160 R2).
+#     $R/.install_pkg_lean.lock for its whole lifecycle and creates its records directory exclusively (#160 R2).
 #   - Pinned old and new files; the copy must match its current manifest first (sha256sum -c).
-#   - A supervisor takes the aux watch's lock AND the worker's heavy lock once, and holds them until the change is
-#     done or restored and verified (QMS #160 R1).  It runs the locked phase as a child.  Whenever a change was
-#     recorded without done or a verified restore (the child killed, or die() killed inside its restore), the
-#     supervisor restores and verifies the old manifest itself, under the same locks.  INT, TERM, HUP and PIPE are
-#     ignored from the supervisor down, so only SIGKILL ends the locked phase early.
+#   - Both locks (the aux watch's and the worker's heavy lock) are taken once by root flock processes.  setpriv drops
+#     to ubuntu without closing descriptors (sudo would close them), so the supervisor AND the locked phase hold both
+#     locks.  Either one alone keeps them held (#160r2).
+#   - The supervisor runs the locked phase as a child.  Whenever a change was recorded without done or a verified
+#     restore (the child killed, or die() killed inside its restore), it restores under the same locks, with up to 3
+#     attempts.  INT, TERM, HUP and PIPE are ignored from the supervisor down.
 #   - Inside the locks, the locked phase:
 #       - checks the pins and the manifest again;
 #       - backs up the three files (each backup validated);
 #       - replaces them atomically;
 #       - verifies the new manifest and the import.
-#   - If the supervisor itself is SIGKILLed, its locks are released.  The session then takes both locks again and
-#     restores, or reports RESTORE INCOMPLETE.  Only in that case can a job waiting on a lock see a partly replaced
-#     package.
-# The modes --supervise, --locked and --recover are internal.
+#   - The locks are released before a verified outcome only when BOTH the supervisor and the locked phase are
+#     SIGKILLed, or when every restore attempt failed (#160r1 RC2).  The worker then refuses the mixed copy.
+#   - The session then takes the locks again: a completed install is never undone (done is kept), else it restores
+#     (3 attempts).  Failing that, RESTORE INCOMPLETE: the records stay, a rerun refuses, and the worker keeps refusing
+#     until "bash install_pkg_lean.sh --rescue" succeeds (the same recovery, under the installer lock and both locks).
+# The modes --session, --supervise, --locked, --recover and --rescue-session are internal.
 # The workstation first copies the three files and this script into /home/ubuntu/rv4_pkg_lean_incoming/.
 # Run as: bash /home/ubuntu/rv4_pkg_lean_incoming/install_pkg_lean.sh
 set -u -o pipefail
@@ -27,6 +32,7 @@ umask 022
 I=/home/ubuntu/rv4_pkg_lean_incoming; P=/home/ubuntu/rv4_7b; Q=/home/ubuntu/rv4_quality; R=/home/ubuntu/rv4prod_records
 L=$R/install_pkg_lean; ILOCK=$R/.install_pkg_lean.lock; AUXLOCK=/var/lib/rv4_auxwatch/.lock; HEAVY=$Q/.heavy.lock
 FILES="raw_replay.py test_recorder_v4.py SHA256SUMS"
+WORKER=b0b11474f45f071496b0cac3b3dbec8b72b7c2844bfb449bd7ad1646f7f1bed4   # segments_hourly.sh with the manifest check
 SELF=$(readlink -f "$0")
 old() { case $1 in
   raw_replay.py) echo b2f67714bfef12b193e4be9bc7a420f65b33f8a0c62b18672ba0b1e0906972fc;;
@@ -39,7 +45,7 @@ new() { case $1 in
   SHA256SUMS) echo 567e8c36d894cf81e821c2594a9aeb395b11ffdcfd81fddc51fcfe83c82c86d1;;
   esac; }
 
-restore() {
+restore_once() {
   local ok=1 f
   if [ -e $L/mutated ]; then
     for f in $(tac $L/mutated); do
@@ -49,6 +55,14 @@ restore() {
     (cd $P && sha256sum -c --quiet SHA256SUMS) || ok=0
   fi
   [ $ok = 1 ] && date -u +%FT%TZ > $L/restored.ok
+}
+restore() {                                 # up to 3 attempts; restored.ok only after a verified old copy
+  local k
+  for k in 1 2 3; do
+    restore_once && return 0
+    echo "restore attempt $k failed" >> $L/stopped.txt; [ $k = 3 ] || sleep 2
+  done
+  return 1
 }
 die() {
   echo "STOP: $*" >&2; echo "$*" >> $L/stopped.txt
@@ -63,23 +77,41 @@ preflight() {
     [ "$(sha256sum $P/$f | cut -c1-64)" = "$(old $f)" ] || { echo "the installed $f is not the expected version"; return 1; }
   done
   (cd $P && sha256sum -c --quiet SHA256SUMS) || { echo "the package copy does not match its manifest"; return 1; }
+  [ "$(sha256sum $Q/segments_hourly.sh | cut -c1-64)" = "$WORKER" ] \
+    || { echo "the worker's package check (install_worker_pkgcheck.sh) is not installed"; return 1; }
   python3 -I -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" $I/raw_replay.py || { echo "syntax"; return 1; }
 }
-locks() { sudo -n flock -w 600 $AUXLOCK sudo -n -u ubuntu flock -w 3600 $HEAVY bash "$SELF" "$@"; }
+locks() {   # both locks held by root flock processes; setpriv keeps their descriptors for every process below
+  sudo -n flock -w 600 $AUXLOCK flock -w 3600 $HEAVY setpriv --reuid=ubuntu --regid=ubuntu --init-groups \
+    bash "$SELF" "$@"
+}
 
 case "${1:-}" in
   "") exec setsid -w bash "$SELF" --session ;;
   --session) ;;
-  --recover) restore && exit 0; exit 1 ;;
-  --supervise)                               # both locks are held from here until this returns (QMS #160 R1)
+  --rescue) exec setsid -w bash "$SELF" --rescue-session ;;
+  --rescue-session)                          # after a RESTORE INCOMPLETE: recover under the installer lock and both locks
+    trap '' HUP PIPE
+    exec 8>>$ILOCK || exit 1
+    flock -n 8 || { echo "STOP: another install_pkg_lean.sh run holds $ILOCK" >&2; exit 1; }
+    [ -e $L/mutated ] || { echo "STOP: no recorded change in $L to recover" >&2; exit 1; }
+    locks --recover
+    [ -e $L/done ] && { echo "the install had completed; nothing restored"; exit 0; }
+    [ -e $L/restored.ok ] && { echo "the old package files are back (verified)"; exit 0; }
+    echo "RESTORE INCOMPLETE: see $L" >&2; exit 1 ;;
+  --recover)                                 # never undoes a completed install
+    [ -e $L/done ] && exit 0
+    [ -e $L/restored.ok ] && exit 0
+    restore && exit 0; exit 1 ;;
+  --supervise)
     trap '' INT TERM HUP PIPE
     bash "$SELF" --locked
     rc=$?
     [ -e $L/done ] && exit 0
     if [ -e $L/mutated ] && [ ! -e $L/restored.ok ]; then
-      echo "the locked phase ended after a change without a verified restore (exit $rc); restored under the same locks" \
+      echo "the locked phase ended after a change without a verified restore (exit $rc); restoring under the same locks" \
         >> $L/stopped.txt
-      restore || true
+      restore || echo "every restore attempt under the supervisor failed" >> $L/stopped.txt
     fi
     exit 1 ;;
   --locked)
@@ -115,11 +147,17 @@ stop() { echo "STOP: $*" >&2; echo "$*" >> $L/stopped.txt; date -u +%FT%TZ > $L/
 why=$(preflight) || stop "$why"
 locks --supervise
 rc=$?
-[ -e $L/done ] && { echo "the lean loss_intervals installed into $P; records in $L"; exit 0; }
-if [ -e $L/mutated ] && [ ! -e $L/restored.ok ]; then          # the supervisor was SIGKILLed, or its restore failed
-  echo "the supervised phase ended after a change without a verified restore (exit $rc)" >> $L/stopped.txt
+if [ ! -e $L/done ] && [ -e $L/mutated ] && [ ! -e $L/restored.ok ]; then
+  # both supervised processes were SIGKILLed, or every restore under the supervisor failed: the locks again
+  echo "the supervised phase ended without done or a verified restore (exit $rc); recovering under the locks again" \
+    >> $L/stopped.txt
   locks --recover
-  [ -e $L/restored.ok ] || echo "RESTORE INCOMPLETE (or the locks were not obtained for it): see $L" >&2
+fi
+[ -e $L/done ] && { echo "the lean loss_intervals installed into $P; records in $L"; exit 0; }
+[ -e $L/restored.ok ] && [ -e $L/stopped.txt ] && exit 1
+if [ -e $L/mutated ]; then
+  echo "RESTORE INCOMPLETE (or the locks were not obtained for it): see $L; the worker refuses the copy until" \
+       "'bash $SELF --rescue' succeeds" >&2
   exit 1
 fi
 [ -e $L/stopped.txt ] && exit 1

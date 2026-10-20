@@ -940,6 +940,47 @@ installer is blocked by two findings:
     verbatim old function).  Every gap is explained when the declared counts close.  The package and its manifest
     are unchanged.
 
+**#160r1: REVISE.**  R2 is resolved, and child-death recovery is repaired.  Two points block:
+- RC1: case K showed an eventual restore, not exclusion.  After the supervisor's death, a waiting consumer could use a
+  mixed copy, and no consumer checks the copy against its manifest.
+- RC2 (my mis-framing): a SIGKILL is not the only gap.  A failed restore also released the locks (`restore || true`,
+  then exit).
+**#160r2.**
+- Consumption fails closed.  The only reader of these files is the worker (segments_hourly.sh): G10 and segments.py,
+  through PKG.  Under the heavy lock, before anything in a batch, it runs `sha256sum -c --quiet --strict SHA256SUMS`
+  in the copy.
+  - A mismatch or a missing manifest means no sweep and no unit, only a log record; every later run checks again.
+  - Every mixed state of the three files fails this check.  SHA256SUMS lists raw_replay.py and test_recorder_v4.py,
+    and it is replaced last and restored first.
+  - Worker harness case O (3 checks).
+  - It goes in first, by install_worker_pkgcheck.sh: one file, an atomic rename, the same lifecycle pattern.  Its
+    harness has 10 cases, ALL PASS on the box.
+  - install_pkg_lean.sh's preflight requires it (case P).
+- Both locks are held as long as any installer process lives.
+  - The lock chain is two root flock processes, then setpriv, which drops to ubuntu without closing descriptors (sudo
+    would close them).  So the supervisor and the locked phase each inherit both lock descriptors.
+  - Checked on the box: both lock files are open in the ubuntu process, held while it runs, and released after.
+  - A surviving locked phase keeps the consumers and the session's recovery waiting:
+    - K: it completes, and nothing is undone (--recover never undoes done);
+    - K2: it fails and restores.
+- Restores:
+  - 3 attempts under the supervisor; restored.ok is written only after a verified old copy.
+  - The locks are released before a verified outcome only when both supervised processes are SIGKILLed (M), or when
+    every restore attempt failed (N).  The worker then refuses the mixed copy.
+  - The session re-takes the locks for 3 more attempts.  Failing that: RESTORE INCOMPLETE, the records kept, a rerun
+    refuses, and `--rescue` recovers under the installer lock and both locks.
+- The aux recorder runs from rv4_7b but reads none of the three files.
+  - Its import closure within rv4_7b is rv4_aux, book_poller, raw_capture, recorder_v4_proposed and
+    ref_meta_outcome.
+  - None of these refers to SHA256SUMS, raw_replay or test_recorder_v4, or imports dynamically (checked on the box,
+    AST closure and grep).
+  - The harness's aux-lock consumer still applies the worker's check.
+- Harness (on the box, the real flock and setsid): 16 cases (A-P), ALL PASS.
+  - M: both supervised processes are killed between replacements while a heavy-lock and an aux-lock consumer wait.
+    Neither used a mixed copy.
+  - N: every restore fails (6 attempts) while the consumers wait.  Both refused the mixed copy; there is no
+    restored.ok; the records are kept; a rerun refused; --rescue restored and verified.
+
 ## A19. Label build memory (QMS #161): the label runner killed every 10 minutes since 2026-10-20 13:51 UTC
 **#161: APPROVE, no required changes** (Astra, header-verified; design and code in one round).  **INSTALLED
 2026-10-20 15:22:53 UTC** (install_labels_mem.sh, exit 0; eligibility.py 7dcc2725...).  Astra's notes are applied
