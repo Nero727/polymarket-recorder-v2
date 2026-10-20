@@ -778,3 +778,42 @@ overstated):
   To be corrected in the analysis round.
 - Next: the analysis after >= 24 h, per #157 R1/R2 (observed backlog / no observed backlog / insufficient evidence,
   per close, with the codes separate).
+
+## A18. G10 memory: the root cause and an exact lean fix (design for QMS #159; Astra #156 priority 2)
+**Profile (g10_profile.py; hour 2026102004; the G10 scope of 500 MiB under the heavy lock; tracemalloc 1 frame;
+2026-10-20).**
+- RSS was flat at about 100 MiB (20 MiB traced) for 1005 s.  Then the replay phase began, and RSS grew about
+  2 MiB/s (224 -> 337 MiB in 60 s) until the scope killed the process at 13:17:31 (anon-rss 509 MB).
+- Growing allocation sites: json decoder objects (661k, 28 MiB and rising), raw_replay.py:445 (16 MiB in 5 objects,
+  doubling), book_verify.py:73 (_dec Decimals, 324k, 32 MiB, flat).  tracemalloc's own tables inflate RSS; the
+  ratios hold.
+**Root cause:** raw_replay.loss_intervals (called by book_verify._ConnReplay for pm and for pmb) builds
+`seen = set(every envelope ordinal of every stream)` over the view and then `sorted(seen)`.
+- Ordinals per 3-hour view (manifest raw_lines): 2026101919, which passed, 4,996,059; 2026102004 6,090,711;
+  2026102011 5,995,830 (failed).  pm alone is 3.7-4.6 M and spot 1.2-1.5 M.
+- A set of about 6 M ints plus its sorted list is roughly 350-480 MB.  With the ~100 MB baseline that crosses
+  500 MiB right where the data volume put the busy hours.
+**Fix (exact):** loss_intervals keeps its semantics; only how the ordinals are enumerated changes.
+- Each stream's ordinals are merged lazily (heapq.merge over per-stream generators).  A repeat of the previous
+  ordinal is skipped (the set deduplicated it).  The gaps are computed on the fly, the leading gap (1 .. first-1)
+  included, in constant memory.
+- Precondition: every stream's ordinals are non-decreasing (iter_envelopes sorts them; g10_bound's ChunkStream
+  enforces it).  If any stream yields a smaller ordinal than its previous one, the function falls back to the
+  original set-and-sort computation.
+- So the output is identical for every input; only the peak memory differs.
+**Where:**
+- (a) in the package, raw_replay.py: the fix sits at the source, for every caller.  SHA256SUMS changes, so the G10
+  binding records the new rule version by itself; the package tests must pass.  It is installed into rv4_7b under
+  the heavy lock AND the aux lock (A10 rule).  Neither recorder imports raw_replay (checked: recorder_v4_proposed.py,
+  rv4_aux.py, raw_capture.py).
+- (b) an override in g10_bound.py, with the patch identity added to the G10 binding.
+- My recommendation is (a).
+**Validation before adoption:**
+- unit tests: old against new on random multi-stream ordinal sets (leading, interior and trailing gaps; repeats
+  across streams; declared intervals of every kind; unsorted input -> the fallback), with identical output;
+- on the box, in a scratch run of the G10 scope: a quiet hour, old against new, with identical G10 evidence apart from
+  the binding's package hash.  Then a busy hour (2026102004 or later) with the new code only, RSS sampled without
+  tracemalloc.
+- Adopt only if the busy hour completes inside 500 MiB.  If it does not, the next allocation site is profiled
+  (BookReplay and the _ConnReplay structures) and a further design follows; nothing else changes meanwhile.
+**Questions:** Q1 is the equivalence argument sound?  Q2 (a) or (b)?  Q3 is the validation sufficient?
