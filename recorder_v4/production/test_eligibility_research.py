@@ -572,3 +572,39 @@ def test_the_binance_reader_checks_the_chunks_and_ids(tmp_path):
     f.write_bytes(f.read_bytes() + b"x")                                     # a tampered chunk
     with pytest.raises(R.IntegrityError):
         list(R.events(it, roots))
+
+
+def add_duplicate(roots, same):
+    """Adds a second receipt of trade 2 inside W (same or other content) to H's spot chunk, and rebinds bin_windows'
+    evidence to the changed chunk with count 3 -- a label that matches the chunks except for the conflict."""
+    f = roots["raw"] / f"session_{SID}" / f"spot_{SID}_{H}_001.jsonl.gz"
+    lines = [x.rstrip("\r") for x in gzip.decompress(f.read_bytes()).decode().splitlines()]
+    p = trade(2, 5) if same else dict(trade(2, 5), p="2")
+    lines.append(json.dumps({"v": "raw1", "s": SID, "st": "spot", "f": "BIN_TRADE", "e": 1, "o": 105, "t": W + 6,
+                             "m": m(W + 6), "k": "msg", "pt": "text", "p": json.dumps(p)}, separators=(",", ":")))
+    f.write_bytes(gzip.compress("".join(x + "\n" for x in lines).encode()))     # bytes: LF on every platform
+    bp = roots["bw"] / f"bin_windows_{SID}_{H}.json"
+    doc = json.loads(bp.read_text())
+    for c in doc["binding"]["chunks"]:
+        if c["file"] == f.name:
+            c["gz_sha256"] = hashlib.sha256(f.read_bytes()).hexdigest()
+    doc["windows"][0]["count"] = 3
+    bp.write_text(json.dumps(doc))
+
+
+def test_the_binance_reader_rejects_conflicting_duplicates_and_keeps_identical_ones(tmp_path):    # #158 R1
+    roots, drive = world(tmp_path / "a")
+    add_duplicate(roots, same=False)
+    produce(tmp_path / "a", roots, drive)
+    it = bt_item(tmp_path / "a", roots)
+    assert it["state"] == "eligible"                                           # the (fake) evidence missed it
+    got = []
+    with pytest.raises(R.IntegrityError, match="conflicting content"):
+        for e in R.events(it, roots):
+            got.append(e)
+    assert got == []                                                           # nothing yielded before the error
+    roots, drive = world(tmp_path / "b")
+    add_duplicate(roots, same=True)                                            # the control: an identical duplicate
+    produce(tmp_path / "b", roots, drive)
+    evs = list(R.events(bt_item(tmp_path / "b", roots), roots))
+    assert [e["event"]["t"] for e in evs] == [2, 2, 3]

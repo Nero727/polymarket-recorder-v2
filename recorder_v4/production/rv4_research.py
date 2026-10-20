@@ -49,7 +49,9 @@ events(), trades_tape_main: every last_trade_price event of the leg's asset in a
 events(), binance_trades: every BTCUSDT trade event of S's spot chunks bound in the label (each verified against its
   gz_sha256 before it is read; every line parsed) with m in [m0, m1), as `data`, in m order.  While reading, the reader
   checks the label's ids itself: the ids are first..last without a gap, their count is the label's, the predecessor
-  first-1 was received at m < m0 and the successor last+1 at m >= m1; any mismatch raises IntegrityError.  Claim:
+  first-1 was received at m < m0 and the successor last+1 at m >= m1, and no trade id of any bound chunk (the
+  witnesses included) was received with differing content (the raw payload, bin_windows.py's rule; identical
+  duplicates stay and count, #158 R1); any mismatch raises IntegrityError before any record is yielded.  Claim:
   no trade id between the received predecessor and successor is missing from S's capture, and the tape is exactly the
   ids S received in [m0, m1).  Not claimed: trade-time completeness or a delay bound.
 For every use: every pm chunk read is a chunk of the view, verified against the label's bound gz_sha256 before it is
@@ -399,7 +401,7 @@ def binance_events(win: dict, raw_session: Path, m0: int, m1: int) -> Iterator[d
     ids = (win.get("binance_trades") or {}).get("ids")
     if not isinstance(ids, dict) or not ids.get("chunks") or (ids.get("m0"), ids.get("m1")) != (m0, m1):
         raise IntegrityError("the label has no binance_trades ids for this window's mapping")
-    out, span = [], {}
+    out, span, content = [], {}, {}
     for c in sorted(ids["chunks"], key=lambda c: str(c.get("file"))):
         p = raw_session / str(c.get("file"))
         try:
@@ -424,6 +426,8 @@ def binance_events(win: dict, raw_session: Path, m0: int, m1: int) -> Iterator[d
                     if m0 <= env["m"] < m1:
                         raise IntegrityError(f"a malformed BIN_TRADE message in W at m {env['m']}")
                     continue
+                if content.setdefault(ev["t"], env["p"]) != env["p"]:     # #158 R1: the producer's rule, the raw
+                    raise IntegrityError(f"trade id {ev['t']} was received with conflicting content")  # payload
                 lo, hi = span.get(ev["t"], (env["m"], env["m"]))
                 span[ev["t"]] = (min(lo, env["m"]), max(hi, env["m"]))
                 if m0 <= env["m"] < m1:
@@ -508,7 +512,8 @@ def export(dest_dir, items: list, roots: dict, override: Optional[Override] = No
                 n += 1
             read.append({k: it.get(k) for k in ("window_ts", "session", "leg", "state", "label_file", "label_sha256",
                                                 "label_version", "mode")}
-                        | {"records": n, **details(it), "view_chunks": it["_win"].get("view_chunks")})
+                        | {"records": n, **details(it), "view_chunks": it["_win"].get("view_chunks")
+                           if it["use"] not in LEGLESS else (it["_win"][it["use"]].get("ids") or {}).get("chunks")})
     manifest = {"tool": "rv4_research.py", "tool_sha256": sha256(Path(__file__)), "rule_version": RULE,
                 "use": items[0]["use"] if items else None, "time_domain": "D_m (session CLOCK_MONOTONIC ns)",
                 "status": "nonconforming" if override else "conforming",

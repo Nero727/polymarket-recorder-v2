@@ -19,7 +19,7 @@ old() { case $1 in
   esac; }
 new() { case $1 in
   eligibility.py) echo c587555c467cce3c7ee189b6c4a465ef35c8b0f10f1da2c0c0efc549fc153ffa;;
-  rv4_research.py) echo d9b5854055988fecee809a830f3fa64d3fd17dbb326ed1224974505fa317d9bb;;
+  rv4_research.py) echo 2ada844a9d7b1c449fe7d32153b69cfb18243fb8d4960b2923c0eb7d0135ba62;;
   rv4_summary.py) echo 969cedf00f756d172db8033c4f379fdddcb584c066065f87689b2844fc2e9a62;;
   esac; }
 
