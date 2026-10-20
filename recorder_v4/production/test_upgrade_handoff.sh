@@ -9,8 +9,12 @@
 #   2  the worker is upgraded (install_worker_pkgcheck.sh);
 #   3  the package install, with an injection that would leave a mixed copy (both supervised processes killed
 #      between replacements), while the old invocation stays paused: (a) the process scan fails with no output and
-#      a nonzero exit; (b) the scan reports itself incomplete; (c) the real root scan finds the old invocation.  Each
-#      is a STOP before any change (#160r3);
+#      a nonzero exit; (b) the scan reports itself incomplete; (d-f) the ACTUAL scanner, with an OS error injected
+#      at the old invocation's /proc entries -- EACCES on listing its descriptors, EIO on reading their links, EPERM
+#      on the stat of its worker descriptor, each with the follow-up lookups (stat of /proc/PID, lstat of the
+#      descriptor) failing the same way -- reports INCOMPLETE, exit 2 (#160r4); (g) real ENOENTs (a pid and a
+#      descriptor that do not exist, added to the listings) are skipped as gone, and the old invocation is still
+#      found; (c) the real root scan finds the old invocation.  Each is a STOP before any change (#160r3, #160r4);
 #   4  the old invocation is released: its batch runs only on the coherent old copy;
 #   5  with no old invocation left, the package install with every restore failing leaves a mixed copy: the new
 #      worker refuses it (no stage); --rescue restores; the new worker runs again on the coherent copy;
@@ -78,6 +82,9 @@ if [[ "$*" == *systemd-run* ]]; then while [ $# -gt 0 ] && [ "$1" != python3 ]; 
 if [ "$1" = /usr/bin/python3 ] && [ "$2" = -I ] && [ "$3" = - ]; then          # the installer's process scan
   [ -e $SB/scan_fails ] && { cat > /dev/null; exit 1; }                         # no output, nonzero
   [ -e $SB/scan_incomplete ] && { cat > /dev/null; echo "INCOMPLETE /proc/1/fd: simulated"; exit 2; }
+  if [ -e $SB/scan_inject ]; then                      # the actual scanner, as root, after an OS-error injection preamble
+    { cat $SB/inject.py; cat; } | /usr/bin/sudo -n "$@"; exit $?
+  fi
   exec /usr/bin/sudo -n "$@"                                                    # the real scan, as root
 fi
 exec "$@"
@@ -85,7 +92,7 @@ EOF
 cat > $SB/bin/flock <<'EOF'
 #!/bin/bash
 if [ -e $SB/pause_old ] && [ "$1" = -n ] && [ "$2" = 9 ]; then        # the old worker, right before its lock attempt
-  touch $SB/old_at_lock; while [ -e $SB/pause_old ]; do sleep 0.1; done
+  echo $PPID > $SB/old_pid; touch $SB/old_at_lock; while [ -e $SB/pause_old ]; do sleep 0.1; done
 fi
 exec $REAL_FLOCK "$@"
 EOF
@@ -116,6 +123,44 @@ pkg() { bash $IP/install_pkg_lean.sh "$@" > $SB/pkg_out.txt 2>&1; echo $?; }
 olds() { for f in $FILES; do cmp -s $OLD_DIR/$f $P/$f || return 1; done; (cd $P && sha256sum -c --quiet SHA256SUMS); }
 news() { for f in $FILES; do cmp -s $IP/$f $P/$f || return 1; done; (cd $P && sha256sum -c --quiet SHA256SUMS); }
 LP=$R/install_pkg_lean
+cat > $SB/inject.tmpl <<'EOF'
+import errno as _e, os as _os
+_MODE, _PID = "@MODE@", "@PID@"
+_listdir, _readlink, _stat, _lstat = _os.listdir, _os.readlink, _os.stat, _os.lstat
+_mine = "/proc/" + _PID + "/fd"
+_ERR = {"listdir_eacces": _e.EACCES, "readlink_eio": _e.EIO, "stat_eperm": _e.EPERM}.get(_MODE)
+def _probe(p):        # the follow-up lookups a disappearance probe would make fail with the same error (#160r4)
+    return _ERR is not None and (p == "/proc/" + _PID or p.startswith(_mine + "/"))
+def _raise(code, p):
+    raise OSError(code, _os.strerror(code), p)
+def listdir(p="."):
+    if p == _mine and _MODE == "listdir_eacces":
+        _raise(_e.EACCES, p)
+    out = _listdir(p)
+    if _MODE == "gone" and p == "/proc":
+        out = out + ["999999999"]                 # no such process: listing its descriptors gives a real ENOENT
+    if _MODE == "gone" and p == _mine:
+        out = out + ["99999"]                     # no such descriptor: reading its link gives a real ENOENT
+    return out
+def readlink(p, *a, **k):
+    if _MODE == "readlink_eio" and p.startswith(_mine + "/"):
+        _raise(_e.EIO, p)
+    return _readlink(p, *a, **k)
+def stat(p, *a, **k):
+    if (_MODE == "stat_eperm" and p.startswith(_mine + "/")) or _probe(p):
+        _raise(_ERR or _e.EPERM, p)
+    return _stat(p, *a, **k)
+def lstat(p, *a, **k):
+    if _probe(p):
+        _raise(_ERR, p)
+    return _lstat(p, *a, **k)
+_os.listdir, _os.readlink, _os.stat, _os.lstat = listdir, readlink, stat, lstat
+EOF
+injected() {   # $1 mode: run the package install with the actual scanner under that injection
+  sed -e "s/@MODE@/$1/" -e "s/@PID@/$(cat $SB/old_pid)/" $SB/inject.tmpl > $SB/inject.py
+  touch $SB/scan_inject; rc=$(pkg); rm -f $SB/scan_inject
+}
+stopped_before() { [ "$rc" = 1 ] && [ ! -e $LP/mutated ] && [ -e $LP/unchanged.ok ] && olds; }
 
 echo "1: the old worker starts and pauses right before its lock attempt"
 touch $SB/pause_old; ( bash $Q/segments_hourly.sh > $SB/old_worker.log 2>&1; echo $? > $SB/old_rc ) &
@@ -134,6 +179,22 @@ echo "3b: an incomplete scan (exit 2) with the old invocation alive -> STOP befo
 touch $SB/scan_incomplete; rc=$(pkg); rm -f $SB/scan_incomplete
 check "exit 1, the scan named as incomplete, unchanged.ok, no mutation, the old coherent copy" \
   '[ "$rc" = 1 ] && grep -q "the process scan did not complete (exit 2)" $LP/stopped.txt && [ ! -e $LP/mutated ] && [ -e $LP/unchanged.ok ] && olds'
+echo "3d: the actual scanner, EACCES on listing the old invocation's descriptors -> INCOMPLETE, exit 2, STOP"
+injected listdir_eacces
+check "STOP before any change; the scan exit 2 with the old invocation's descriptor directory INCOMPLETE" \
+  'stopped_before && grep -q "the process scan did not complete (exit 2)" $LP/stopped.txt && grep -q "INCOMPLETE /proc/$(cat $SB/old_pid)/fd: \[Errno 13\]" $LP/stopped.txt'
+echo "3e: the actual scanner, EIO on reading the old invocation's descriptor links -> INCOMPLETE, exit 2, STOP"
+injected readlink_eio
+check "STOP before any change; the scan exit 2 with its descriptors INCOMPLETE (EIO)" \
+  'stopped_before && grep -q "the process scan did not complete (exit 2)" $LP/stopped.txt && grep -q "INCOMPLETE /proc/$(cat $SB/old_pid)/fd/[0-9]*: \[Errno 5\]" $LP/stopped.txt'
+echo "3f: the actual scanner, EPERM on the stat of the old worker descriptor -> INCOMPLETE, exit 2, STOP"
+injected stat_eperm
+check "STOP before any change; the scan exit 2 with that descriptor INCOMPLETE (EPERM)" \
+  'stopped_before && grep -q "the process scan did not complete (exit 2)" $LP/stopped.txt && grep -q "INCOMPLETE /proc/$(cat $SB/old_pid)/fd/[0-9]*: \[Errno 1\]" $LP/stopped.txt'
+echo "3g: real ENOENTs (a gone pid, a gone descriptor) are skipped; the old invocation is still found -> STOP"
+injected gone
+check "STOP before any change; the scan completed (no INCOMPLETE) and named the old invocation" \
+  'stopped_before && grep -q "older worker invocations still run: /proc/$(cat $SB/old_pid)/fd/" $LP/stopped.txt && ! grep -q "did not complete\|INCOMPLETE" $LP/stopped.txt'
 echo "3c: the real root scan -> it finds the old invocation, drains, STOPs before any change"
 rc=$(pkg); rm -f $SB/kill_both
 check "exit 1, older worker invocations named, no change recorded, unchanged.ok, the old coherent copy" \

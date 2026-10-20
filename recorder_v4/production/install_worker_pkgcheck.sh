@@ -103,11 +103,11 @@ esac
 trap '' HUP PIPE
 exec 8>>$ILOCK || { echo "STOP: cannot open $ILOCK; nothing changed" >&2; exit 1; }
 flock -n 8 || { echo "STOP: another install_worker_pkgcheck.sh run holds $ILOCK; nothing changed" >&2; exit 1; }
-ts=$(date -u +%Y%m%dT%H%M%SZ)
+ts=$(date -u +%Y%m%dT%H%M%S.%NZ)
 if [ -e $L ]; then
   { [ -e $L/restored.ok ] || [ -e $L/unchanged.ok ]; } && [ ! -e $L/done ] \
   || { echo "STOP: $L exists and is not a restored or unchanged failed run" >&2; exit 1; }
-  mv $L $L.failed_$ts || { echo "STOP: cannot move the failed run's records aside" >&2; exit 1; }
+  mv -T $L $L.failed_$ts || { echo "STOP: cannot move the failed run's records aside" >&2; exit 1; }
 fi
 mkdir -m 700 $L || { echo "STOP: cannot create $L" >&2; exit 1; }
 stop() { echo "STOP: $*" >&2; echo "$*" >> $L/stopped.txt; date -u +%FT%TZ > $L/unchanged.ok; exit 1; }   # nothing changed

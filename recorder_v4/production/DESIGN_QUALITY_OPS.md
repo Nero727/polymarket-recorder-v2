@@ -1040,6 +1040,34 @@ installer is blocked by two findings:
   for the workers only), so its first r4 run scanned unprivileged.  That run failed closed (exit 2 INCOMPLETE ->
   STOP), and the sed now applies to the workers only.
 
+**#160r4: REVISE.**  RC1-upgrade-handoff stays open: os.path.exists and lexists, used as the disappearance probe,
+return False on lookup errors too.  An examination error followed by a probe error therefore skipped a live old
+worker; "anything else is INCOMPLETE" was not implemented.  Accepted: the drain's handling of a nonzero scan exit, and
+both unchanged.ok fixes.
+**#160r5.**
+- The scanner has no second probe.  The failing call's own errno decides:
+  - ENOENT or ESRCH means the process or descriptor is gone (skipped);
+  - every other error is INCOMPLETE, with exit 2.
+  This applies to the listing of /proc/PID/fd, and to readlink and stat of each descriptor.
+- Before/after on the box (test_scan_errno.sh: the scanner extracted from each installer and run as root).  A live
+  process holds a replaced file (a deleted inode).  With no injection, both versions name it.  Under each injection,
+  the follow-up lookups (stat of /proc/PID, lstat of the descriptor) fail the same way:
+  - EACCES on listing its descriptors: the #160r4 scanner returned exit 0 with nothing found (the live holder
+    skipped); the new one returns exit 2 INCOMPLETE;
+  - EIO on readlink: likewise;
+  - EPERM on stat: likewise.
+- The handoff regression runs the actual scanner, with the paused old worker alive, under the same injections:
+  - 3d: EACCES on listing its descriptors;
+  - 3e: EIO on readlink;
+  - 3f: EPERM on stat.
+  Each gives exit 2 INCOMPLETE and a STOP before any change (unchanged.ok, no mutated, the coherent old copy).
+- 3g (genuine disappearance): a pid and a descriptor that do not exist are added to the listings, so their lookups
+  give real kernel ENOENTs.  They are skipped, the scan completes, it still names the old invocation, and the drain
+  STOPs.
+- The cases kept: 3a (no output, exit 1), 3b (incomplete, exit 2), 3c (the real root scan), and steps 4-6.  ALL PASS.
+- Also: the records directory is moved aside with mv -T and a nanosecond stamp in both installers.  Two failed runs in
+  one second would otherwise nest one directory inside the other; now a clash fails closed ("cannot move ... aside").
+
 ## A19. Label build memory (QMS #161): the label runner killed every 10 minutes since 2026-10-20 13:51 UTC
 **#161: APPROVE, no required changes** (Astra, header-verified; design and code in one round).  **INSTALLED
 2026-10-20 15:22:53 UTC** (install_labels_mem.sh, exit 0; eligibility.py 7dcc2725...).  Astra's notes are applied

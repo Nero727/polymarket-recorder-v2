@@ -94,11 +94,13 @@ preflight() {
 }
 old_workers() {   # QMS #160r2/#160r3 RC1: every descriptor of every live process, as root
   # Prints each /proc/PID/fd/N that holds an older segments_hourly.sh (the path, or the path " (deleted)", with another
-  # inode than the installed file).  Exit 0 only after a complete enumeration.  A process or descriptor that is gone
-  # when it is examined is skipped (it holds nothing).  Anything else that cannot be examined is printed as INCOMPLETE,
-  # with exit 2.  Any failure of sudo or python3 is a nonzero exit too.
+  # inode than the installed file).  Exit 0 only after a complete enumeration.  The failing call's own errno decides
+  # (#160r4): ENOENT or ESRCH means the process or descriptor is gone (skipped: it holds nothing); any other error is
+  # printed as INCOMPLETE, with exit 2.  There is no second existence probe.  Any failure of sudo or python3, or of the
+  # /proc listing or the stat of the installed file, is a nonzero exit too.
   sudo -n /usr/bin/python3 -I - "$Q/segments_hourly.sh" <<'PY'
-import os, sys
+import errno, os, sys
+GONE = (errno.ENOENT, errno.ESRCH)
 cur = sys.argv[1]
 st = os.stat(cur)
 key = (st.st_dev, st.st_ino)
@@ -110,8 +112,8 @@ for pid in os.listdir("/proc"):
     try:
         fds = os.listdir(d)
     except OSError as e:
-        if not os.path.exists("/proc/" + pid):
-            continue
+        if e.errno in GONE:
+            continue                                  # the process is gone
         gaps.append(d + ": " + str(e))
         continue
     for fd in fds:
@@ -122,8 +124,8 @@ for pid in os.listdir("/proc"):
                 continue
             s = os.stat(p)
         except OSError as e:
-            if not os.path.lexists(p):
-                continue
+            if e.errno in GONE:
+                continue                              # the descriptor or the process is gone
             gaps.append(p + ": " + str(e))
             continue
         if (s.st_dev, s.st_ino) != key:
@@ -201,11 +203,11 @@ esac
 trap '' HUP PIPE
 exec 8>>$ILOCK || { echo "STOP: cannot open $ILOCK; nothing changed" >&2; exit 1; }
 flock -n 8 || { echo "STOP: another install_pkg_lean.sh run holds $ILOCK; nothing changed" >&2; exit 1; }
-ts=$(date -u +%Y%m%dT%H%M%SZ)
+ts=$(date -u +%Y%m%dT%H%M%S.%NZ)
 if [ -e $L ]; then
   { [ -e $L/restored.ok ] || [ -e $L/unchanged.ok ]; } && [ ! -e $L/done ] \
   || { echo "STOP: $L exists and is not a restored or unchanged failed run" >&2; exit 1; }
-  mv $L $L.failed_$ts || { echo "STOP: cannot move the failed run's records aside" >&2; exit 1; }
+  mv -T $L $L.failed_$ts || { echo "STOP: cannot move the failed run's records aside" >&2; exit 1; }
 fi
 mkdir -m 700 $L || { echo "STOP: cannot create $L" >&2; exit 1; }
 stop() { echo "STOP: $*" >&2; echo "$*" >> $L/stopped.txt; date -u +%FT%TZ > $L/unchanged.ok; exit 1; }   # nothing changed
