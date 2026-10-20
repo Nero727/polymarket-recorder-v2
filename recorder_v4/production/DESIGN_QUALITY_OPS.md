@@ -891,6 +891,55 @@ overstated):
 **Questions:** Q1 does the build meet R1 and R2?  Q2 install now, given the CPU facts, or run more first?  Q3 is
 anything wrong in the installer?
 
+**#160: REVISE.**  The code meets #159 R1/R2, and the CPU increase is a non-blocking availability note.  The
+installer is blocked by two findings:
+- R1: the locks were released when the locked child died, before the parent re-took them for recovery.
+- R2: the records directory was not owned exclusively.
+**#160r1 (install_pkg_lean.sh rewritten; test_install_pkg_lean.sh rewritten for Linux).**
+- R1: a supervisor takes both locks once and holds them until done or a verified restore.
+  - It runs the locked phase as a child.  If a change was recorded without done or restored.ok (the child killed,
+    or die() killed inside its restore), the supervisor restores and verifies under the same locks.
+  - The whole run is in its own session (setsid -w), so no terminal signal reaches the lock holders.  INT, TERM, HUP
+    and PIPE are ignored from the supervisor down.
+  - Residual: only a SIGKILL of the supervisor itself releases the locks before a restore.  The session then re-takes
+    them and restores (case K).  In that window a waiting job could see a partly replaced package.
+  - The only reader of raw_replay in rv4_7b is the G10/segments stage under the heavy lock.  The aux recorder runs
+    from rv4_7b but does not import raw_replay.  No consumer checks the package against its manifest (segments.py
+    records the SHA256SUMS hash in the binding; it does not verify the files).
+- R2: the session owns $R/.install_pkg_lean.lock (flock -n on fd 8) for the whole lifecycle: the record-directory
+  check, archival, creation, preflight, mutation and recovery.  It creates $L with mkdir without -p.
+- Harness: it runs on the box (the real flock and setsid; a sandbox; stubbed sudo, a flock wrapper, python3, cp,
+  install, mkdir).  12 cases, 17 checks, ALL PASS.  The new cases:
+  - I: the locked phase is killed between replacements while a heavy-lock reader and an aux-lock reader wait.  Both
+    see only the old package, with a verified manifest, after restored.ok.
+  - J: a second invocation during a run stops at the installer lock and leaves the run's records untouched; the run
+    completes.
+  - K: the supervisor itself is killed; the session re-takes the locks and restores.
+  - L: a second invocation before the first has created its records stops at the installer lock; one run's records
+    only.
+- The same harness against 0ee5951's installer reproduces both defects:
+  - I fails: both readers saw the new raw_replay.py against the old manifest ("raw_replay.py: FAILED").
+  - L fails: two runs shared one records directory.
+  - G, H and K fail: there was no restore under the same locks.
+- Framing (#160): rc 0 means g10_bound completed and wrote its evidence, not that G10 passed.
+  - book_verify's overall result was False in all three runs.
+  - The recorded problems are of the view-cut kind, identical between old and new on the quiet hour: "no
+    poll_summary record (the poller did not shut down cleanly)", "4 records: series_end_without_start", and series
+    with no recorded scheduling end.
+  - The busy hour also has 2 comparable unexplained mismatches.  There is no old run of that hour (the old code is
+    OOM-killed there).
+  - Busy hour 2026102004, the same 3-hour view (gaps_compare.py, the heavy lock held, a 650M scope): the original
+    enumeration and the lean merge give identical gaps -- one leading gap 1..109,263,379 (the session's ordinals
+    before the view) and no interior gap; CPU 107.5 s (legacy) and 104.1 s (lean); peak RSS 558.1 MiB, from the
+    legacy set.  So that hour's loss intervals do not depend on the change, and its 2 mismatches are not produced
+    by it (loss_intervals is the only caller of ordinal_gaps; the rest of raw_replay is unchanged).
+- #160 non-blocking notes:
+  - iter(x) is not x proves repeatability only for the inspected sources (lists, ChunkStream); the docstring states
+    the contract.
+  - counts_close=True is now covered outside the package: test_loss_intervals_counts_close.py (3 cases, against the
+    verbatim old function).  Every gap is explained when the declared counts close.  The package and its manifest
+    are unchanged.
+
 ## A19. Label build memory (QMS #161): the label runner killed every 10 minutes since 2026-10-20 13:51 UTC
 **#161: APPROVE, no required changes** (Astra, header-verified; design and code in one round).  **INSTALLED
 2026-10-20 15:22:53 UTC** (install_labels_mem.sh, exit 0; eligibility.py 7dcc2725...).  Astra's notes are applied
