@@ -17,16 +17,30 @@ umask 022
 I=/home/ubuntu/rv4_wslag_incoming; LIB=/usr/local/lib/rv4prod; L=/home/ubuntu/rv4prod_records/install_wslag
 SD=/var/lib/rv4_wslag; UNITF=/etc/systemd/system/rv4-wslag.service; U=rv4-wslag.service
 pin() { case $1 in
-  ws_lag_sampler.py) echo 952168099f7f8f917350a92a83df8d0bdb3988ed6f6b9d57343945dd40766a6e;;
+  ws_lag_sampler.py) echo 7f8971f23beb0e1f21c4517bcbc5ad60049305bedc0294507ae69651eaa2c87a;;
   rv4-wslag.service) echo a535baf01cb0de727f9f50e3ff5e4ffdd4e505d34831e5a8e9983062aa34d4d6;;
   esac; }
 
+stopped() {                     # disable --now must succeed; then, within 30 s: inactive or failed (transitional states
+  local k st en                 # waited out, query errors fail closed), not enabled, and no sampler process left
+  sudo -n systemctl disable --now $U > $L/disable.out 2>&1 || { echo "disable --now failed" >> $L/stopped.txt; return 1; }
+  for k in $(seq 1 15); do
+    st=$(systemctl is-active $U 2>/dev/null); en=$(systemctl is-enabled $U 2>/dev/null)
+    if { [ "$st" = inactive ] || [ "$st" = failed ]; } && [ "$en" = disabled ] \
+        && ! pgrep -f "$LIB/ws_lag_sampler.py" > /dev/null; then
+      return 0
+    fi
+    sleep 2
+  done
+  echo "the sampler was not verified stopped and disabled (state '$st', enabled '$en')" >> $L/stopped.txt
+  return 1
+}
 restore() {
   local ok=1 n
   if [ -e $L/mutated ]; then
     for n in $(tac $L/mutated); do
       case $n in
-        enable) sudo -n systemctl disable --now $U > /dev/null 2>&1; [ "$(systemctl is-active $U)" != active ] || ok=0;;
+        enable) stopped || { ok=0; break; };;                    # #157r1 R3: nothing is moved or removed before
         reload) ;;
         unit) sudo -n rm -f $UNITF && sudo -n systemctl daemon-reload || ok=0;;
         statedir) [ ! -e $SD ] || sudo -n mv $SD $L/wslag.added_by_run || ok=0;;

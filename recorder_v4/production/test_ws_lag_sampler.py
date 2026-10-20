@@ -78,12 +78,65 @@ def test_sample_reads_sockets_counters_and_lifecycle(box):
     assert (m["cpu_some_us"], m["usage_us"], m["mem_b"], m["pgscan"], m["refault"]) == \
         (13843879448, 47605556572, 365416448, 34095324, 22178349)
     assert rec["u"]["recorder_v4_aux"]["socks"] == [[333, 2_000_000, 0, "01"]]
-    assert {e["inode"] for e in rec["ev"] if e["ev"] == "open"} == {111, 222, 333}
+    cps = {e["unit"]: e["socks"] for e in rec["ev"] if e["ev"] == "checkpoint"}      # the first sample: checkpoints
+    assert [i for i, _, _ in cps["recorder_v4"]] == [111, 222] and cps["recorder_v4_aux"][0][0] == 333
+    assert m["netns"] == "net:[4026531840]" and m["start"] == 639                # self-identifying samples
     assert rec["sys"] == {"cpu_some_us": 5000, "load1": 1.5}
-    box.unit(75599, 1178, "recorder_v4_aux", [])                               # the aux socket closed
+    box.unit(75599, 1178, "recorder_v4_aux", [(444, 0, 5)])                    # 333 closed, 444 opened
     rec, changed = s.sample()
-    assert not changed and rec["ev"] == [{"ev": "gone", "unit": "recorder_v4_aux", "inode": 333,
-                                          "remote": "CD221268:01BB", "last_rx": 2_000_000, "last_tx": 0}]
+    assert not changed and rec["ev"] == [
+        {"ev": "open", "unit": "recorder_v4_aux", "inode": 444, "local": "6801A8C0:9C40", "remote": "CD221268:01BB"},
+        {"ev": "gone", "unit": "recorder_v4_aux", "inode": 333, "remote": "CD221268:01BB", "last_rx": 2_000_000,
+         "last_tx": 0}]
+
+
+def test_incomplete_observations_are_unknown_and_infer_nothing(box, monkeypatch):     # #157r1 R1
+    box.unit(655, 639, "recorder_v4", [(111, 0, 0), (222, 0, 0)])
+    box.unit(75599, 1178, "recorder_v4_aux", [(333, 0, 0)])
+    s = sampler(box, {"recorder_v4": 655, "recorder_v4_aux": 75599})
+    s.sample()
+    real = W._readlink
+
+    def denied(p):
+        if str(p).replace("\\", "/").endswith("/655/fd/10"):
+            raise PermissionError(p)
+        return real(p)
+    monkeypatch.setattr(W, "_readlink", denied)
+    rec, _ = s.sample()
+    assert rec["u"]["recorder_v4"]["socks"] is None and any("fd 10" in e for e in rec["err"])
+    assert rec["ev"] == []                                                     # no gone event inferred
+    monkeypatch.setattr(W, "_readlink", real)
+    (box.proc / "75599" / "net" / "tcp6").unlink()                             # one family unreadable
+    rec, _ = s.sample()
+    assert rec["u"]["recorder_v4_aux"]["socks"] is None and rec["ev"] == []
+    box.unit(75599, 1178, "recorder_v4_aux", [(333, 0, 0)])                    # readable again, unchanged
+    rec, _ = s.sample()
+    assert rec["ev"] == [] and rec["u"]["recorder_v4"]["socks"] == [[111, 0, 0, "01"], [222, 0, 0, "01"]]
+
+
+def test_identity_scopes_the_lifecycle(box):                                   # #157r1 R2
+    box.unit(655, 639, "recorder_v4", [(111, 0, 0)])
+    box.unit(75599, 1178, "recorder_v4_aux", [(333, 0, 0)])
+    pids = {"recorder_v4": 655, "recorder_v4_aux": 75599}
+    t = {"v": 0.0}
+    s = sampler(box, pids, lambda: t["v"])
+    s.sample()
+    box.unit(75600, 9000, "recorder_v4_aux", [(333, 0, 0)])                    # a new process reusing inode 333
+    pids["recorder_v4_aux"] = 75600
+    t["v"] = W.PID_REFRESH_S
+    rec, changed = s.sample()
+    assert changed and [e["ev"] for e in rec["ev"]] == ["checkpoint"] and rec["ev"][0]["unit"] == "recorder_v4_aux"
+    pids["recorder_v4_aux"] = None                                             # the unit becomes unavailable
+    t["v"] = 2 * W.PID_REFRESH_S
+    rec, changed = s.sample()
+    assert changed and rec["u"]["recorder_v4_aux"] is None and s.ids["recorder_v4_aux"] is None
+    pids["recorder_v4_aux"] = 75600
+    t["v"] = 3 * W.PID_REFRESH_S
+    rec, _ = s.sample()
+    assert [e["ev"] for e in rec["ev"]] == ["checkpoint"]                      # back: a checkpoint, not "open"
+    box.proc.joinpath("655", "net", "tcp").write_text(HDR + row(0, "6801A8C0:9C41", "0672E636:01BB", 0, 0, 111))
+    rec, _ = s.sample()                                                        # same inode, another tuple
+    assert [e["ev"] for e in rec["ev"]] == ["gone", "open"]
 
 
 def test_failed_reads_are_null_never_zero(box):
@@ -166,10 +219,39 @@ def test_disk_guard_pauses_and_resumes(box, tmp_path):
             free["v"] = 20 * 2**30
         return free["v"]
     W.run(st, s, wall=c.wall, mono=c.mono, sleep=c.sleep, free=freef, max_lines=3)
-    ks = [x["k"] for x in lines(next(st.glob("wslag_*.jsonl")))]
-    assert ks[:2] == ["h", "pause"] and "resume" in ks and ks.count("s") == 3
-    res = next(x for x in lines(next(st.glob("wslag_*.jsonl"))) if x["k"] == "resume")
-    assert res["paused_s"] >= W.GUARD_EVERY_S
+    recs = lines(next(st.glob("wslag_*.jsonl")))
+    assert [x["k"] for x in recs][:3] == ["pause", "resume", "h"]             # nothing else during the pause
+    assert recs[1]["paused_s"] >= W.GUARD_EVERY_S and recs[2]["reason"] == "resume"
+    first = next(x for x in recs if x["k"] == "s")
+    assert [e["ev"] for e in first["ev"]] == ["checkpoint", "checkpoint"]     # tuples again after the resume
+
+
+def test_every_write_is_bounded(box, tmp_path, monkeypatch):                     # #157r1 R4
+    monkeypatch.setattr(W, "DIR_MAX_B", 20_000)
+    monkeypatch.setattr(W, "GUARD_BYTES", 2_000)
+    monkeypatch.setattr(W, "RESERVE_B", 500)
+    box.unit(655, 639, "recorder_v4", [(111, 0, 0)])
+    box.unit(75599, 1178, "recorder_v4_aux", [])
+    st = tmp_path / "st"
+    st.mkdir()
+    c = Clock(1792400000.0)
+    n = {"k": 0}
+
+    def pid_of(u):                                                             # identity churn: a new process
+        n["k"] += 1                                                            # on every refresh -> headers
+        return 655 if u == "recorder_v4" else 75599 + n["k"]
+    monkeypatch.setattr(W, "PID_REFRESH_S", 0.0)
+    real_identity = W.identity
+
+    def ident(proc, pid, errs):
+        r = real_identity(proc, 75599, errs) if pid > 75599 else real_identity(proc, pid, errs)
+        return {**r, "pid": pid}
+    monkeypatch.setattr(W, "identity", ident)
+    s = W.Sampler(box.proc, box.cg, pid_of, c.mono)
+    W.run(st, s, wall=c.wall, mono=c.mono, sleep=c.sleep, free=lambda: 20 * 2**30, max_iter=400)
+    size = W.dir_bytes(st)
+    assert size <= W.DIR_MAX_B + W.RESERVE_B + W.GUARD_BYTES + 2_000          # + at most one record beyond a check
+    assert [x["k"] for x in lines(next(st.glob("wslag_*.jsonl")))][-1] == "pause"
 
 
 def test_a_slow_sample_counts_missed_seconds(box, tmp_path):
@@ -183,6 +265,9 @@ def test_a_slow_sample_counts_missed_seconds(box, tmp_path):
 
     class Slow:
         proc, ids = base.proc, base.ids
+
+        def checkpoint_all(self):
+            base.checkpoint_all()
 
         def sample(self):
             n["k"] += 1

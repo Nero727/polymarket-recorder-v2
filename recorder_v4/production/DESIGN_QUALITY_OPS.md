@@ -737,3 +737,21 @@ closes rarely coincide (1 of 39), which is exactly the gap the union tape (H1) c
   recorders' sockets with no errors.
 - R4: withdrawn: close-time separation does not show union coverage.  The union interval rules of H1 (epoch
   evidence, both connections' gaps, actual overlap) decide completeness.  No recorder tuning from this evidence alone.
+**#157r1 REVISE, fixed (for #157r2):**
+- R1: an fd listing, an fd readlink error other than a closed fd, or a missing tcp or tcp6 table makes the unit's
+  socket list null (unknown), with an error entry.  No lifecycle event is inferred, and the last complete baseline is
+  kept.
+- R2: lifecycle:
+  - checkpoints (every socket's inode, local and remote address) at start, day, resume, a new process identity, and
+    the return of an unavailable unit;
+  - open/gone keyed by inode and tuple;
+  - samples carry pid, start and netns;
+  - a pause is an unknown interval: no sampling, header or lifecycle event, and a checkpoint after the resume.
+- R3: the rollback requires disable --now to succeed.  Within 30 s the unit must be inactive or failed (transitional
+  states are waited out, query errors fail closed), disabled, and with no sampler process left; only then is anything
+  moved or removed.  Otherwise there is no restored.ok.
+- R4: one Writer for every record.  The guard is re-checked every 30 s and every 256 KiB written; outside the bounds
+  only pause/resume markers may use a 64 KiB per-day reserve.  So the directory stays within DIR_MAX + reserve +
+  guard window.
+- Tests: pytest 9 passed; the installer harness passed cases A-J (I: a failing disable; J: a stuck transitional
+  state).  The sandbox probe on the box: no errors, both recorders' sockets, two checkpoints.

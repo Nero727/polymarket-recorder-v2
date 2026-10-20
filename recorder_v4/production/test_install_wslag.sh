@@ -26,7 +26,12 @@ EOF
 #!/bin/bash
 echo "$*" >> $SB/systemctl.log
 case "$1" in
-  is-active) case "$2" in rv4-wslag.service) cat $SB/wslag_state;; *) [ -e $SB/recorder_down ] && echo inactive || echo active;; esac;;
+  is-active) case "$2" in
+               rv4-wslag.service) [ -e $SB/stuck ] && [ "$(cat $SB/wslag_state)" = inactive ] && echo deactivating \
+                                    || cat $SB/wslag_state;;
+               *) [ -e $SB/recorder_down ] && echo inactive || echo active;;
+             esac;;
+  is-enabled) [ "$(cat $SB/wslag_state)" = active ] && echo enabled || echo disabled;;
   daemon-reload) ;;
   enable) echo active > $SB/wslag_state
     [ -e $SB/no_samples ] && exit 0
@@ -35,7 +40,7 @@ case "$1" in
     for k in $(seq 1 12); do
       echo "{\"k\":\"s\",\"err\":$err,\"u\":{\"recorder_v4\":{\"socks\":[[1,0,0,\"01\"]]},\"recorder_v4_aux\":{\"socks\":[]}}}" >> $f
     done;;
-  disable) echo inactive > $SB/wslag_state;;
+  disable) [ -e $SB/disable_fails ] && exit 1; echo inactive > $SB/wslag_state;;
 esac
 exit 0
 EOF
@@ -45,6 +50,7 @@ if [ -e $SB/kill_apply ] && [ "${2:-}" = - ]; then kill -9 $PPID; exit 1; fi
 exec python "$@"
 EOF
   printf '#!/bin/bash\nexit 0\n' > $SB/bin/sleep
+  printf '#!/bin/bash\nexit 1\n' > $SB/bin/pgrep
   printf '#!/bin/bash\necho Avail; [ -e $SB/low_disk ] && echo 1000 || echo 20000000000\n' > $SB/bin/df
   chmod +x $SB/bin/*
   sed -e "s#/home/ubuntu#$SB/home#g" -e "s#/usr/local/lib/rv4prod#$SB/lib#g" -e "s#/var/lib/rv4_wslag#$SB/var/rv4_wslag#g" \
@@ -97,6 +103,16 @@ rm -rf $SB
 echo "H: the apply phase is killed at its check, after every change -> undone again by the parent"
 setup; touch $SB/kill_apply; rc=$(inst)
 check "exit 1, restored.ok, nothing left, recovery recorded" '[ "$rc" = 1 ] && [ -e $(L)/restored.ok ] && gone && grep -q "without a verified restore" $(L)/stopped.txt'
+rm -rf $SB
+
+echo "I: the rollback's disable fails -> nothing moved or removed, no restored.ok (#157r1 R3)"
+setup; touch $SB/bad_samples $SB/disable_fails; rc=$(inst)
+check "exit 1, no restored.ok, files and state kept, RESTORE INCOMPLETE" '[ "$rc" = 1 ] && [ ! -e $(L)/restored.ok ] && [ -e $SB/lib/ws_lag_sampler.py ] && [ -e $SB/var/rv4_wslag ] && grep -q "disable --now failed" $(L)/stopped.txt && grep -q "RESTORE INCOMPLETE" $SB/out.txt'
+rm -rf $SB
+
+echo "J: the unit stays in a transitional state -> no restored.ok"
+setup; touch $SB/bad_samples $SB/stuck; rc=$(inst)
+check "exit 1, no restored.ok, not verified stopped" '[ "$rc" = 1 ] && [ ! -e $(L)/restored.ok ] && grep -q "not verified stopped" $(L)/stopped.txt'
 rm -rf $SB
 
 [ $fail = 0 ] && echo "ALL PASS" || { echo "FAILURES"; exit 1; }
