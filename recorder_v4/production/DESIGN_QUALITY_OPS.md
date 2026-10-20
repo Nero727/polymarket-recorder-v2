@@ -819,6 +819,13 @@ overstated):
 **Questions:** Q1 is the equivalence argument sound?  Q2 (a) or (b)?  Q3 is the validation sufficient?
 
 ## A18 results: the lean loss_intervals, built and validated (for the QMS #160 code review)
+**#160r5: APPROVE, no required changes** (Astra, header-verified; RC1-upgrade-handoff closed after #160 -> r1 -> r2 ->
+r3 -> r4 -> r5).  **INSTALLED 2026-10-20**, the worker first:
+- install_worker_pkgcheck.sh, 17:26:08 UTC, exit 0: segments_hourly.sh b0b11474...;
+- install_pkg_lean.sh, 17:26:09 UTC, exit 0: raw_replay.py 3c2aa9d5..., test_recorder_v4.py 07cd9395..., SHA256SUMS
+  567e8c36...; the manifest verifies.
+Neither recorder restarted.  Astra's notes: the box transcripts disclosed one omitted line (the step-5 mixed-copy
+check's sha256sum output); test_scan_errno.sh asserts the new scanner and only prints the old one for comparison.
 **#159: APPROVE WITH CHANGES (R1, R2).**  What was built, and where:
 - d89706f: the package files (raw_replay.py, test_recorder_v4.py, SHA256SUMS) and g10_validate.py.
 - 0ee5951: install_pkg_lean.sh and its harness.
