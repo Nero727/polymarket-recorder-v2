@@ -547,3 +547,15 @@ including transaction_hash), paired with a provisional bound of 10 s.
 - Two of the first run's hours (2026101815, 2026101821) had no full backup chunks left (stage 3 compacted them on
   10-19 02:15; only ref pairs remain).  The tool reported nothing for them (my error), and they were mis-read as
   zero backup occurrences.  It now records chunks per session-hour and flags hours without any.
+
+**H4 BUILT and INSTALLED (2026-10-20 13:12 UTC; QMS #158 REVISE -> #158r1 APPROVE).**
+- eligibility.py (label format 3) records binance_trades per (session, window): segments_gate, coverage_dev, seal and
+  bin_windows (bound to S, H and the CURRENT segments result's sha256, with every chunk verified).  The window's ids
+  (first, last, count, witnesses, the bound spot chunks) are kept for the reader.
+- rv4_research.py reads it leg-less from the bound spot chunks, and checks by itself the contiguity, the count, both
+  edge witnesses and conflicting duplicate ids (#158 R1).  Any mismatch raises IntegrityError before any record is
+  yielded.
+- Reading needs the bound spot chunks of H-1..H+1 on the box; older hours need a restore from Drive.  Every
+  format-2 label is superseded as v(k+1) by the runner.
+- Box probe (2026102004, an override because the day was not sealed yet): 24518 events, ids contiguous and equal to
+  the label's.  Astra: this approval confirms R1 statically, not live readiness.
