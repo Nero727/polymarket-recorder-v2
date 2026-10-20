@@ -766,3 +766,15 @@ overstated):
 - R3: pgrep's exit status is checked: 1 = no process, 0 = wait, anything else fails closed before anything is moved.
 - Tests: pytest 11 passed; the installer harness passed A-L (K: pgrep error; L: a sampler process still found).  The
   sandbox probe on the box: no errors, both recorders verified, two checkpoints.
+**#157r3 APPROVE; INSTALLED 2026-10-20 12:56:35 UTC** (bd7737a; records rv4prod_records/install_wslag).
+- The installer's check passed: 12 samples, main 5 / aux 2 sockets.
+- After about 65 s: 0.4 s CPU, 8 MiB memory, 3.6 ms per sample, no errors, nothing missed, about 660 B per line
+  (about 57 MB/day).  Near the 7th day the 400 MiB bound will pause it; this is bounded, not a fault.
+- Astra's non-blocking corrections:
+  - sample() still updates the PID cache;
+  - an unverified observation commits checkpoint flags;
+  - the docstring's "never exceeds DIR_MAX_B + RESERVE_B + GUARD_BYTES" is not a strict bound (a record written at a
+    guard boundary can exceed it).
+  To be corrected in the analysis round.
+- Next: the analysis after >= 24 h, per #157 R1/R2 (observed backlog / no observed backlog / insufficient evidence,
+  per close, with the codes separate).
