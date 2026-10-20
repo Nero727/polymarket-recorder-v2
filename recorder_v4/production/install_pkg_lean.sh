@@ -8,6 +8,12 @@
 #   - The whole run is in its own session (setsid: no terminal signal reaches it).  It owns the installer lock
 #     $R/.install_pkg_lean.lock for its whole lifecycle and creates its records directory exclusively (#160 R2).
 #   - Pinned old and new files; the copy must match its current manifest first (sha256sum -c).
+#   - Old worker code is drained before any change (QMS #160r2 RC1).  A worker invocation that opened an older
+#     segments_hourly.sh (a deleted or different inode in /proc/*/fd) still runs the unchecked code.  Inside both
+#     locks, the locked phase waits up to DRAIN_S for every such process to end; any that reaches flock -n meanwhile
+#     fails and exits.  If any remains, the run STOPs before any change.  New invocations run the installed checking
+#     worker (its hash is in the preflight).  So no older worker exists when the copy is first changed, and none can
+#     start after.
 #   - Both locks (the aux watch's and the worker's heavy lock) are taken once by root flock processes.  setpriv drops
 #     to ubuntu without closing descriptors (sudo would close them), so the supervisor AND the locked phase hold both
 #     locks.  Either one alone keeps them held (#160r2).
@@ -24,6 +30,7 @@
 #   - The session then takes the locks again: a completed install is never undone (done is kept), else it restores
 #     (3 attempts).  Failing that, RESTORE INCOMPLETE: the records stay, a rerun refuses, and the worker keeps refusing
 #     until "bash install_pkg_lean.sh --rescue" succeeds (the same recovery, under the installer lock and both locks).
+# A stop before any change writes unchanged.ok; restored.ok only follows a verified restore.
 # The modes --session, --supervise, --locked, --recover and --rescue-session are internal.
 # The workstation first copies the three files and this script into /home/ubuntu/rv4_pkg_lean_incoming/.
 # Run as: bash /home/ubuntu/rv4_pkg_lean_incoming/install_pkg_lean.sh
@@ -33,6 +40,7 @@ I=/home/ubuntu/rv4_pkg_lean_incoming; P=/home/ubuntu/rv4_7b; Q=/home/ubuntu/rv4_
 L=$R/install_pkg_lean; ILOCK=$R/.install_pkg_lean.lock; AUXLOCK=/var/lib/rv4_auxwatch/.lock; HEAVY=$Q/.heavy.lock
 FILES="raw_replay.py test_recorder_v4.py SHA256SUMS"
 WORKER=b0b11474f45f071496b0cac3b3dbec8b72b7c2844bfb449bd7ad1646f7f1bed4   # segments_hourly.sh with the manifest check
+DRAIN_S=120                                     # the longest wait for older worker invocations to end (inside the locks)
 SELF=$(readlink -f "$0")
 old() { case $1 in
   raw_replay.py) echo b2f67714bfef12b193e4be9bc7a420f65b33f8a0c62b18672ba0b1e0906972fc;;
@@ -81,6 +89,21 @@ preflight() {
     || { echo "the worker's package check (install_worker_pkgcheck.sh) is not installed"; return 1; }
   python3 -I -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" $I/raw_replay.py || { echo "syntax"; return 1; }
 }
+old_workers() {   # live processes holding an older segments_hourly.sh: a deleted or different inode (QMS #160r2 RC1)
+  local cur f
+  cur=$(stat -c %d:%i $Q/segments_hourly.sh) || { echo "the worker script cannot be read"; return 0; }
+  for f in $(sudo -n find /proc/[0-9]*/fd -maxdepth 1 -lname "$Q/segments_hourly.sh*" 2>/dev/null); do
+    [ "$(sudo -n stat -L -c %d:%i $f 2>/dev/null)" = "$cur" ] || echo "$f"
+  done
+}
+drain() {        # inside the locks: wait for every older worker invocation to end; 1 if any remains
+  local t0=$SECONDS left
+  while left=$(old_workers) && [ -n "$left" ]; do
+    [ $((SECONDS - t0)) -lt $DRAIN_S ] || { echo "older worker invocations still run:" $left; return 1; }
+    sleep 2
+  done
+  return 0
+}
 locks() {   # both locks held by root flock processes; setpriv keeps their descriptors for every process below
   sudo -n flock -w 600 $AUXLOCK flock -w 3600 $HEAVY setpriv --reuid=ubuntu --regid=ubuntu --init-groups \
     bash "$SELF" "$@"
@@ -115,9 +138,9 @@ case "${1:-}" in
     fi
     exit 1 ;;
   --locked)
-    if ! why=$(preflight); then
+    if ! why=$(preflight && drain); then
       echo "STOP: $why (re-checked inside the locks); nothing changed" >&2
-      echo "$why (inside the locks)" >> $L/stopped.txt; date -u +%FT%TZ > $L/restored.ok; exit 1
+      echo "$why (inside the locks)" >> $L/stopped.txt; date -u +%FT%TZ > $L/unchanged.ok; exit 1
     fi
     trap '[ -e $L/done ] || [ -e $L/stopped.txt ] || die "unexpected exit"' EXIT
     for f in $FILES; do
@@ -139,11 +162,12 @@ exec 8>>$ILOCK || { echo "STOP: cannot open $ILOCK; nothing changed" >&2; exit 1
 flock -n 8 || { echo "STOP: another install_pkg_lean.sh run holds $ILOCK; nothing changed" >&2; exit 1; }
 ts=$(date -u +%Y%m%dT%H%M%SZ)
 if [ -e $L ]; then
-  [ -e $L/restored.ok ] && [ ! -e $L/done ] || { echo "STOP: $L exists and is not a restored failed run" >&2; exit 1; }
+  { [ -e $L/restored.ok ] || [ -e $L/unchanged.ok ]; } && [ ! -e $L/done ] \
+  || { echo "STOP: $L exists and is not a restored or unchanged failed run" >&2; exit 1; }
   mv $L $L.failed_$ts || { echo "STOP: cannot move the failed run's records aside" >&2; exit 1; }
 fi
 mkdir -m 700 $L || { echo "STOP: cannot create $L" >&2; exit 1; }
-stop() { echo "STOP: $*" >&2; echo "$*" >> $L/stopped.txt; date -u +%FT%TZ > $L/restored.ok; exit 1; }   # nothing changed
+stop() { echo "STOP: $*" >&2; echo "$*" >> $L/stopped.txt; date -u +%FT%TZ > $L/unchanged.ok; exit 1; }   # nothing changed
 why=$(preflight) || stop "$why"
 locks --supervise
 rc=$?
@@ -154,7 +178,7 @@ if [ ! -e $L/done ] && [ -e $L/mutated ] && [ ! -e $L/restored.ok ]; then
   locks --recover
 fi
 [ -e $L/done ] && { echo "the lean loss_intervals installed into $P; records in $L"; exit 0; }
-[ -e $L/restored.ok ] && [ -e $L/stopped.txt ] && exit 1
+{ [ -e $L/restored.ok ] || [ -e $L/unchanged.ok ]; } && [ -e $L/stopped.txt ] && exit 1
 if [ -e $L/mutated ]; then
   echo "RESTORE INCOMPLETE (or the locks were not obtained for it): see $L; the worker refuses the copy until" \
        "'bash $SELF --rescue' succeeds" >&2
@@ -162,5 +186,5 @@ if [ -e $L/mutated ]; then
 fi
 [ -e $L/stopped.txt ] && exit 1
 echo "STOP: the locked phase did not run or changed nothing (exit $rc); nothing changed" >&2
-echo "locked phase without a change (exit $rc)" >> $L/stopped.txt; date -u +%FT%TZ > $L/restored.ok
+echo "locked phase without a change (exit $rc)" >> $L/stopped.txt; date -u +%FT%TZ > $L/unchanged.ok
 exit 1

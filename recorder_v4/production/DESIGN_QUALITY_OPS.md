@@ -981,6 +981,35 @@ installer is blocked by two findings:
   - N: every restore fails (6 attempts) while the consumers wait.  Both refused the mixed copy; there is no
     restored.ok; the records are kept; a rerun refused; --rescue restored and verified.
 
+**#160r2: REVISE.**  RC2 is resolved for post-mutation recovery.  RC1 stays open:
+- A worker invocation that started from the OLD script and paused before its flock -n 9 survives the worker upgrade
+  and the package preflight.  After an interrupted install with exhausted restores, it would run an unchecked batch
+  on a mixed copy.  "Every consumer checks" was mis-framed.
+- Also, the no-change stops wrote restored.ok without any restore.
+**#160r3.**
+- Drain (install_pkg_lean.sh).  Inside both locks and before any change, the locked phase lists every live process
+  holding an older segments_hourly.sh: a deleted or different inode among /proc/*/fd, scanned as root.
+  - It waits up to DRAIN_S (120 s) for them to end.  The locks are held, so any that reaches flock -n meanwhile fails
+    and exits.
+  - If any remains, it STOPs before any change.
+  - New invocations run the installed checking worker (its hash is in the preflight).  So no older worker exists when
+    the copy is first changed, and none can start after.
+  - The scan on the box today finds no descriptor holding the worker script (no false positive).
+- Markers: a stop before any change writes unchanged.ok; restored.ok only follows a verified restore; a rerun proceeds
+  after either.  The same applies in install_worker_pkgcheck.sh.
+- Regression (test_upgrade_handoff.sh, on the box; the real old and new worker scripts with their external commands
+  stubbed; the real flock and setsid):
+  1. the old worker pauses immediately before its lock attempt;
+  2. the worker is upgraded;
+  3. the package install, with the both-killed injection, drains, names the old invocation, and STOPs before any
+     change (unchanged.ok; the old coherent copy);
+  4. released, the old invocation's batch ran only on the coherent old copy;
+  5. with no old invocation left, failing restores leave a mixed copy: the new worker refuses it (no stage);
+     --rescue restores; the worker runs again;
+  6. the install completes, and the worker runs on the new copy.
+  No stage at any step saw a mixed copy.  ALL PASS (12 checks).  The installer harnesses still pass (10 and 16
+  cases).
+
 ## A19. Label build memory (QMS #161): the label runner killed every 10 minutes since 2026-10-20 13:51 UTC
 **#161: APPROVE, no required changes** (Astra, header-verified; design and code in one round).  **INSTALLED
 2026-10-20 15:22:53 UTC** (install_labels_mem.sh, exit 0; eligibility.py 7dcc2725...).  Astra's notes are applied

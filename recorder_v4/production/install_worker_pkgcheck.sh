@@ -11,6 +11,9 @@
 #   - a supervisor holds the worker's heavy lock (no batch meanwhile) until done or a verified restore (3 attempts);
 #   - the session re-takes the lock if the supervisor died, and never undoes a completed install;
 #   - RESTORE INCOMPLETE keeps the records; "bash install_worker_pkgcheck.sh --rescue" recovers.
+#   - A stop before any change writes unchanged.ok; restored.ok only follows a verified restore.
+# Worker invocations that started from the old script before the rename keep running the old code.  The package
+# installer drains them (QMS #160r2 RC1) before it changes anything.
 # The workstation first copies segments_hourly.sh and this script into /home/ubuntu/rv4_worker_pkgcheck_incoming/.
 # Run as: bash /home/ubuntu/rv4_worker_pkgcheck_incoming/install_worker_pkgcheck.sh
 set -u -o pipefail
@@ -81,7 +84,7 @@ case "${1:-}" in
   --locked)
     if ! why=$(preflight); then
       echo "STOP: $why (re-checked inside the lock); nothing changed" >&2
-      echo "$why (inside the lock)" >> $L/stopped.txt; date -u +%FT%TZ > $L/restored.ok; exit 1
+      echo "$why (inside the lock)" >> $L/stopped.txt; date -u +%FT%TZ > $L/unchanged.ok; exit 1
     fi
     trap '[ -e $L/done ] || [ -e $L/stopped.txt ] || die "unexpected exit"' EXIT
     cp -p $Q/$F $L/$F.tmp && cmp -s $Q/$F $L/$F.tmp && mv $L/$F.tmp $L/$F.before || die "backup of $F"
@@ -99,11 +102,12 @@ exec 8>>$ILOCK || { echo "STOP: cannot open $ILOCK; nothing changed" >&2; exit 1
 flock -n 8 || { echo "STOP: another install_worker_pkgcheck.sh run holds $ILOCK; nothing changed" >&2; exit 1; }
 ts=$(date -u +%Y%m%dT%H%M%SZ)
 if [ -e $L ]; then
-  [ -e $L/restored.ok ] && [ ! -e $L/done ] || { echo "STOP: $L exists and is not a restored failed run" >&2; exit 1; }
+  { [ -e $L/restored.ok ] || [ -e $L/unchanged.ok ]; } && [ ! -e $L/done ] \
+  || { echo "STOP: $L exists and is not a restored or unchanged failed run" >&2; exit 1; }
   mv $L $L.failed_$ts || { echo "STOP: cannot move the failed run's records aside" >&2; exit 1; }
 fi
 mkdir -m 700 $L || { echo "STOP: cannot create $L" >&2; exit 1; }
-stop() { echo "STOP: $*" >&2; echo "$*" >> $L/stopped.txt; date -u +%FT%TZ > $L/restored.ok; exit 1; }   # nothing changed
+stop() { echo "STOP: $*" >&2; echo "$*" >> $L/stopped.txt; date -u +%FT%TZ > $L/unchanged.ok; exit 1; }   # nothing changed
 why=$(preflight) || stop "$why"
 locks --supervise
 rc=$?
@@ -113,12 +117,12 @@ if [ ! -e $L/done ] && [ -e $L/mutated ] && [ ! -e $L/restored.ok ]; then
   locks --recover
 fi
 [ -e $L/done ] && { echo "the worker's package check installed into $Q/$F; records in $L"; exit 0; }
-[ -e $L/restored.ok ] && [ -e $L/stopped.txt ] && exit 1
+{ [ -e $L/restored.ok ] || [ -e $L/unchanged.ok ]; } && [ -e $L/stopped.txt ] && exit 1
 if [ -e $L/mutated ]; then
   echo "RESTORE INCOMPLETE (or the lock was not obtained for it): see $L; then 'bash $SELF --rescue'" >&2
   exit 1
 fi
 [ -e $L/stopped.txt ] && exit 1
 echo "STOP: the locked phase did not run or changed nothing (exit $rc); nothing changed" >&2
-echo "locked phase without a change (exit $rc)" >> $L/stopped.txt; date -u +%FT%TZ > $L/restored.ok
+echo "locked phase without a change (exit $rc)" >> $L/stopped.txt; date -u +%FT%TZ > $L/unchanged.ok
 exit 1

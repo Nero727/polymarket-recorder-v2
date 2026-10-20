@@ -217,7 +217,7 @@ setup; touch $SB/kill_between $SB/restore_fails; consumers; rc=$(inst); wait
 check "exit 1, RESTORE INCOMPLETE, no restored.ok, the records kept" '[ "$rc" = 1 ] && grep -q "RESTORE INCOMPLETE" $SB/out.txt && [ ! -e $(L)/restored.ok ] && [ -e $(L)/mutated ] && [ -e $(L)/raw_replay.py.before ] && [ "$(grep -c "^restore attempt" $(L)/stopped.txt)" = 6 ]'
 check "both consumers refused the mixed copy" 'for x in heavy aux; do grep -q "^refused mixed" $SB/seen_$x || exit 1; done'
 rc2=$(inst)
-check "a rerun refuses: the records are not a restored failed run" '[ "$rc2" = 1 ] && grep -q "is not a restored failed run" $SB/out.txt && [ ! -e $(L)/restored.ok ]'
+check "a rerun refuses: the records are not a restored failed run" '[ "$rc2" = 1 ] && grep -q "is not a restored or unchanged failed run" $SB/out.txt && [ ! -e $(L)/restored.ok ]'
 rm -f $SB/restore_fails; rc3=$(inst --rescue)
 check "--rescue restores and verifies" '[ "$rc3" = 0 ] && grep -q "old package files are back" $SB/out.txt && olds && [ -e $(L)/restored.ok ]'
 rm -rf $SB

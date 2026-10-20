@@ -125,7 +125,7 @@ echo "N: every restore fails -> RESTORE INCOMPLETE, the records kept, a rerun re
 setup; touch $SB/corrupt $SB/restore_fails; rc=$(inst)
 check "exit 1, RESTORE INCOMPLETE, no restored.ok, 9 failed attempts recorded" '[ "$rc" = 1 ] && grep -q "RESTORE INCOMPLETE" $SB/out.txt && [ ! -e $(L)/restored.ok ] && [ -e $(L)/$F.before ] && [ "$(grep -c "^restore attempt" $(L)/stopped.txt)" = 9 ]'
 rc2=$(inst)
-check "a rerun refuses" '[ "$rc2" = 1 ] && grep -q "is not a restored failed run" $SB/out.txt'
+check "a rerun refuses" '[ "$rc2" = 1 ] && grep -q "is not a restored or unchanged failed run" $SB/out.txt'
 rm -f $SB/restore_fails; rc3=$(inst --rescue)
 check "--rescue restores and verifies" '[ "$rc3" = 0 ] && grep -q "old worker is back" $SB/out.txt && old_in && [ -e $(L)/restored.ok ]'
 rm -rf $SB
