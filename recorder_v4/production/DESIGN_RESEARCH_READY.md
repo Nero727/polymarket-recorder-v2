@@ -821,3 +821,41 @@ adds the seal anchor.
 
 **Questions (#165r2):** Q1 Do R1-R4 as specified close #165r1?  Q2 Is the availability cost of R3 (waiting for the
 next seal at day ends) acceptable, or should the reader allow a pinned historical read before it?
+
+**H1 implementation plan r3 (for QMS #165r3; answers #165r2 R1-R2; everything else in r2 stands).**  #165r2 accepted
+the normalization, seal accounting and ledger durability, and the seal wait (Q2: before the required seals a read
+stays `unknown`, pinned or not).  The accepted reset-gap closure semantics and current-input freshness checks are kept
+unchanged.
+
+*R1 Complete candidate discovery (replaces r2's 120 s wall filter).*
+- Candidate sessions: every session listed in the seals of the touched days, of both namespaces (dev for S, second
+  for the backups).  There is no wall filter on sessions.  A touched day is a UTC day containing any instant of the
+  widened wall span [ctx_lo - B, ctx_hi + B].
+  - The producer's hourly run, before those seals exist, also takes every session directory present on the box for
+    those days.  That run is provisional (`seal_pending`).
+  - Admission requires the seals (r2 R3).  Bidirectional equality is checked on the FULL projection: all sessions and
+    chunks of the touched days for the two streams (pm of S, pmb of the backups), not a filtered subset.
+- Chunks: every chunk of a candidate session whose manifest wall span intersects the widened span is read, and its
+  envelopes' m are verified.  A chunk is excluded only by verified m (after reading), or by the bound below.
+- The bound B (a verified, conservative wall-to-m relation; B = 600 s):
+  - the widened span lies inside hours of S whose segments results are validated (the UTC-to-m mapping's clock checks
+    pass: no step or reversal).  These results are bound;
+  - for every envelope read, of every source, |(t - m) - offset_S| <= TAU, where offset_S is the validated mapping's
+    offset and TAU = 1 s.  The observed extremes of (t - m) are recorded per source;
+  - a single boot (the attribution, r2) makes m one clock for every included session.
+  - Then a chunk whose manifest wall span lies wholly outside the widened span cannot hold an envelope with m in the
+    context (B >> TAU).  If any condition fails, the window is `unknown`.
+- The same rule applies to each outward extension step (it widens the span and re-applies discovery, including
+  newly touched days) and to touched-day discovery.
+
+*R2 No absence from sampled observations.*
+- Inferring interval-wide absence from session_boot records is prohibited; they only attribute sessions to a boot.
+- Between two sessions of a source, the interval is `unknown` for that source.  A segment whose closure needs absence
+  of X there makes the window `unknown`.
+- The cost: windows with a relevant occurrence within DELTA of a backup restart gap, about two restarts a day of
+  about 9 s each.
+- Inside a session, absence comes only from that session's own connection records, as approved (r1): the coverage
+  epochs, where a close or error record ends an epoch and the next open starts one.
+
+**Questions (#165r3):** Q1 Do R1-R2 close #165r2?  Q2 Are B = 600 s and TAU = 1 s acceptable as the verified bound,
+given the validated mappings (fixed, versioned parameters)?
