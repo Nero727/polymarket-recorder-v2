@@ -908,3 +908,62 @@ the boot.
 
 **Questions (#165r4):** Q1 Does this bound close #165r3 R1?  Q2 Is the slew-rate argument (no external step larger
 than 0.0834 x G can escape the per-minute samples) acceptable, with the chrony config bound as evidence?
+
+**H1 implementation plan r5 (for QMS #165r5; answers #165r4 R1; operator choice 2026-10-21: build the m-index).**  r4
+is withdrawn: a sampled clock record cannot bound an external +X/-X step pair between samples, and makestep's limit
+applies per chronyd start.  r5 uses NO wall time and NO clock-step argument for discovery.  It selects by monotonic
+time only, from evidence that covers every envelope.  R2 and everything else accepted stays.
+
+*1. Session spans (the recorder's own clocks).*
+- Each raw session's manifest holds anchor_mono_ns, CLOCK_MONOTONIC read at the start of run(), before any feed or
+  connection is started; the session manifest is written right after it (recorder_v4_proposed.py run() and
+  `_raw_session_manifest`).  A closed session's manifest also holds clocks_at_stop, read when the final manifest is
+  written with the closed sink's final status.
+  - Every envelope's m is a CLOCK_MONOTONIC reading of that process taken after the anchor: put() stamps it, or a
+    receive callback passes it.  For a closed session it is also taken before the stop clocks.
+  - So the session's span [anchor_mono_ns, stop_mono] (open sessions: [anchor_mono_ns, +inf)) contains every m of
+    the session, read or unread.
+  - Examples: S = [8,269,145,948 ns, open]; the closed dev session 1791637022 (an earlier boot) =
+    [2,151,705 s, 2,248,314 s].
+- Discovery: every session of both namespaces in the complete inventory (every seal of every day, and the local
+  listings), each with its manifest, from the box or from the Drive state snapshot.
+  - A session whose span is numerically disjoint from the context [ctx_lo, ctx_hi] is excluded, whatever its boot.
+    If it is in S's boot it holds no envelope there; if it is in another boot it is outside U.
+  - A session whose span intersects the context must be attributed to S's boot (session_boot), else the window is
+    `unknown`.
+  - A missing or unreadable session manifest is `unknown`.  The manifests are bound (file, sha256).
+- Known limit: sessions of an earlier boot intersect numerically once this boot's uptime reaches theirs.  Boot -2's
+  v4 sessions start at about 24.9 days of uptime, so from about 2026-11-11 such windows are `unknown`.  This lasts
+  until those sessions are attributed by other evidence (for example a recorder upgrade that writes the boot id
+  into the session manifest) or the box reboots.  Wall-minus-monotonic offsets are not used to attribute them.
+
+*2. Chunk ranges: the m-index.*
+- For every chunk of an intersecting session (pm of S, pmb of each intersecting backup session) there is an index
+  entry: the exact min and max m over ALL its envelopes, from a full structural read of the verified chunk.
+  - The read is verified by gz_sha256 for a full chunk, or by raw_sha256 and lines for a verified rebuild from its
+    reference pair.
+  - Every line is parsed, and m must be an exact integer; a malformed line makes the entry `invalid`.
+- The entry also binds the session, stream, hour, part, the ordinal range, raw_sha256, gz_sha256 and the line count.
+  It is stored once per chunk (mindex/<namespace>/<session>/<stream>_<hour>_<part>.json; atomic; bound by sha256).
+- Selection: the chunks of the candidate sessions whose [min_m, max_m] intersects the context.  A chunk of a
+  candidate session without an index entry is `unknown`.  No wall timestamp is used.
+- The inventory completeness rules of r2 R3 (complete seals, bidirectional equality, boundary accounting) apply to
+  the candidate sessions' chunks.
+
+*3. The m-index job.*
+- chunk_mindex.py, hourly, with the r2 R4 runner ledger: pending, attempt and outcome records; dispositions;
+  directory fsync.
+- It runs under the heavy lock in a capped scope: 200 MiB, half a core, RuntimeMaxSec 900, nice 19, ionice idle.
+- It indexes every finalized pm and pmb chunk on the box that has no entry yet.  That is before stage 3 compacts a
+  pmb chunk (about 29 h); a compacted one is indexed through the verified rebuild.
+- Cost: a structural read of about 2 x 1.4 M envelopes per hour, about 40 s of CPU.
+
+*4. One-time backfill.*
+- The chunks of this boot's candidate sessions that are no longer on the box are streamed back from Drive one at a
+  time: S's pm chunks of 10-17..10-20 (about 11 GB), and the pmb chunks of this boot's earlier backup sessions.
+- Each is verified against its seal entry, indexed, and its local copy deleted.  Until the backfill is done, the
+  windows that need those entries are `unknown`.
+
+**Questions (#165r5):** Q1 Does this close #165r4 R1 (no wall-based exclusion; spans and chunk ranges cover every
+envelope)?  Q2 Are the session spans from the recorder's anchor and stop clocks acceptable as complete m bounds for a
+session?
