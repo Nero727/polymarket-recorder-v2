@@ -22,8 +22,8 @@ L=$R/install_mindex; ILOCK=$R/.install_mindex.lock
 LINE='47 * * * * /home/ubuntu/rv4_quality/chunk_mindex_hourly.sh >> /home/ubuntu/rv4_quality/chunk_mindex_hourly.log 2>&1'
 SELF=$(readlink -f "$0")
 new() { case $1 in
-  chunk_mindex.py) echo 2aa4c0a70268580da74c8318b6a23e2606253239e09c3923cd3e5cebb855a3e5;;
-  chunk_mindex_hourly.sh) echo d8bea35e14e4422bb80d06b01713ba2410d448f897df356818a60db62884bd0c;;
+  chunk_mindex.py) echo 85210c365721d593088ef29e2a2291953261aaa1201b52d225d899919a9ed4a2;;
+  chunk_mindex_hourly.sh) echo 7e7f83f1ae16d04e0d62f11e3d77686d9e877d227bbc0df111628b3429b75d7d;;
   esac; }
 mode() { case $1 in chunk_mindex.py) echo 644;; chunk_mindex_hourly.sh) echo 755;; esac; }
 FILES="chunk_mindex.py chunk_mindex_hourly.sh"

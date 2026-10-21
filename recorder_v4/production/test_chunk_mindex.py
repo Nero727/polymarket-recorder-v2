@@ -322,7 +322,8 @@ def test_an_open_record_resolves_when_the_manifest_validates(raw, out):
     assert rec(out, f"{DEV}/pm_2026102110_001")["state"] == "written" and attention(out) == []
 
 
-def test_an_open_record_whose_file_has_gone_resolves_through_a_backfilled_entry(raw, out, tmp_path):
+def test_an_entry_never_resolves_a_problem_in_a_chunk_manifest(raw, out, tmp_path):
+    """QMS #166r1 R1: a backfilled entry under the name does not close the finding; it stays open, visible."""
     man = chunk(raw / DEV, "pm", "2026102110", 1, [env(1, 5)])
     mp = raw / DEV / man["gz"].replace(".jsonl.gz", ".manifest.json")
     keep = tmp_path / "drive"
@@ -332,12 +333,38 @@ def test_an_open_record_whose_file_has_gone_resolves_through_a_backfilled_entry(
     mp.write_text("damaged")
     X.main(["ledger", str(raw), str(out)])
     mp.unlink()
-    X.main(["ledger", str(raw), str(out)])
-    assert disc(out, DEV, mp.name)["state"] == "open"
     assert X.main(["file", "dev", str(keep / man["gz"]), str(keep / mp.name), str(out)]) == 0
     X.main(["ledger", str(raw), str(out)])
     d = disc(out, DEV, mp.name)
-    assert (d["state"], d["why_resolved"]) == ("resolved", "an entry for the chunk exists")
+    assert d["state"] == "open" and d["file_gone_utc"] and attention(out)[0]["manifest"] == f"{DEV}/{mp.name}"
+
+
+def test_an_old_entry_under_the_name_does_not_resolve_a_rejected_manifest_with_another_digest(raw, out):
+    """Astra's #166r1 case: an entry for content A stays; the same-name manifest now claims content B with a
+    contradictory part.  The finding stays open, keeps B's claimed digest, and stays in needs_attention."""
+    chunk(raw / DEV, "pm", "2026102110", 1, [env(1, 5)])
+    cycle(raw, out, "a1")
+    a_sha = entry(out, f"{DEV}/pm_2026102110_001")["gz_sha256"]
+    mp = raw / DEV / "pm_100_aa_2026102110_001.manifest.json"
+    m = json.loads(mp.read_text())
+    m.update(gz_sha256="b" * 64, part=2)
+    mp.write_text(json.dumps(m))
+    X.main(["ledger", str(raw), str(out)])
+    X.main(["ledger", str(raw), str(out)])
+    d = disc(out, DEV, mp.name)
+    assert d["state"] == "open" and d["claimed"]["gz_sha256"] == "b" * 64 != a_sha
+    assert [x["manifest"] for x in attention(out) if x["state"] == "discovery"] == [f"{DEV}/{mp.name}"]
+
+
+def test_a_bare_json_object_under_the_name_does_not_resolve_a_problem(raw, out):
+    mp = raw / DEV / "pm_100_aa_2026102110_001.manifest.json"
+    mp.write_text("{")
+    e = out / f"{DEV}/pm_2026102110_001.json"
+    e.parent.mkdir(parents=True)
+    e.write_text(json.dumps({"namespace": "dev", "session": "100_aa", "stream": "pm", "hour": "2026102110", "part": 1}))
+    X.main(["ledger", str(raw), str(out)])
+    X.main(["ledger", str(raw), str(out)])
+    assert disc(out, DEV, mp.name)["state"] == "open" and len(attention(out)) == 1
 
 
 def test_a_recovered_artefact_is_excluded_with_a_record(raw, out):

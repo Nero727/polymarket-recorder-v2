@@ -978,9 +978,10 @@ session?
 **H1 step 1 build: the m-index job (for QMS #166 code review; plan r5 sections 2-3 with the r2 R4 ledger).**
 **#166: REVISE** (Astra, header-verified; R1 discovery failures were silent, R2 the heavy lock did not outlive the
 runner shell, R3 the batch could reach the maintenance window).  Q1 (the verified rebuild) and Q2 (service_check
-later) were accepted.  This section is the r1 build.
+later) were accepted.  **#166r1: REVISE** (R2 and R3 closed; R1: a matching name or any entry could resolve a
+discovery problem).  This section is the r2 build.
 Files: chunk_mindex.py (the tool and the ledger), chunk_mindex_hourly.sh (the runner, cron :47), install_mindex.sh
-(new files plus one crontab line), and four tests: test_chunk_mindex.py (37 unit tests), test_chunk_mindex_hourly.sh
+(new files plus one crontab line), and four tests: test_chunk_mindex.py (39 unit tests), test_chunk_mindex_hourly.sh
 (the runner with stubs, 8 cases), test_chunk_mindex_scope.sh (the lock and the enforced end under the real sudo and
 systemd, 3 cases) and test_install_mindex.sh (8 cases); the three shell harnesses run on the box.
 - Listing: every complete pm manifest of dev and pmb manifest of second, and every pmb chunk whose manifest stage 3
@@ -988,9 +989,11 @@ systemd, 3 cases) and test_install_mindex.sh (8 cases); the three shell harnesse
   with the manifest; the gz name must be the file's; sha256s and counts must be well formed.
 - Discovery (#166 R1): every other relevant manifest file (pm_* in dev, pmb_* in second) gets a durable record,
   never dropped: `excluded` (status not complete, a .recovered or .failed artefact; the day seal counts these as
-  incomplete evidence) or `open` (unreadable, malformed, contradicting its name, its directory or its chunk manifest)
-  until the file validates or an entry exists for the chunk its name names (`resolved`).  A record whose file has
-  gone stays, marked gone.  ledger.json lists the open ones; a missing namespace directory is an error, never an
+  incomplete evidence) or `open` (unreadable, malformed, contradicting its name, its directory or its chunk manifest),
+  with its kind and what the file claims (its identity fields).  An open record is resolved only when its own file
+  validates, or, for a reference manifest, when its chunk's ledger record was listed from a validated full chunk
+  manifest, is written, and its entry verifies against that identity and was read from the full gz (#166r1 R1).  A
+  matching name or an entry alone never resolves one.  A record whose file has gone stays, marked gone.  ledger.json lists the open ones; a missing namespace directory is an error, never an
   empty inventory.  The box has one recovered artefact today (second, session 1792238195, 2026101814 part 003).
 - Reads (section 2): the full gz when it is on the box (gz bytes and sha256, then raw sha256 and lines); otherwise,
   for a pmb chunk, the verified rebuild from the reference pair with the installed decoder
@@ -1010,9 +1013,10 @@ systemd, 3 cases) and test_install_mindex.sh (8 cases); the three shell harnesse
   process inside the capped scope, so it is held exactly as long as that process lives: also after the runner shell
   is killed (S1), and through the scope's stop phase until the SIGKILL (S2: SIGTERM ignored, the lock held at +4.5 s,
   released at +7.3 s with Result timeout).  Busy: exit 75 before anything is selected, and the run is deferred
-  (R4).  After the batch the runner waits until the scope is empty (ActiveState, not is-active, which is false while
-  a scope is deactivating), then settles.  The ledger, defer and settle steps run in capped scopes of their own,
-  outside the heavy lock.
+  (R4).  After the batch the runner waits for the scope to be empty (by ActiveState, not is-active, which is false
+  while a scope is deactivating), at most TimeoutStopSec + 5 s, and settles only if it is empty then; otherwise the
+  run fails without settling and the next ledger settles the attempt once it is stale.  The ledger, defer and settle
+  steps run in capped scopes of their own, outside the heavy lock.
 - The maintenance window (#166 R3): the cutoff is 23:58 UTC.  Each scope is launched with RuntimeMaxSec computed
   just before its launch, so that its enforced end (RuntimeMaxSec + TimeoutStopSec 10 s) lies before the cutoff, the
   batch's 60 s before so the settle fits.  The batch's cooperative deadline is RuntimeMaxSec - 60 s; a batch needs

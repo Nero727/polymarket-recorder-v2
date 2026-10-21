@@ -14,8 +14,9 @@
 #     its own descriptor, so the lock is held exactly as long as the batch process lives, also if this shell dies or
 #     the scope is being stopped (QMS #166 R2); busy (exit 75) -> `defer` (each pending record counts it).  The
 #     batch's cooperative deadline is RuntimeMaxSec - 60 s.
-#   - 3 After the scope is empty (at most TimeoutStopSec + 5 s after its command returned), `settle` records every
-#     chunk's outcome with the batch's exit code and the scope's Result (oom-kill, timeout).
+#   - 3 Once the scope is empty (waited for at most TimeoutStopSec + 5 s after its command returned; still active ->
+#     no settle now, the next ledger settles the attempt when it is stale), `settle` records every chunk's outcome
+#     with the batch's exit code and the scope's Result (oom-kill, timeout).
 #   - The run's outcome goes to this log and to mindex/.status/last_run.json (atomic); the ledger summary is
 #     mindex/.status/ledger.json.
 # cron (ubuntu): 47 * * * * /home/ubuntu/rv4_quality/chunk_mindex_hourly.sh >> /home/ubuntu/rv4_quality/chunk_mindex_hourly.log 2>&1
@@ -65,6 +66,7 @@ scoped $U $s $PY run $RAW $OUT $ID --max $MAX --max-s $(( s + STOP_S + 60 )) --d
   --lock $LOCK
 rc=$?
 k=0; while alive $U.scope && [ $k -lt $(( (STOP_S + 5) * 10 )) ]; do sleep 0.1; k=$((k+1)); done
+alive $U.scope && fail "the batch scope $U is still active $(( STOP_S + 5 )) s after its command returned; not settled (the next ledger settles $ID once it is stale)"
 res=$(systemctl show -p Result --value $U.scope 2>/dev/null)
 case $res in success|"") ;; *) sudo -n systemctl reset-failed $U.scope 2>/dev/null;; esac
 if [ $rc = 75 ]; then

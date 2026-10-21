@@ -39,8 +39,10 @@ rename, directory fsync), never dropped.  States:
 Discovery records (QMS #166 R1): every other relevant manifest file (pm_* in dev, pmb_* in second) gets one, never
 dropped: OUT_DIR/.ledger/discovery/<namespace>/<session dir>/<file>.json, state `excluded` (a manifest whose status
 is not complete, a .recovered or .failed artefact) or `open` (unreadable, malformed, contradicting its name, directory
-or chunk manifest) until its file validates or an entry exists for the chunk its name names (`resolved`); a file
-that has gone keeps its record, marked gone.  ledger.json lists the open ones.
+or chunk manifest), with what the file claims.  An open record is resolved only when its own file validates, or, for a
+reference manifest, when its chunk was read from the validated full chunk manifest (QMS #166r1 R1); a matching name or
+an entry alone never resolves one.  A file that has gone keeps its record, marked gone.  ledger.json lists the open
+ones.
 A run (chunk_mindex_hourly.sh):
   ledger   discovery; new chunks become records; disagreements are recovered (an entry that verifies -> written; a
            written record whose entry is missing -> `lost publication`, pending again or gone); an attempt older than
@@ -335,6 +337,7 @@ def index_rebuild(c: dict, rm_path: Path, wroot: Path, out: Path, source: str, t
 NAME_RE = re.compile(r"^(?P<stream>pmb?)_(?P<sid>.+)_(?P<hour>\d{10})_(?P<part>\d{3})(?P<kind>(?:\.[a-z]+)?)"
                      r"\.manifest\.json$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
+CLAIM = ("session", "stream", "hour", "part", "status", "gz", "gz_bytes", "gz_sha256", "raw_sha256", "raw_lines")
 
 
 def bad_identity(gz, gz_bytes, gz_sha, raw_sha, raw_lines, want_gz: str) -> Optional[str]:
@@ -389,6 +392,8 @@ def discover(raw: Path) -> tuple[dict, list]:
       excluded  deliberately not a chunk: a manifest whose status is not complete, or a .recovered / .failed artefact
                 (the day seal counts it as incomplete evidence);
       problem   unreadable, malformed, or contradicting its name, its directory or its chunk manifest (QMS #166 R1).
+    A finding keeps its kind (chunk, ref, artefact, unknown), the name's chunk only when the name parses and its
+    session is the directory's, and what the file claims (its identity fields) when it parses (QMS #166r1 R1).
     A missing namespace directory raises: an absent inventory is never read as an empty one."""
     chunks, findings, refs = {}, [], []
     for ns, stream in STREAMS.items():
@@ -399,11 +404,17 @@ def discover(raw: Path) -> tuple[dict, list]:
             sid = sd.name[len("session_"):]
             for p in sorted(sd.glob(f"{stream}_*.manifest.json")):
                 n = NAME_RE.match(p.name)
+                m = None
 
                 def find(disp: str, why: str) -> None:
-                    nm = {"stream": n["stream"], "hour": n["hour"], "part": int(n["part"])} if n else None
-                    findings.append({"namespace": ns, "session_dir": sd.name, "file": p.name, "name": nm,
-                                     "disposition": disp, "reason": why})
+                    ok = n is not None and n["stream"] == stream and n["sid"] == sid
+                    kind = "unknown" if n is None else {"": "chunk", ".ref": "ref"}.get(n["kind"], "artefact")
+                    src = (m.get("source") if kind == "ref" else m) if isinstance(m, dict) else None
+                    findings.append({
+                        "namespace": ns, "session_dir": sd.name, "file": p.name, "kind": kind,
+                        "name": {"stream": n["stream"], "hour": n["hour"], "part": int(n["part"])} if ok else None,
+                        "claimed": {k: src.get(k) for k in CLAIM} if isinstance(src, dict) else None,
+                        "disposition": disp, "reason": why})
                 if n is None or n["stream"] != stream:
                     find("problem", "not a chunk manifest name")
                     continue
@@ -437,8 +448,9 @@ def discover(raw: Path) -> tuple[dict, list]:
         if k not in chunks:
             chunks[k] = c
         elif any(chunks[k][x] != c[x] for x in ("gz", "gz_bytes", "gz_sha256", "raw_sha256", "raw_lines")):
-            findings.append({"namespace": c["namespace"], "session_dir": sd.name, "file": fname,
-                             "name": {"stream": "pmb", "hour": c["hour"], "part": c["part"]}, "disposition": "problem",
+            findings.append({"namespace": c["namespace"], "session_dir": sd.name, "file": fname, "kind": "ref",
+                             "name": {"stream": "pmb", "hour": c["hour"], "part": c["part"]},
+                             "claimed": {k2: c.get(k2) for k2 in CLAIM}, "disposition": "problem",
                              "reason": "it names another chunk than the chunk manifest"})
     return chunks, findings
 
@@ -460,26 +472,32 @@ def disc_path(out: Path, f: dict) -> Path:
     return ledger_dir(out) / "discovery" / f["namespace"] / f["session_dir"] / (f["file"] + ".json")
 
 
-def name_entry(out: Path, d: dict) -> bool:
-    """An entry exists for the chunk the finding's file name names (the backfill wrote it)."""
-    if not d.get("name"):
+def ref_moot(out: Path, d: dict) -> bool:
+    """A problem in a reference manifest is moot once its chunk was read from its validated full manifest (QMS #166r1
+    R1): the chunk's ledger record was listed from a full chunk manifest, is written, and its entry verifies against
+    that identity and was read from the full gz.  Nothing else resolves a problem but its own file validating."""
+    if d.get("kind") != "ref" or not d.get("name"):
         return False
     c = {"namespace": d["namespace"], "session": d["session_dir"][len("session_"):], **d["name"]}
-    try:
-        e = json.loads((out / (cid(c) + ".json")).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    rec, _ = read_json(ledger_dir(out) / (cid(c) + ".json"))
+    if rec is None or rec.get("state") != "written" or not (rec.get("chunk") or {}).get("manifest"):
         return False
-    return isinstance(e, dict) and all(e.get(k) == c[k] for k in ("namespace", "session", "stream", "hour", "part"))
+    e, _ = entry_check(out, rec["chunk"])
+    if e != "ok":
+        return False
+    entry = read_json(out / (cid(rec["chunk"]) + ".json"))[0] or {}
+    return entry.get("read") == "gz"
 
 
 def update_discovery(raw: Path, out: Path, findings: list) -> None:
-    """One durable record per finding, never dropped (QMS #166 R1).  A problem stays open until its file validates
-    or an entry for the chunk its name names exists; a file that has gone keeps its record, marked gone."""
+    """One durable record per finding, never dropped (QMS #166 R1).  A problem stays open until its own file validates
+    (or, for a reference manifest, its chunk was read from the validated full manifest: ref_moot); a matching name or
+    an entry alone never resolves one (QMS #166r1 R1).  A file that has gone keeps its record, marked gone."""
     seen = set()
     for f in findings:
         p = disc_path(out, f)
         seen.add(p)
-        state = "excluded" if f["disposition"] == "excluded" else "resolved" if name_entry(out, f) else "open"
+        state = "excluded" if f["disposition"] == "excluded" else "resolved" if ref_moot(out, f) else "open"
         old = read_json(p)[0] if p.exists() else None
         if old is None:
             replace_write(p, {**f, "state": state, "first_seen_utc": utc(), "updated_utc": utc()})
@@ -496,8 +514,9 @@ def update_discovery(raw: Path, out: Path, findings: list) -> None:
             continue
         if (raw / d["namespace"] / d["session_dir"] / d["file"]).exists():     # still here, no longer a finding
             d.update(state="resolved", updated_utc=utc(), why_resolved="the manifest now validates")
-        elif d["state"] == "open" and name_entry(out, d):
-            d.update(state="resolved", updated_utc=utc(), why_resolved="an entry for the chunk exists")
+        elif d["state"] == "open" and ref_moot(out, d):
+            d.update(state="resolved", updated_utc=utc(),
+                     why_resolved="its chunk was read from the validated full chunk manifest")
         elif not d.get("file_gone_utc"):
             d.update(file_gone_utc=utc(), updated_utc=utc())
         else:
