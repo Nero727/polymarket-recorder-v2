@@ -738,3 +738,86 @@ above stands where it is not changed here.
 
 **Questions (#165r1):** Q1 Do R1-R5 as specified close #165?  Q2 Is checking the inventory against the day seals at
 admission the right completeness anchor?
+
+**H1 implementation plan r2 (for QMS #165r2; answers #165r1 R1-R4).**  r1's R2 (structural parsing), the overlap
+correction and R5 are accepted; DELTA = 10 s and H2 (60 s, `unknown`) stay approved.  r2 replaces r1's R1 and R4 and
+adds the seal anchor.
+
+*R1 Normalized source-chunk inventory.*
+- Each inventory entry is one SOURCE chunk, normalized from its original chunk manifest.  After stage 3 compacts a
+  backup chunk, its manifest stays beside the reference pair (rv4_seal recognises a reference file only there).
+- The entry binds: session, stream, hour, part, first_ordinal, last_ordinal, raw_lines, raw_sha256, gz_sha256 and
+  status (complete required).
+- For a compacted chunk, the reference manifest's `source` block (gz, gz_sha256, raw_sha256, raw_lines) must equal the
+  entry.  The reference manifest is bound separately (file, sha256).
+- At admission every entry must also equal its seal entry (R3).
+- Read and closure bounds use only verified envelope m (the m field of the parsed envelopes of read chunks), never
+  receipt-wall extrema.  A chunk is in the read range when its envelopes' m overlap it.  The wall span from the
+  manifest is used only to find candidate chunks, which are then verified and read.
+
+*R2 Candidate sessions and known absence.*
+- Candidates first, before any boot filter: every session of namespace second, and the main session S, with a chunk
+  whose manifest wall span overlaps the context's wall span widened by 120 s.  They are taken from the local
+  manifests and the bound seals of the touched days.
+- Then per candidate:
+  - attributed to S's boot (a session_boot line): included;
+  - attributed to another boot: positively excluded, the attributing line recorded;
+  - unattributed: the window is `unknown`.
+- Main occurrences come from S only (H1).
+- Known absence (no connection of a source over an interval) only from affirmative evidence:
+  - inside a session: between its coverage epochs (a close or error record ends an epoch; the next open starts
+    one);
+  - between consecutive backup sessions B_i and B_i+1 of S's boot, all of:
+    - B_i's end accounted (its final session manifest, its seal's end check: last equals the final ordinal);
+    - B_i+1's start accounted (its first chunk, adjacency first = 1);
+    - no other candidate session of the namespace overlapping the interval;
+    - session_boot's records of the aux unit over the interval showing no other session held open.
+  - Anything less: the interval is unknown for that source, and a segment that needs closure across it is `unknown`.
+
+*R3 The day-seal anchor (necessary, with boundary accounting).*
+- For every namespace and day touched by the context: a seal that is present, `complete` and md5-equal on Drive,
+  bound (file, sha256).
+- Bidirectional equality on the context projection: (session, stream, hour) for the candidate sessions, the streams
+  pm (S) and pmb (backups), and the hours of the read range.  The set of source-chunk identities and hashes in the
+  inventory must equal the seal's set.  Every inventory entry is in the seal, and every seal entry is in the
+  inventory.
+- Boundary accounting wherever closure or coverage relies on a session boundary inside the context:
+  - a session's day-end tail: the next day's seal is present, complete and adjacent (its first = this day's
+    last + 1), or the session is closed and its seal end check holds;
+  - a session's start: adjacency first = 1.
+  A complete day seal alone is never proof of an ongoing session's tail.
+- Pending proof (the next seal not yet written) is `unknown`, so the label is superseded later.  Any contradiction is
+  `invalid`.
+- Consequence: windows whose context reaches an open session's last chunks of a day wait for the next day's seal,
+  about a day.  This is an availability cost.
+
+*R4 Runner ledger.*
+- Expected hours: every hour of S with a segments result, from H1's start hour on.  This set is independent of any
+  launch.
+- The ledger has one file per expected hour (union_windows/ledger/<S>_<H>.json), created `pending` when the hour
+  becomes expected.  The runner's own short lock is used for ledger updates only.
+- Per run:
+  1. Update the ledger for newly expected hours.
+  2. Try the heavy lock (flock -n).  If it is busy, append `deferred: heavy lock busy at T` to each pending hour's
+     entry, then exit.
+  3. Before each launch, write `attempt <id> started at T` with the expected maximum duration.
+  4. After it, write the outcome: written, not_ready, deferred_input, oom, timeout, failed, with the exit code and
+     the scope result.
+  5. On a later run, an `attempt started` without an outcome and older than its maximum becomes `interrupted` and is
+     retried.
+- Eventual processing:
+  - oldest pending first, at most N per run;
+  - a failed hour backs off for BACKOFF_MIN, so other hours get their turn;
+  - after K failed attempts the entry is `failing` and stays a record that service_check reports hourly.  It is never
+    dropped.
+- Durability:
+  - every record and evidence version is written to a temporary file, fsynced, then hard-linked or renamed;
+  - the containing directory is then fsynced (os.open + fsync).
+- Disagreement recovery:
+  - a published evidence version whose ledger entry is not `written`: the next run verifies its dependency digest
+    and records `written` from it;
+  - a ledger `written` whose version is missing or does not verify: `lost publication`, then a recompute.
+  - The label reads only a verified version that matches the ledger.
+
+**Questions (#165r2):** Q1 Do R1-R4 as specified close #165r1?  Q2 Is the availability cost of R3 (waiting for the
+next seal at day ends) acceptable, or should the reader allow a pinned historical read before it?
