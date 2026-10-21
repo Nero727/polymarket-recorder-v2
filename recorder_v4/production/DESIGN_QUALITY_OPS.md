@@ -1264,7 +1264,16 @@ So the sample overstated the net rate by about 2-3x.
 **Follow-up (a design for Astra, after the 1013 analysis).**  The largest daytime consumer that can be removed is the
 legacy v4 log: compress it hourly, or retire it if the task-7 sync no longer needs it.
 
-## A23. The 1013 analysis over 24 h: results (the analysis round of A17; QMS #164)
+## A23. The 1013 analysis over 24 h: results (the analysis round of A17; QMS #164, #164r1)
+**#164: REVISE (R1-R3), answered in #164r1.**
+- R1: every observation in the window is now validated.  A missing, unverified or incomplete observation is unknown,
+  never "no socket".  The process identity must stay the same, and at least 24 samples before and 4 after the close
+  are required.
+- R2: no backlog, cause or remedy wording.
+- R3: the counts are corrected.
+The re-run (wslag_close_analysis.py at #164r1) gives the same categories for all 63 closes.  Verified observations:
+recorder_v4 85,046 of 85,046 samples, recorder_v4_aux 85,042.  The excluded counts are unique records and are
+unchanged.
 **Tool:** wslag_close_analysis.py (b039bbc, ef24f32d...), per #157 R1/R2.
 - Closes come from the hourly coverage files (the recorders' own records):
   - backup: PMB `error` records with detail server_close and a close_code;
@@ -1291,20 +1300,26 @@ legacy v4 log: compress it hourly, or retire it if the task-7 sync no longer nee
 | backup, 1001 | 3 | 3 | 0 | 0 | 3 | 1,254 B / 1,254 B | 3.6% / 3.9% |
 | main, unknown | 31 | 31 | 0 | 4 | 27 (87.1%) | 3,161 B / 137,335 B | 5.2% / 28.9% |
 
-- Joins: backup 1013, 26 close_wait and 3 established_then_gone; backup 1001, 3 close_wait; main, 29 close_wait and 2
-  established_then_gone.
-- Insufficient evidence: 2 backup 1013 closes (no socket joined).
-- Excluded errors: main 3 client-side connection losses, 1 ping/pong timeout, 12 on the CB feed.  Backup 6 connection
-  losses, 1 ping/pong timeout, 1 AttributeError, 1 reassembly patch, 1 subscribe.
-**Reading (R1: observed backlog / no observed backlog; no cause verdict).**
-- No close of either recorder was preceded by an observed receive backlog of 1 MiB or more.  The 1013 closes ("slow
-  consumer: send buffer full") were all preceded by less than 64 KiB on the closed socket, with a median of 643
-  bytes.
-- By A17's exploratory summary (>= 80% below 64 KiB), this falls on the side of "not our consumption".  The remedy
-  path named there is faster reconnection and the union tape's redundancy (H1); no recorder tuning follows from it
-  (#157 R4).
-- Limits (R1): rx_queue is sampled once a second, so a brief stall between samples is not excluded, nor is
-  buffering in TLS or in the client library, nor path effects.  1,534 s of the window were unobserved.
+- Joins (corrected, #164 R3): backup 1013, 26 close_wait, 1 successful established_then_gone and 2 unmatched; backup
+  1001, 3 close_wait; main, 29 close_wait and 2 established_then_gone.
+- Insufficient evidence: the 2 unmatched backup 1013 closes.
+- Excluded unique error records: main 3 client-side connection losses, 1 ping/pong timeout, 12 on the CB feed.
+  Backup 6 connection losses, 1 ping/pong timeout, 1 AttributeError, 1 reassembly patch, 1 subscribe.
+**What was observed (sampled observations only; #157 R1, #164 R2).**
+- None of the 61 eligible closes had a sampled maximum rx_queue of 1 MiB or more on the joined socket in the 30 s
+  before the close.
+- 27 of the 29 backup 1013 closes are eligible, and all 27 had sampled maxima below 64 KiB (median 643 bytes);
+  2 remain insufficient evidence.
+- Limits:
+  - rx_queue is sampled once a second, so a brief stall between samples, buffering in TLS or in the client library,
+    and path effects are not observed;
+  - CLOSE_WAIT shows the peer's FIN, not the application's reason for the close;
+  - the join is a candidate join by unit and time, not proof of the endpoint.
+- Exposure: the window is 86,580 s.  The sampler recorded 1,534 s of pauses; the verified observations are given
+  above.
+- The recorders' CPUWeight changed inside the window, so no configuration comparison follows.
+- Faster reconnection and the union tape's redundancy (H1) remain resilience hypotheses, to be tested on their own;
+  this analysis does not validate them.  No recorder tuning follows from it (#157 R4).
 **Owed from #157r2 (non-blocking, the sampler's docstring):** the PID-cache update in sample(), checkpoint flags from
 an unverified observation, and the "never exceeds" disk bound.  These are text corrections for the next sampler
 install.
