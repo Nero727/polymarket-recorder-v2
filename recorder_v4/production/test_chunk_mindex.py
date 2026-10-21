@@ -114,13 +114,16 @@ def test_a_gz_that_is_not_the_manifests_writes_a_failure_and_no_entry(raw, out):
     assert rec(out, f"{DEV}/pm_2026102110_001")["state"] == "mismatch"
 
 
-def test_an_incomplete_manifest_has_no_record_and_an_absent_gz_is_gone(raw, out):
+def test_an_incomplete_manifest_is_excluded_with_a_record_and_an_absent_gz_is_gone(raw, out):
     chunk(raw / DEV, "pm", "2026102110", 1, [env(1, 5)], write_gz=False)
     chunk(raw / DEV, "pm", "2026102110", 2, [env(1, 5)], status="incomplete")
     assert cycle(raw, out, "a1") is None                                  # nothing to select
     assert rec(out, f"{DEV}/pm_2026102110_001")["state"] == "gone"
     assert not (out / ".ledger" / f"{DEV}/pm_2026102110_002.json").exists()
-    assert json.loads((out / ".status" / "ledger.json").read_text())["gone_by_session"] == {DEV: 1}
+    d = disc(out, DEV, "pm_100_aa_2026102110_002.manifest.json")
+    assert (d["state"], d["reason"]) == ("excluded", "status 'incomplete'")
+    s = json.loads((out / ".status" / "ledger.json").read_text())
+    assert s["gone_by_session"] == {DEV: 1} and s["discovery"] == {"excluded": 1}
 
 
 def test_idempotent_and_a_conflicting_entry(raw, out):
@@ -265,14 +268,92 @@ def test_the_backfill_file_mode_marks_drive_and_checks_the_namespace(raw, out):
     assert X.main(["file", "dev", str(sd / man["gz"]), str(mp), str(out)]) == 1      # pmb is not dev's stream
 
 
-def test_a_manifest_of_another_session_is_not_listed(raw, out):
+def disc(out, sdir, fname):
+    return json.loads((out / ".ledger" / "discovery" / (sdir + "/" + fname + ".json")).read_text())
+
+
+def attention(out):
+    return json.loads((out / ".status" / "ledger.json").read_text())["needs_attention"]
+
+
+@pytest.mark.parametrize("field, value, why", [
+    ("session", "999_zz", "its stream or session is not the file name's"),
+    ("gz", "pm_100_aa_2026102110_009.jsonl.gz", "is not pm_100_aa_2026102110_001.jsonl.gz"),
+    ("part", 2, "its hour or part is not the file name's"),
+    ("gz_sha256", "xyz", "is not a sha256"),
+])
+def test_a_manifest_that_contradicts_its_name_is_an_open_discovery_record(raw, out, field, value, why):
     man = chunk(raw / DEV, "pm", "2026102110", 1, [env(1, 5)])
     mp = raw / DEV / man["gz"].replace(".jsonl.gz", ".manifest.json")
     m = json.loads(mp.read_text())
-    m["session"] = "999_zz"
+    m[field] = value
     mp.write_text(json.dumps(m))
     X.main(["ledger", str(raw), str(out)])
-    assert not list((out / ".ledger").glob("*/session_*/*.json"))
+    assert not list((out / ".ledger").glob("*/session_*/*.json"))                # no chunk record, no entry
+    d = disc(out, DEV, mp.name)
+    assert d["state"] == "open" and why in d["reason"]
+    assert d["name"] == {"stream": "pm", "hour": "2026102110", "part": 1}
+    assert attention(out)[0]["manifest"] == f"{DEV}/{mp.name}"
+
+
+def test_an_unreadable_manifest_before_the_first_pass_is_recorded_and_kept_after_it_goes(raw, out):
+    mp = raw / DEV / "pm_100_aa_2026102110_001.manifest.json"
+    mp.write_text('{"status": "compl')
+    X.main(["ledger", str(raw), str(out)])
+    d = disc(out, DEV, mp.name)
+    assert (d["state"], d["reason"]) == ("open", "unreadable: JSONDecodeError")
+    mp.unlink()                                                                  # the raw sync removed it
+    X.main(["ledger", str(raw), str(out)])
+    d = disc(out, DEV, mp.name)
+    assert d["state"] == "open" and d["file_gone_utc"]
+    assert attention(out)[0]["file_gone_utc"] == d["file_gone_utc"]
+
+
+def test_an_open_record_resolves_when_the_manifest_validates(raw, out):
+    man = chunk(raw / DEV, "pm", "2026102110", 1, [env(1, 5)])
+    mp = raw / DEV / man["gz"].replace(".jsonl.gz", ".manifest.json")
+    good = mp.read_text()
+    mp.write_text("not json")
+    X.main(["ledger", str(raw), str(out)])
+    mp.write_text(good)
+    cycle(raw, out, "a1")
+    d = disc(out, DEV, mp.name)
+    assert (d["state"], d["why_resolved"]) == ("resolved", "the manifest now validates")
+    assert rec(out, f"{DEV}/pm_2026102110_001")["state"] == "written" and attention(out) == []
+
+
+def test_an_open_record_whose_file_has_gone_resolves_through_a_backfilled_entry(raw, out, tmp_path):
+    man = chunk(raw / DEV, "pm", "2026102110", 1, [env(1, 5)])
+    mp = raw / DEV / man["gz"].replace(".jsonl.gz", ".manifest.json")
+    keep = tmp_path / "drive"
+    keep.mkdir()
+    (keep / mp.name).write_text(mp.read_text())
+    (raw / DEV / man["gz"]).replace(keep / man["gz"])
+    mp.write_text("damaged")
+    X.main(["ledger", str(raw), str(out)])
+    mp.unlink()
+    X.main(["ledger", str(raw), str(out)])
+    assert disc(out, DEV, mp.name)["state"] == "open"
+    assert X.main(["file", "dev", str(keep / man["gz"]), str(keep / mp.name), str(out)]) == 0
+    X.main(["ledger", str(raw), str(out)])
+    d = disc(out, DEV, mp.name)
+    assert (d["state"], d["why_resolved"]) == ("resolved", "an entry for the chunk exists")
+
+
+def test_a_recovered_artefact_is_excluded_with_a_record(raw, out):
+    sd = raw / "second" / "session_200_bb"
+    (sd / "pmb_200_bb_2026101814_003.recovered.manifest.json").write_text(json.dumps({"status": "incomplete_tail"}))
+    X.main(["ledger", str(raw), str(out)])
+    d = disc(out, "second/session_200_bb", "pmb_200_bb_2026101814_003.recovered.manifest.json")
+    assert (d["state"], d["reason"]) == ("excluded", "a recovered artefact, not a chunk")
+    assert attention(out) == []
+
+
+def test_a_missing_namespace_directory_is_an_error_not_an_empty_inventory(raw, out):
+    (raw / "second" / "session_200_bb").rmdir()
+    (raw / "second").rmdir()
+    with pytest.raises(RuntimeError, match="is not a directory"):
+        X.cmd_ledger(raw, out)
 
 
 # ------------------------------------------------------------------ compacted pmb chunks: the verified rebuild
@@ -366,3 +447,47 @@ def test_the_ref_backfill_marks_drive(raw, out, compacted):
     assert (e["source"], e["read"], e["status"]) == ("drive", "rebuild", "ok")
     X.main(["ledger", str(raw), str(out)])
     assert rec(out, PMB)["state"] == "written"
+
+
+def test_a_reference_manifest_naming_another_chunk_is_a_discovery_problem(raw, out, monkeypatch):
+    pay = [json.dumps([{"seq": i, "pad": "x" * 50}]) for i in range(20)]
+    pchunk(raw, "dev", "100_aa", "pm", [penv("pm", "PM:" + SLUG, "100_aa", 1 + i, i * 0.5, p) for i, p in enumerate(pay)])
+    pchunk(raw, "second", "200_bb", "pmb", [penv("pmb", "PMB:" + SLUG, "200_bb", 1 + i, i * 0.5 + 0.05, p)
+                                            for i, p in enumerate(pay)])
+    monkeypatch.setattr(P, "free_bytes", lambda p: 10 ** 13)
+    assert P.compact(str(raw), emit=lambda x: None)["done"] == 1
+    rm = raw / "second/session_200_bb/pmb_200_bb_2026101514_001.ref.manifest.json"
+    d = json.loads(rm.read_text())
+    d["source"]["gz_sha256"] = "a" * 64
+    rm.write_text(json.dumps(d))
+    X.main(["ledger", str(raw), str(out)])
+    f = disc(out, "second/session_200_bb", rm.name)
+    assert (f["state"], f["reason"]) == ("open", "it names another chunk than the chunk manifest")
+    assert rec(out, PMB)["chunk"]["manifest"] == "pmb_200_bb_2026101514_001.manifest.json"   # listed from it
+    cycle(raw, out, "a1")
+    assert entry(out, PMB)["read"] == "gz"
+    X.main(["ledger", str(raw), str(out)])                                # the next pass sees the entry
+    d = disc(out, "second/session_200_bb", rm.name)
+    assert (d["state"], d["reason"]) == ("resolved", "it names another chunk than the chunk manifest")
+
+
+def test_a_malformed_reference_manifest_of_a_compacted_chunk_is_open_and_lists_nothing(raw, out, compacted):
+    rm = raw / "second/session_200_bb/pmb_200_bb_2026101514_001.ref.manifest.json"
+    rm.write_text("{")
+    X.main(["ledger", str(raw), str(out)])
+    assert disc(out, "second/session_200_bb", rm.name)["state"] == "open"
+    assert not (out / ".ledger" / (PMB + ".json")).exists()
+
+
+def test_run_selects_then_reads_and_a_replayed_settle_counts_once(raw, out):
+    chunk(raw / DEV, "pm", "2026102110", 1, [env(1, 5)])
+    X.main(["ledger", str(raw), str(out)])
+    assert X.main(["run", str(raw), str(out), "a1", "--max", "5", "--max-s", "1200", "--deadline", "9e12"]) == 0
+    assert entry(out, f"{DEV}/pm_2026102110_001")["status"] == "ok"
+    p = out / ".ledger" / f"{DEV}/pm_2026102110_001.json"
+    d = json.loads(p.read_text())                     # a crash after this record was settled as a failure,
+    d["state"], d["failures"] = "pending", 1          # before the .settled marker was written
+    d["attempts"][-1]["outcome"] = "oom"
+    p.write_text(json.dumps(d))
+    X.main(["settle", str(out), "a1", "--exit", "137", "--scope-result", "oom-kill"])
+    assert json.loads(p.read_text())["failures"] == 1                     # the replay does not count it twice

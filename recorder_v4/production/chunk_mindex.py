@@ -36,26 +36,35 @@ rename, directory fsync), never dropped.  States:
             `ledger` records `written`.  `gone` is left only through an entry;
   failing   K_FAIL failed attempts; kept and reported, not retried automatically;
   conflict  the entry under the chunk's name is another chunk's or does not parse, or the box lists another gz_sha256.
+Discovery records (QMS #166 R1): every other relevant manifest file (pm_* in dev, pmb_* in second) gets one, never
+dropped: OUT_DIR/.ledger/discovery/<namespace>/<session dir>/<file>.json, state `excluded` (a manifest whose status
+is not complete, a .recovered or .failed artefact) or `open` (unreadable, malformed, contradicting its name, directory
+or chunk manifest) until its file validates or an entry exists for the chunk its name names (`resolved`); a file
+that has gone keeps its record, marked gone.  ledger.json lists the open ones.
 A run (chunk_mindex_hourly.sh):
-  ledger   new chunks become records; disagreements are recovered (an entry that verifies -> written; a written record
-           whose entry is missing -> `lost publication`, pending again or gone); an attempt older than its maximum
-           without an outcome is settled as interrupted;
-  defer    (the heavy lock was not obtained) each pending record counts the deferral;
-  select   at most N pending chunks, oldest hour first, a failed one only after its backoff; an attempt file and an
-           attempt record in each chosen chunk, both before the launch;
-  batch    (the capped scope) a begin and an end line per chunk in the attempt's progress file, each fsynced;
+  ledger   discovery; new chunks become records; disagreements are recovered (an entry that verifies -> written; a
+           written record whose entry is missing -> `lost publication`, pending again or gone); an attempt older than
+           its maximum without an outcome is settled as interrupted;
+  run      in the runner's capped scope; with --lock the process takes the heavy lock on its own descriptor first and
+           holds it until it is gone (QMS #166 R2; exit 75 when busy).  Then select (at most N pending chunks, oldest
+           hour first, a failed one only after its backoff; the attempt file and an attempt record in each chosen
+           chunk, before any read) and batch (a begin and an end line per chunk in the attempt's progress file, each
+           fsynced);
+  defer    (the heavy lock was busy, or too little time before the maintenance window) each pending record counts it;
   settle   each chunk's outcome from the progress file and the scope result: written, mismatch, gone, conflict, or a
-           failure (error, oom, timeout, interrupted, failed); a chunk the batch did not reach stays pending.
+           failure (error, oom, timeout, interrupted, failed); a chunk the batch did not reach stays pending.  A record
+           already settled for the attempt is left as it is.
 Usage:
   chunk_mindex.py ledger RAW_ROOT OUT_DIR
+  chunk_mindex.py run RAW_ROOT OUT_DIR ID --max N --max-s SECONDS --deadline EPOCH [--lock HEAVY_LOCK]
   chunk_mindex.py defer OUT_DIR REASON
-  chunk_mindex.py select OUT_DIR --id ID --max N --max-s SECONDS       (prints the number selected)
+  chunk_mindex.py select OUT_DIR --id ID --max N --max-s SECONDS       (the two halves of run, for tests)
   chunk_mindex.py batch RAW_ROOT OUT_DIR ID --deadline EPOCH
   chunk_mindex.py settle OUT_DIR ID --exit RC --scope-result RESULT
   chunk_mindex.py file NAMESPACE GZ MANIFEST OUT_DIR                  (the backfill of a full chunk; source "drive")
   chunk_mindex.py ref REF_MANIFEST WITNESS_ROOT OUT_DIR              (the backfill of a compacted pmb chunk: the body
         beside REF_MANIFEST, the witnesses under WITNESS_ROOT/<namespace>/<session dir>/; source "drive")
-Exit: 0 done, 3 the batch stopped at its deadline, 1 an error (an uncaught one too).
+Exit: 0 done, 3 the batch stopped at its deadline, 75 the heavy lock is busy (run), 1 an error (an uncaught one too).
 """
 from __future__ import annotations
 
@@ -65,6 +74,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import sys
 import time
 import zlib
@@ -322,55 +332,177 @@ def index_rebuild(c: dict, rm_path: Path, wroot: Path, out: Path, source: str, t
     return durable_write(out / (cid(c) + ".json"), entry_doc(c, source, tool, read, r)), r["reason"]
 
 
-def manifests(session_dir: Path, stream: str) -> list:
-    """(file name, manifest) of every complete chunk of the stream in the session directory."""
-    sid, out = session_dir.name[len("session_"):], []
-    for p in sorted(session_dir.glob(f"{stream}_*.manifest.json")):
-        if p.name.endswith(".ref.manifest.json"):
-            continue
-        try:
-            m = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(m, dict) and m.get("status") == "complete" and m.get("stream") == stream and m.get("gz") \
-                and m.get("session") == sid:
-            out.append((p.name, m))
-    return out
+NAME_RE = re.compile(r"^(?P<stream>pmb?)_(?P<sid>.+)_(?P<hour>\d{10})_(?P<part>\d{3})(?P<kind>(?:\.[a-z]+)?)"
+                     r"\.manifest\.json$")
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def bad_identity(gz, gz_bytes, gz_sha, raw_sha, raw_lines, want_gz: str) -> Optional[str]:
+    if gz != want_gz:
+        return f"gz {gz!r} is not {want_gz}"
+    if not (isinstance(gz_sha, str) and HEX64.match(gz_sha) and isinstance(raw_sha, str) and HEX64.match(raw_sha)):
+        return "gz_sha256 or raw_sha256 is not a sha256"
+    if not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in (gz_bytes, raw_lines)):
+        return "gz_bytes or raw_lines is not a count"
+    return None
+
+
+def chunk_identity(m: dict, ns: str, stream: str, sid: str, n: re.Match, fname: str) -> tuple[Optional[dict], str]:
+    """A complete chunk manifest -> (identity, ''), or (None, the reason it is not this file's chunk)."""
+    if m.get("stream") != stream or m.get("session") != sid:
+        return None, "its stream or session is not the file name's"
+    if str(m.get("hour")) != n["hour"] or not isinstance(m.get("part"), int) or m["part"] != int(n["part"]):
+        return None, "its hour or part is not the file name's"
+    why = bad_identity(m.get("gz"), m.get("gz_bytes"), m.get("gz_sha256"), m.get("raw_sha256"), m.get("raw_lines"),
+                       fname[:-len(".manifest.json")] + ".jsonl.gz")
+    return (None, why) if why else (ident(ns, m, fname), "")
+
+
+def ref_identity(m: dict, ns: str, session_dir: Path, n: re.Match, fname: str) -> tuple[Optional[dict], str]:
+    """A reference manifest -> (the compacted chunk's identity from its source block, ''), or (None, the reason)."""
+    s = m.get("source")
+    if not isinstance(s, dict) or s.get("namespace") != ns or s.get("session") != session_dir.name:
+        return None, "its source block does not name this namespace and session"
+    if not (isinstance(m.get("ref"), dict) and isinstance(m.get("witnesses"), list)):
+        return None, "no ref or witnesses block"
+    why = bad_identity(s.get("gz"), s.get("gz_bytes"), s.get("gz_sha256"), s.get("raw_sha256"), s.get("raw_lines"),
+                       fname[:-len(".ref.manifest.json")] + ".jsonl.gz")
+    if why:
+        return None, why
+    return {"namespace": ns, "session": n["sid"], "stream": "pmb", "hour": n["hour"], "part": int(n["part"]),
+            "gz": s["gz"], "gz_bytes": s["gz_bytes"], "gz_sha256": s["gz_sha256"], "raw_sha256": s["raw_sha256"],
+            "raw_lines": s["raw_lines"], "first_ordinal": None, "last_ordinal": None, "manifest": None}, ""
+
+
+def read_json(p: Path) -> tuple[Optional[dict], str]:
+    try:
+        m = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        return None, f"unreadable: {type(e).__name__}"
+    return (m, "") if isinstance(m, dict) else (None, "not a JSON object")
+
+
+def discover(raw: Path) -> tuple[dict, list]:
+    """(chunks, findings).  chunks: {cid: identity} of every complete pm (dev) and pmb (second) chunk the box lists,
+    from the chunk manifests and, for a pmb chunk whose manifest stage 3 has removed, from its reference manifest.
+    findings: every other relevant manifest file (pm_* in dev, pmb_* in second), with its disposition:
+      excluded  deliberately not a chunk: a manifest whose status is not complete, or a .recovered / .failed artefact
+                (the day seal counts it as incomplete evidence);
+      problem   unreadable, malformed, or contradicting its name, its directory or its chunk manifest (QMS #166 R1).
+    A missing namespace directory raises: an absent inventory is never read as an empty one."""
+    chunks, findings, refs = {}, [], []
+    for ns, stream in STREAMS.items():
+        nd = raw / ns
+        if not nd.is_dir():
+            raise RuntimeError(f"{nd} is not a directory")
+        for sd in sorted(nd.glob("session_*")):
+            sid = sd.name[len("session_"):]
+            for p in sorted(sd.glob(f"{stream}_*.manifest.json")):
+                n = NAME_RE.match(p.name)
+
+                def find(disp: str, why: str) -> None:
+                    nm = {"stream": n["stream"], "hour": n["hour"], "part": int(n["part"])} if n else None
+                    findings.append({"namespace": ns, "session_dir": sd.name, "file": p.name, "name": nm,
+                                     "disposition": disp, "reason": why})
+                if n is None or n["stream"] != stream:
+                    find("problem", "not a chunk manifest name")
+                    continue
+                if n["sid"] != sid:
+                    find("problem", "the file name's session is not the directory's")
+                    continue
+                kind = n["kind"]
+                if kind in (".recovered", ".failed"):
+                    find("excluded", f"a {kind[1:]} artefact, not a chunk")
+                    continue
+                if kind not in ("", ".ref") or (kind == ".ref" and stream != "pmb"):
+                    find("problem", f"an unknown manifest kind {kind!r}")
+                    continue
+                m, why = read_json(p)
+                if m is None:
+                    find("problem", why)
+                    continue
+                if kind == "" and m.get("status") != "complete":
+                    find("excluded", f"status {m.get('status')!r}")
+                    continue
+                c, why = chunk_identity(m, ns, stream, sid, n, p.name) if kind == "" else \
+                    ref_identity(m, ns, sd, n, p.name)
+                if c is None:
+                    find("problem", why)
+                elif kind == "":
+                    chunks[cid(c)] = c
+                else:
+                    refs.append((sd, p.name, c))
+    for sd, fname, c in refs:
+        k = cid(c)
+        if k not in chunks:
+            chunks[k] = c
+        elif any(chunks[k][x] != c[x] for x in ("gz", "gz_bytes", "gz_sha256", "raw_sha256", "raw_lines")):
+            findings.append({"namespace": c["namespace"], "session_dir": sd.name, "file": fname,
+                             "name": {"stream": "pmb", "hour": c["hour"], "part": c["part"]}, "disposition": "problem",
+                             "reason": "it names another chunk than the chunk manifest"})
+    return chunks, findings
 
 
 def ref_listed(session_dir: Path, ns: str) -> list:
-    """Identities of the compacted pmb chunks in a session directory, from their reference manifests' source block
-    (hour and part from the chunk's file name)."""
-    sid, out = session_dir.name[len("session_"):], []
+    """The compacted pmb chunks of a session directory whose reference manifests validate (the `ref` backfill)."""
+    out = []
     for p in sorted(session_dir.glob("pmb_*.ref.manifest.json")):
-        try:
-            s = json.loads(p.read_text(encoding="utf-8"))["source"]
-            head, hour, part = s["gz"][:-len(".jsonl.gz")].rsplit("_", 2)
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            continue
-        if s.get("namespace") != ns or s.get("session") != session_dir.name or head != f"pmb_{sid}" \
-                or not (hour.isdigit() and len(hour) == 10 and part.isdigit()) \
-                or not s["gz"].endswith(".jsonl.gz") or p.name != s["gz"][:-len(".jsonl.gz")] + ".ref.manifest.json":
-            continue
-        out.append({"namespace": ns, "session": sid, "stream": "pmb", "hour": hour, "part": int(part), "gz": s["gz"],
-                    "gz_bytes": s.get("gz_bytes"), "gz_sha256": s.get("gz_sha256"), "raw_sha256": s.get("raw_sha256"),
-                    "raw_lines": s.get("raw_lines"), "first_ordinal": None, "last_ordinal": None, "manifest": None})
+        n = NAME_RE.match(p.name)
+        m, _ = read_json(p)
+        if n and m is not None and n["sid"] == session_dir.name[len("session_"):] and n["kind"] == ".ref":
+            c, _ = ref_identity(m, ns, session_dir, n, p.name)
+            if c is not None:
+                out.append(c)
     return out
 
 
-def box_chunks(raw: Path) -> dict:
-    """{cid: identity} of every complete pm (dev) and pmb (second) chunk the box lists: from the chunk manifests, and
-    for a pmb chunk whose manifest stage 3 has removed, from its reference manifest."""
-    out = {}
-    for ns, stream in STREAMS.items():
-        for sd in sorted((raw / ns).glob("session_*")):
-            for name, m in manifests(sd, stream):
-                c = ident(ns, m, name)
-                out[cid(c)] = c
-            if stream == "pmb":
-                for c in ref_listed(sd, ns):
-                    out.setdefault(cid(c), c)
-    return out
+def disc_path(out: Path, f: dict) -> Path:
+    return ledger_dir(out) / "discovery" / f["namespace"] / f["session_dir"] / (f["file"] + ".json")
+
+
+def name_entry(out: Path, d: dict) -> bool:
+    """An entry exists for the chunk the finding's file name names (the backfill wrote it)."""
+    if not d.get("name"):
+        return False
+    c = {"namespace": d["namespace"], "session": d["session_dir"][len("session_"):], **d["name"]}
+    try:
+        e = json.loads((out / (cid(c) + ".json")).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(e, dict) and all(e.get(k) == c[k] for k in ("namespace", "session", "stream", "hour", "part"))
+
+
+def update_discovery(raw: Path, out: Path, findings: list) -> None:
+    """One durable record per finding, never dropped (QMS #166 R1).  A problem stays open until its file validates
+    or an entry for the chunk its name names exists; a file that has gone keeps its record, marked gone."""
+    seen = set()
+    for f in findings:
+        p = disc_path(out, f)
+        seen.add(p)
+        state = "excluded" if f["disposition"] == "excluded" else "resolved" if name_entry(out, f) else "open"
+        old = read_json(p)[0] if p.exists() else None
+        if old is None:
+            replace_write(p, {**f, "state": state, "first_seen_utc": utc(), "updated_utc": utc()})
+        elif (old.get("state"), old.get("reason")) != (state, f["reason"]) or old.get("file_gone_utc"):
+            old.update(f, state=state, updated_utc=utc(), file_gone_utc=None)
+            replace_write(p, old)
+    for p in sorted((ledger_dir(out) / "discovery").glob("*/session_*/*.json")):
+        if p in seen:
+            continue
+        d = read_json(p)[0]
+        if d is None:
+            raise RuntimeError(f"{p}: a discovery record that does not parse")
+        if d["state"] == "resolved":
+            continue
+        if (raw / d["namespace"] / d["session_dir"] / d["file"]).exists():     # still here, no longer a finding
+            d.update(state="resolved", updated_utc=utc(), why_resolved="the manifest now validates")
+        elif d["state"] == "open" and name_entry(out, d):
+            d.update(state="resolved", updated_utc=utc(), why_resolved="an entry for the chunk exists")
+        elif not d.get("file_gone_utc"):
+            d.update(file_gone_utc=utc(), updated_utc=utc())
+        else:
+            continue
+        replace_write(p, d)
 
 
 def on_box(raw: Path, c: dict) -> bool:
@@ -434,10 +566,17 @@ def write_status(out: Path) -> dict:
         if st == "gone":
             s = f"{c['namespace']}/session_{c['session']}"
             gone[s] = gone.get(s, 0) + 1
+    disc = {}
+    for p in sorted((ledger_dir(out) / "discovery").glob("*/session_*/*.json")):
+        d = json.loads(p.read_text(encoding="utf-8"))
+        disc[d["state"]] = disc.get(d["state"], 0) + 1
+        if d["state"] == "open":
+            attention.append({"manifest": f"{d['namespace']}/{d['session_dir']}/{d['file']}", "state": "discovery",
+                              "reason": d["reason"], "file_gone_utc": d.get("file_gone_utc")})
     ad = ledger_dir(out) / "attempts"
     open_ = sorted(p.stem for p in ad.glob("*.json") if not (ad / f"{p.stem}.settled").exists())
-    doc = {"tool": "chunk_mindex.py", "at_utc": utc(), "counts": counts, "oldest_pending_hour": oldest,
-           "needs_attention": attention, "gone_by_session": gone, "open_attempts": open_}
+    doc = {"tool": "chunk_mindex.py", "at_utc": utc(), "counts": counts, "discovery": disc,
+           "oldest_pending_hour": oldest, "needs_attention": attention, "gone_by_session": gone, "open_attempts": open_}
     replace_write(out / ".status" / "ledger.json", doc)
     return doc
 
@@ -448,7 +587,9 @@ def cmd_ledger(raw: Path, out: Path) -> int:
         a = json.loads(p.read_text(encoding="utf-8"))
         if not (ad / f"{p.stem}.settled").exists() and time.time() > a["started"] + a["max_s"]:
             settle(out, p.stem, None, "interrupted")
-    box, seen, n_new = box_chunks(raw), set(), 0
+    box, findings = discover(raw)
+    update_discovery(raw, out, findings)
+    seen, n_new = set(), 0
     for p, rec in list(records(out)):
         k = cid(rec["chunk"])
         seen.add(k)
@@ -461,7 +602,8 @@ def cmd_ledger(raw: Path, out: Path) -> int:
             replace_write(ledger_dir(out) / (k + ".json"), rec)
             n_new += 1
     s = write_status(out)
-    print(f"chunk_mindex: ledger {n_new} new; {s['counts']}; oldest pending {s['oldest_pending_hour']}")
+    print(f"chunk_mindex: ledger {n_new} new; {s['counts']}; discovery {s['discovery']}; oldest pending "
+          f"{s['oldest_pending_hour']}")
     return 0
 
 
@@ -538,6 +680,32 @@ def cmd_batch(raw: Path, out: Path, aid: str, deadline: float) -> int:
     return 0
 
 
+def hold_heavy_lock(path: str) -> Optional[int]:
+    """The heavy lock on a descriptor of this process (flock, as the worker and the restore take it), held until the
+    process is gone, whatever ends the shell that launched it (QMS #166 R2).  None when another job holds it."""
+    import fcntl                                            # Linux only (the box)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def cmd_run(raw: Path, out: Path, aid: str, max_n: int, max_s: int, deadline: float,
+            lock: Optional[str] = None) -> int:
+    """select, then batch, in the runner's capped scope; with --lock this process holds the heavy lock for its whole
+    life (exit 75 when it is busy, before anything is selected)."""
+    if lock is not None and hold_heavy_lock(lock) is None:
+        print("chunk_mindex: the heavy lock is busy")
+        return 75
+    cmd_select(out, aid, max_n, max_s)
+    if not (ledger_dir(out) / "attempts" / f"{aid}.json").exists():
+        return 0
+    return cmd_batch(raw, out, aid, deadline)
+
+
 def settle(out: Path, aid: str, rc: Optional[int], scope_result: str) -> int:
     ad = ledger_dir(out) / "attempts"
     if (ad / f"{aid}.settled").exists():
@@ -564,6 +732,9 @@ def settle(out: Path, aid: str, rc: Optional[int], scope_result: str) -> int:
         outcome = end["what"] if end else killed if k in begun else "not_reached"
         detail = end.get("detail") if end else None
         att = next((x for x in rec["attempts"] if x.get("id") == aid), None)
+        if att is not None and "outcome" in att:              # settled before a crash left no .settled marker
+            counts[att["outcome"]] = counts.get(att["outcome"], 0) + 1
+            continue
         if att is None:
             att = {"id": aid}
             rec["attempts"] = (rec["attempts"] + [att])[-KEEP:]
@@ -618,6 +789,14 @@ def main(argv: list) -> int:
     a.add_argument("out")
     a.add_argument("id")
     a.add_argument("--deadline", type=float, required=True)
+    a = sub.add_parser("run")
+    a.add_argument("raw")
+    a.add_argument("out")
+    a.add_argument("id")
+    a.add_argument("--max", type=int, required=True)
+    a.add_argument("--max-s", type=int, required=True)
+    a.add_argument("--deadline", type=float, required=True)
+    a.add_argument("--lock")
     a = sub.add_parser("settle")
     a.add_argument("out")
     a.add_argument("id")
@@ -641,6 +820,8 @@ def main(argv: list) -> int:
         return cmd_select(Path(a.out), a.id, a.max, a.max_s)
     if a.cmd == "batch":
         return cmd_batch(Path(a.raw), Path(a.out), a.id, a.deadline)
+    if a.cmd == "run":
+        return cmd_run(Path(a.raw), Path(a.out), a.id, a.max, a.max_s, a.deadline, a.lock)
     if a.cmd == "settle":
         return settle(Path(a.out), a.id, a.exit, a.scope_result)
     if a.cmd == "ref":
