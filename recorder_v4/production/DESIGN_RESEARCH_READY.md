@@ -859,3 +859,52 @@ unchanged.
 
 **Questions (#165r3):** Q1 Do R1-R2 close #165r2?  Q2 Are B = 600 s and TAU = 1 s acceptable as the verified bound,
 given the validated mappings (fixed, versioned parameters)?
+
+**H1 implementation plan r4 (for QMS #165r4; answers #165r3 R1; R2 and everything else stand).**  #165r3 is right
+that r3's bound was circular: it was checked only on the chunks selected by wall time.  r4 replaces it with a clock
+bound from system-wide evidence, independent of which chunks are read.  It covers every envelope of every process in
+the boot.
+
+*Why a system-wide bound exists.*
+- Each envelope carries t (CLOCK_REALTIME) and m (CLOCK_MONOTONIC), read by the recorder at receipt.  In the Linux
+  timekeeper, REALTIME = MONOTONIC + wall_to_monotonic.  That offset changes only when the real-time clock is set or
+  stepped (settimeofday, ADJ_SETOFFSET, a leap second, a resume from suspend).
+- NTP slewing adjusts both clocks alike and leaves t - m unchanged.
+- So within one boot, t - m of any envelope differs from the boot's offset only by the clock steps that happened
+  before the envelope's receipt.
+
+*The bound tau, from system-wide evidence (bound into the admitted evidence):*
+- The boot's journal is complete from the kernel's first message ("Linux version ..."; checked through
+  `journalctl --list-boots` and the first entry of boot b).  It records every step chronyd made ("System clock was
+  stepped by X").
+  - In this boot: one step, +1.507453 s at 2026-10-17 11:56:42.  makestep 1 3 allows steps only in chrony's first
+    three updates.
+- chrony's per-minute tracking samples for every day of the boot (health/chrony_<D>.jsonl, each file bound by
+  sha256) give:
+  - the largest gap G between consecutive samples;
+  - the largest |system time offset| E;
+  - the leap status (Normal is required in every sample).
+- A step by anything other than chrony (an external clock set) is not in chrony's log.  But after its first updates
+  chrony only slews, at no more than maxslewrate = 83.3 ms/s (the chrony default; the config is bound).  So such a
+  step is still visible as a large offset in the next sample unless it is at most 0.0834 x G.
+- Hence tau = (the sum of |logged steps| after the earliest envelope considered) + 0.0834 x G + E.
+  - Measured from S's start to the end of 10-20: 4,940 samples, G = 65.4 s, E = 61.5 us, all Normal.
+  - So tau = 1.507 + 5.45 + 0.00006, about 6.96 s.
+- Exclusion by wall span is allowed only when B >= 4 x tau, with B = 60 s.  Otherwise, or when any input of tau is
+  missing (a day of the boot without its chrony file, a journal that does not start at the boot), the window is
+  `unknown`.
+- The current day's chrony file exists from 00:20 the next day.  So, like the seal wait, admission waits for it.
+
+*Discovery with the bound (replaces r3's R1):*
+- Candidate sessions: every session of both namespaces in the seals and local listings of the boot's days.  A session
+  with any chunk whose manifest wall span intersects [ctx_lo - B, ctx_hi + B] must be attributed to S's boot, or the
+  window is `unknown`.  Sessions wholly outside the span are excluded by the bound, whatever their attribution.
+- Days: a day is excluded only if all of it lies outside [ctx_lo - B, ctx_hi + B].
+- Chunks: every chunk of an included session whose manifest wall span intersects the span is read; every other chunk
+  is excluded by the bound.  The manifest wall span is the receipt wall time of its first and last envelope.
+- Data check: every envelope read must satisfy |(t - m) - offset(m)| <= tau, where offset(m) is the boot's offset
+  before or after the logged steps.  A violation is `invalid`: the clock evidence and the data disagree.
+- Outward extension steps and the touched days follow the same rule.
+
+**Questions (#165r4):** Q1 Does this bound close #165r3 R1?  Q2 Is the slew-rate argument (no external step larger
+than 0.0834 x G can escape the per-minute samples) acceptable, with the chrony config bound as evidence?
