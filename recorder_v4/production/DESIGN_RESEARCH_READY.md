@@ -979,7 +979,10 @@ session?
 **#166: REVISE** (Astra, header-verified; R1 discovery failures were silent, R2 the heavy lock did not outlive the
 runner shell, R3 the batch could reach the maintenance window).  Q1 (the verified rebuild) and Q2 (service_check
 later) were accepted.  **#166r1: REVISE** (R2 and R3 closed; R1: a matching name or any entry could resolve a
-discovery problem).  This section is the r2 build.
+discovery problem).  This section is the r2 build.  **#166r2: APPROVE, no required changes** (Astra,
+header-verified, commit bb41fc2; R1 closed, R2/R3 remain closed).  Non-blocking, for the next change to this code: a
+finding's `claimed` fields are refreshed only when its state or reason changes, so a changed claimed digest with the
+same reason keeps the earlier one (the finding stays open; ref_moot does not use claimed).
 Files: chunk_mindex.py (the tool and the ledger), chunk_mindex_hourly.sh (the runner, cron :47), install_mindex.sh
 (new files plus one crontab line), and four tests: test_chunk_mindex.py (39 unit tests), test_chunk_mindex_hourly.sh
 (the runner with stubs, 8 cases), test_chunk_mindex_scope.sh (the lock and the enforced end under the real sudo and
