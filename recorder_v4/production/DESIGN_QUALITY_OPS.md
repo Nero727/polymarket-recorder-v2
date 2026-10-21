@@ -1274,9 +1274,13 @@ legacy v4 log: compress it hourly, or retire it if the task-7 sync no longer nee
 The re-run (wslag_close_analysis.py at #164r1) gives the same categories for all 63 closes.  Verified observations:
 recorder_v4 85,046 of 85,046 samples, recorder_v4_aux 85,042.  The excluded counts are unique records and are
 unchanged.
-**Tool:** wslag_close_analysis.py (b039bbc, ef24f32d...), per #157 R1/R2.
+**#164r1: ACCEPT** (Astra, header-verified) as sampled observational evidence: no cause is inferred, and no recorder
+tuning is authorized by it.
+**Tool:** wslag_close_analysis.py as reviewed at #164r1 (commit f4aef59, blob 1e6ad401...; the first run used b039bbc,
+ef24f32d...), per #157 R1/R2 and #164 R1-R3.
 - Closes come from the hourly coverage files (the recorders' own records):
-  - backup: PMB `error` records with detail server_close and a close_code;
+  - backup: PMB `error` records with detail server_close, the code from close_code when recorded, else "unknown"
+    (kept separate; none occurred in this window);
   - main: PM `error` records whose detail is a raw websocket close frame (the 10-10 build decodes no code: "unknown").
   Every other error (client-side connection loss, ping/pong timeouts, the reassembly patch, subscribe, other feeds)
   is excluded and counted.
