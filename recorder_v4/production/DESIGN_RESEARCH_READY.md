@@ -568,3 +568,85 @@ including transaction_hash), paired with a provisional bound of 10 s.
     backup-only.
   - Over the 7 measured hours the largest |d| is 6.07 s.  DELTA = 10 s keeps a margin; it is still to be fixed in the
     producer's review.
+
+**H1 + H2 implementation plan (H5 steps 2-3; for QMS #165, before building).**  The design is approved (#150r2;
+#150r1 for H2-H4).  Step 1 is done: session_boot.py, the coverage epoch intervals, bin_windows.py and the DELTA
+measurements.  These are the choices left open, for a ruling before the build.
+
+*H1 producer: union_windows.py*
+- When it runs: hourly, after the hour's segments result exists (like bin_windows), under the heavy lock (it reads
+  raw chunks).  It runs in its own capped scope: 300 MiB, no swap, half a core, RuntimeMaxSec 900, nice 19, ionice
+  idle.
+- Output: union_windows/session_<S>/union_<S>_<H>.json, one record per window of H.  It is an evidence key (C5).
+- Window range: [m0, m1) from the hour's segments result (the validated mapping), as bin_windows does.
+- DELTA = 10 s, fixed now.  Over 7 measured hours: max |d| 6.07 s, p99.9 at most 3.98 s, and no pair between 5 and
+  60 s with the 60 s probe.
+- What is read:
+  - S's pm chunks and every backup session's pmb chunks whose envelopes overlap
+    [m0(first window) - DELTA - one chunk, m1(last window) + DELTA + one chunk].
+  - The read extends chunk by chunk outward until every identity with an occurrence in [m0 - DELTA, m1 + DELTA] has
+    its segment closed: a reset gap (> DELTA), or the first or last occurrence in U.  If that needs a chunk that does
+    not exist yet, the record is `unknown` and the next run retries; one that cannot be verified is likewise
+    `unknown`.
+  - In the measured hours every identity occurs once per source (transaction_hash), so a segment is one identity.
+- Parsing: a substring prefilter ("last_trade_price") selects the envelopes to json-parse.  The event type is then
+  checked exactly, and every parsed event is an occurrence.
+- Verified backup reads (as designed):
+  - the full local chunk, if its gz_sha256 matches the source manifest;
+  - else a rebuild from its reference pair and the dev witnesses (pmb_ref.py), with raw_sha256 and lines equal to the
+    source manifest;
+  - else `unknown`.
+  The path used is recorded per chunk.  The producer normally runs before stage 3 compacts the chunks (about 29 h
+  after the hour); the rebuild path serves late runs and the reader.
+- Boot attribution: S and every Bi must be attributed to one boot id by session_boot lines.  Each line is bound by
+  (file, byte offset, sha256 of the line).  Missing evidence is `unknown`; conflicting evidence is `invalid`.
+- Union coverage: from coverage_dev / coverage_second epochs (open_m to term_m, else last_env_m) of the window's
+  feeds (PM:<slug>, PMB:<slug>), plus main's loss brackets from the segments file.  W is covered only if main gaps
+  intersected with backup gaps is empty in [m0, m1).  Both gap lists and the residue are recorded.
+- States:
+  - `covered`;
+  - `not_eligible`: a residue, a segment longer than 600 s, or overlapping backup sessions;
+  - `unknown`: evidence missing or unverifiable, or attribution missing;
+  - `invalid`: conflicting attribution, or evidence that does not match.
+- Recorded per window: the counts of pairs, main-only, backup-only and near pairs (|d| > DELTA/2); DELTA; the
+  matching version; the bindings (chunks with path and sha256, the coverage files, the session_boot lines, the
+  segments result's sha256).
+
+*H1 label and reader*
+- eligibility.py, label format 4: a trades_tape_union use.  Its inputs are those of H1 Admission: the main-side
+  inputs of trades_tape_main with the epochs part replaced by union coverage; coverage_second for each touched hour
+  with status ok for every Bi; the second day seal complete and on Drive; the union_windows record; the chain
+  statement.
+- rv4_research.py: the reader re-derives the occurrences of W from the bound chunks (the same verified reads,
+  rebuild included), runs the canonical matching on the needed segments, and must reproduce the producer's counts
+  exactly, else IntegrityError before anything is yielded.  It yields each occurrence with its provenance (main,
+  backup or both) and both receipts.  Older hours need the chunks on the box, or a restore from Drive.
+- Tests: #150r1's example (main receipts [-5.2, -4.4, ..., 0.4], backup [-4.8, ..., 0.8], DELTA 1, a boundary at 0),
+  asymmetric reception, boundary-straddling copies, repeated identities across a reset gap, a segment of more than
+  600 s, the rebuild path, each attribution failure, and reading W1 and W2 apart against together.
+
+*H2 boundary_clock (in the same label format 4)*
+- Per window boundary (m0, m1 at the UTC boundaries): the chrony samples nearest before and nearest after it, each
+  within 60 s, from health/chrony_<D>.jsonl.  These are the watchdog's per-minute `chronyc -c tracking` CSV.
+- Figure per sample: |system time offset| + root delay / 2 + root dispersion (CSV fields 5, 11, 12).  The boundary
+  figure is the larger of the two.
+- `unknown` when a sample is missing, the leap status (field 14) is not Normal, or the last offset (field 6) differs
+  between the two samples by more than the figure.
+- The nearest F2 run (ntp/ntp_<H>.json) within 1 h: its result and bound, with its assumptions.
+- The wording as designed.  Two facts to note:
+  - the samples come about 61-65 s apart, so some boundaries will have no sample within 60 s on one side and read
+    `unknown`;
+  - the chrony file for day D exists from 00:20 on D+1, so early hours of D are labelled `unknown` first and
+    superseded once it appears.
+- Format 4 supersedes every label, as format 3 did (the build peaks at about 80 MiB since #161).
+
+*Order:* producer and tests, then a box check on recent hours against delta_measure's pairs; then the label and
+reader; then H2.  Each step gets its own code review.
+
+**Questions (#165):**
+- Q1 Fix DELTA = 10 s?
+- Q2 Is the reading rule sound: the hour's range plus DELTA plus a chunk, extended until every segment closes; the
+  prefilter; a missing or unverifiable chunk is `unknown`?
+- Q3 Are the schedule and caps right: hourly after segments, under the heavy lock, 300 MiB, half a core, 900 s?
+- Q4 Is it enough for the reader to reproduce the producer's counts (else IntegrityError)?
+- Q5 H2 at 60 s with about 61-65 s sample spacing: accept the resulting `unknown`s, or ask for denser chrony samples?
