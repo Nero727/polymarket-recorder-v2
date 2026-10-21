@@ -1,0 +1,275 @@
+"""Tests for chunk_mindex.py (QMS #165r5, #166; H1 plan r5 sections 2-4 with the r2 R4 ledger).
+Run: python -m pytest -q test_chunk_mindex.py"""
+import gzip
+import hashlib
+import json
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import chunk_mindex as X  # noqa: E402
+
+INF = float("inf")
+
+
+def chunk(sd: Path, stream: str, hour: str, part: int, lines: list, *, status="complete", raw_lines=None,
+          raw_sha=None, gz_bytes=None, gz_sha=None, write_gz=True) -> dict:
+    sid = sd.name[len("session_"):]
+    raw = b"".join(lines)
+    name = f"{stream}_{sid}_{hour}_{part:03d}"
+    gz = sd / f"{name}.jsonl.gz"
+    data = gzip.compress(raw)
+    if write_gz:
+        gz.write_bytes(data)
+    man = {"session": sid, "stream": stream, "hour": hour, "part": part, "status": status,
+           "gz": gz.name, "gz_bytes": gz_bytes if gz_bytes is not None else len(data),
+           "gz_sha256": gz_sha or hashlib.sha256(data).hexdigest(),
+           "raw_sha256": raw_sha or hashlib.sha256(raw).hexdigest(),
+           "raw_lines": raw_lines if raw_lines is not None else len(lines), "first_ordinal": 1, "last_ordinal": 9}
+    (sd / f"{name}.manifest.json").write_text(json.dumps(man))
+    return man
+
+
+def env(o, m):
+    return (json.dumps({"o": o, "t": 1.0, "m": m, "k": "msg", "p": "{}"}) + "\n").encode()
+
+
+@pytest.fixture
+def raw(tmp_path):
+    for ns, sid in (("dev", "100_aa"), ("second", "200_bb")):
+        (tmp_path / "raw" / ns / f"session_{sid}").mkdir(parents=True)
+    return tmp_path / "raw"
+
+
+@pytest.fixture
+def out(tmp_path):
+    return tmp_path / "mindex"
+
+
+DEV = "dev/session_100_aa"
+
+
+def entry(out, k):
+    return json.loads((out / (k + ".json")).read_text())
+
+
+def rec(out, k):
+    return json.loads((out / ".ledger" / (k + ".json")).read_text())
+
+
+def cycle(raw, out, aid, max_n=10, deadline=INF, rc=None, result="success"):
+    """One runner pass without the shell: ledger, select, batch, settle.  Returns the batch's exit code."""
+    assert X.main(["ledger", str(raw), str(out)]) == 0
+    assert X.main(["select", str(out), "--id", aid, "--max", str(max_n), "--max-s", "1200"]) == 0
+    if not (out / ".ledger" / "attempts" / f"{aid}.json").exists():
+        return None
+    b = X.cmd_batch(raw, out, aid, deadline)
+    assert X.main(["settle", str(out), aid, "--exit", str(b if rc is None else rc), "--scope-result", result]) == 0
+    return b
+
+
+def test_min_and_max_over_all_lines_not_first_and_last(raw, out):
+    chunk(raw / DEV, "pm", "2026102110", 1, [env(1, 500), env(2, 100), env(3, 900), env(4, 300)])
+    assert cycle(raw, out, "a1") == 0
+    e = entry(out, f"{DEV}/pm_2026102110_001")
+    assert (e["status"], e["min_m"], e["max_m"], e["lines"], e["source"]) == ("ok", 100, 900, 4, "box")
+    r = rec(out, f"{DEV}/pm_2026102110_001")
+    assert (r["state"], r["entry_status"], r["attempts"][-1]["outcome"]) == ("written", "ok", "written")
+    assert json.loads((out / ".status" / "ledger.json").read_text())["counts"] == {"written": 1}
+
+
+def test_only_pm_of_dev_and_pmb_of_second(raw, out):
+    chunk(raw / DEV, "spot", "2026102110", 1, [env(1, 5)])
+    chunk(raw / "second" / "session_200_bb", "pmb", "2026102110", 1, [env(1, 7), env(2, 8)])
+    chunk(raw / "second" / "session_200_bb", "spot", "2026102110", 1, [env(1, 5)])
+    cycle(raw, out, "a1")
+    files = sorted(str(p.relative_to(out)).replace("\\", "/") for p in out.glob("*/session_*/*.json"))
+    assert files == ["second/session_200_bb/pmb_2026102110_001.json"]
+
+
+@pytest.mark.parametrize("lines, kw, why", [
+    ([env(1, 5), b"{not json\n"], {}, "not JSON"),
+    ([env(1, 5), env(2, 6.5)], {}, "not an integer"),
+    ([env(1, 5), env(2, True)], {}, "not an integer"),
+    ([env(1, 5)], {"raw_sha": "0" * 64}, "raw_sha256"),
+    ([env(1, 5)], {"raw_lines": 2}, "the manifest says 2"),
+])
+def test_bad_content_is_an_invalid_entry_with_its_reason(raw, out, lines, kw, why):
+    chunk(raw / DEV, "pm", "2026102110", 1, lines, **kw)
+    assert cycle(raw, out, "a1") == 0
+    e = entry(out, f"{DEV}/pm_2026102110_001")
+    assert e["status"] == "invalid" and why in e["reason"]
+    assert rec(out, f"{DEV}/pm_2026102110_001")["entry_status"] == "invalid"
+
+
+def test_a_gz_that_is_not_the_manifests_writes_a_failure_and_no_entry(raw, out):
+    chunk(raw / DEV, "pm", "2026102110", 1, [env(1, 5)], gz_sha="f" * 64)
+    cycle(raw, out, "a1")
+    assert not (out / "dev").exists()
+    fails = list((out / ".failures").glob("*.json"))
+    assert len(fails) == 1 and json.loads(fails[0].read_text())["manifest_gz_sha256"] == "f" * 64
+    assert rec(out, f"{DEV}/pm_2026102110_001")["state"] == "mismatch"
+
+
+def test_an_incomplete_manifest_has_no_record_and_an_absent_gz_is_gone(raw, out):
+    chunk(raw / DEV, "pm", "2026102110", 1, [env(1, 5)], write_gz=False)
+    chunk(raw / DEV, "pm", "2026102110", 2, [env(1, 5)], status="incomplete")
+    assert cycle(raw, out, "a1") is None                                  # nothing to select
+    assert rec(out, f"{DEV}/pm_2026102110_001")["state"] == "gone"
+    assert not (out / ".ledger" / f"{DEV}/pm_2026102110_002.json").exists()
+    assert json.loads((out / ".status" / "ledger.json").read_text())["gone_by_session"] == {DEV: 1}
+
+
+def test_idempotent_and_a_conflicting_entry(raw, out):
+    chunk(raw / DEV, "pm", "2026102110", 1, [env(1, 5)])
+    cycle(raw, out, "a1")
+    p = out / f"{DEV}/pm_2026102110_001.json"
+    before = p.read_bytes()
+    assert cycle(raw, out, "a2") is None and p.read_bytes() == before     # written: never selected again
+    doc = json.loads(before)
+    doc["gz_sha256"] = "e" * 64
+    p.write_text(json.dumps(doc))
+    X.main(["ledger", str(raw), str(out)])
+    assert rec(out, f"{DEV}/pm_2026102110_001")["state"] == "conflict"
+
+
+def test_the_bound_takes_the_oldest_hours_first_and_leaves_the_rest_pending(raw, out):
+    for h in ("2026102112", "2026102110", "2026102111"):
+        chunk(raw / DEV, "pm", h, 1, [env(1, 5)])
+    cycle(raw, out, "a1", max_n=2)
+    st = {h: rec(out, f"{DEV}/pm_{h}_001")["state"] for h in ("2026102110", "2026102111", "2026102112")}
+    assert st == {"2026102110": "written", "2026102111": "written", "2026102112": "pending"}
+    cycle(raw, out, "a2", max_n=2)
+    assert rec(out, f"{DEV}/pm_2026102112_001")["state"] == "written"
+
+
+def test_a_chunk_the_batch_did_not_reach_stays_pending_without_a_failure(raw, out):
+    chunk(raw / DEV, "pm", "2026102110", 1, [env(1, 5)])
+    assert cycle(raw, out, "a1", deadline=0) == 3
+    r = rec(out, f"{DEV}/pm_2026102110_001")
+    assert (r["state"], r["failures"], r["retry_after"], r["attempts"][-1]["outcome"]) == \
+        ("pending", 0, None, "not_reached")
+
+
+def kill_mid_chunk(raw, out, aid, result):
+    """The scope dies inside the first chunk: its begin line is written, its end line is not."""
+    X.main(["ledger", str(raw), str(out)])
+    X.main(["select", str(out), "--id", aid, "--max", "10", "--max-s", "1200"])
+    k = json.loads((out / ".ledger" / "attempts" / f"{aid}.json").read_text())["chunks"][0]
+    (out / ".ledger" / "attempts" / f"{aid}.progress").write_text(json.dumps({"begin": k}) + "\n{\"end\": \"tor")
+    X.main(["settle", str(out), aid, "--exit", "137", "--scope-result", result])
+    return k
+
+
+def test_a_scope_killed_in_a_chunk_is_a_failure_with_backoff_then_failing(raw, out):
+    chunk(raw / DEV, "pm", "2026102110", 1, [env(1, 5)])
+    k = kill_mid_chunk(raw, out, "a1", "oom-kill")
+    r = rec(out, k)
+    assert (r["state"], r["failures"], r["attempts"][-1]["outcome"]) == ("pending", 1, "oom")
+    assert r["retry_after"] > time.time() + X.BACKOFF_S - 60
+    assert cycle(raw, out, "a2") is None                                  # in its backoff: not selected
+    for i, res in ((2, "timeout"), (3, "exit-code")):
+        p = out / ".ledger" / (k + ".json")
+        d = json.loads(p.read_text())
+        d["retry_after"] = 0
+        p.write_text(json.dumps(d))
+        kill_mid_chunk(raw, out, f"b{i}", res)
+    r = rec(out, k)
+    assert (r["state"], r["failures"]) == ("failing", 3)
+    assert [x["outcome"] for x in r["attempts"] if "outcome" in x][-2:] == ["timeout", "failed"]
+    assert json.loads((out / ".status" / "ledger.json").read_text())["needs_attention"] == \
+        [{"chunk": k, "state": "failing"}]
+
+
+def test_a_stale_attempt_is_settled_as_interrupted_and_the_unreached_stay_pending(raw, out):
+    chunk(raw / DEV, "pm", "2026102110", 1, [env(1, 5)])
+    chunk(raw / DEV, "pm", "2026102111", 1, [env(1, 6)])
+    X.main(["ledger", str(raw), str(out)])
+    X.main(["select", str(out), "--id", "a1", "--max", "10", "--max-s", "1200"])
+    af = out / ".ledger" / "attempts" / "a1.json"
+    a = json.loads(af.read_text())
+    (out / ".ledger" / "attempts" / "a1.progress").write_text(json.dumps({"begin": a["chunks"][0]}) + "\n")
+    a["started"] -= 1300
+    af.write_text(json.dumps(a))
+    X.main(["ledger", str(raw), str(out)])
+    assert (out / ".ledger" / "attempts" / "a1.settled").exists()
+    r0, r1 = rec(out, a["chunks"][0]), rec(out, a["chunks"][1])
+    assert (r0["failures"], r0["attempts"][-1]["outcome"]) == (1, "interrupted")
+    assert (r1["state"], r1["failures"], r1["attempts"][-1]["outcome"]) == ("pending", 0, "not_reached")
+
+
+def test_settle_is_idempotent(raw, out):
+    chunk(raw / DEV, "pm", "2026102110", 1, [env(1, 5)])
+    cycle(raw, out, "a1")
+    before = (out / ".ledger" / f"{DEV}/pm_2026102110_001.json").read_bytes()
+    X.main(["settle", str(out), "a1", "--exit", "1", "--scope-result", "oom-kill"])
+    assert (out / ".ledger" / f"{DEV}/pm_2026102110_001.json").read_bytes() == before
+
+
+def test_lost_publication_returns_to_pending_and_is_indexed_again(raw, out):
+    chunk(raw / DEV, "pm", "2026102110", 1, [env(1, 5)])
+    cycle(raw, out, "a1")
+    (out / f"{DEV}/pm_2026102110_001.json").unlink()
+    X.main(["ledger", str(raw), str(out)])
+    r = rec(out, f"{DEV}/pm_2026102110_001")
+    assert r["state"] == "pending" and "lost publication" in r["events"][-1]["why"]
+    cycle(raw, out, "a2")
+    assert rec(out, f"{DEV}/pm_2026102110_001")["state"] == "written"
+
+
+def test_a_chunk_that_leaves_the_box_is_gone_and_a_backfilled_entry_makes_it_written(raw, out, tmp_path):
+    man = chunk(raw / DEV, "pm", "2026102110", 1, [env(1, 5), env(2, 9)])
+    X.main(["ledger", str(raw), str(out)])
+    keep = tmp_path / "drive"
+    keep.mkdir()
+    for f in (man["gz"], man["gz"].replace(".jsonl.gz", ".manifest.json")):
+        (raw / DEV / f).replace(keep / f)                                 # the raw sync deleted both
+    X.main(["ledger", str(raw), str(out)])
+    assert rec(out, f"{DEV}/pm_2026102110_001")["state"] == "gone"
+    assert X.main(["file", "dev", str(keep / man["gz"]),
+                   str(keep / man["gz"].replace(".jsonl.gz", ".manifest.json")), str(out)]) == 0
+    X.main(["ledger", str(raw), str(out)])
+    r = rec(out, f"{DEV}/pm_2026102110_001")
+    assert (r["state"], r["entry_status"]) == ("written", "ok")
+    assert entry(out, f"{DEV}/pm_2026102110_001")["source"] == "drive"
+
+
+def test_a_chunk_that_vanishes_during_the_batch_is_gone(raw, out):
+    man = chunk(raw / DEV, "pm", "2026102110", 1, [env(1, 5)])
+    X.main(["ledger", str(raw), str(out)])
+    X.main(["select", str(out), "--id", "a1", "--max", "10", "--max-s", "1200"])
+    (raw / DEV / man["gz"]).unlink()
+    X.cmd_batch(raw, out, "a1", INF)
+    X.main(["settle", str(out), "a1", "--exit", "0", "--scope-result", "success"])
+    assert rec(out, f"{DEV}/pm_2026102110_001")["state"] == "gone"
+
+
+def test_defer_counts_on_each_pending_record(raw, out):
+    chunk(raw / DEV, "pm", "2026102110", 1, [env(1, 5)])
+    X.main(["ledger", str(raw), str(out)])
+    X.main(["defer", str(out), "heavy lock busy"])
+    r = rec(out, f"{DEV}/pm_2026102110_001")
+    assert (r["deferrals"], r["last_deferred_reason"], r["state"]) == (1, "heavy lock busy", "pending")
+
+
+def test_the_backfill_file_mode_marks_drive_and_checks_the_namespace(raw, out):
+    sd = raw / "second" / "session_200_bb"
+    man = chunk(sd, "pmb", "2026102101", 3, [env(7, 70), env(8, 71)])
+    mp = sd / "pmb_200_bb_2026102101_003.manifest.json"
+    assert X.main(["file", "second", str(sd / man["gz"]), str(mp), str(out)]) == 0
+    e = entry(out, "second/session_200_bb/pmb_2026102101_003")
+    assert (e["source"], e["min_m"], e["max_m"]) == ("drive", 70, 71)
+    assert X.main(["file", "dev", str(sd / man["gz"]), str(mp), str(out)]) == 1      # pmb is not dev's stream
+
+
+def test_a_manifest_of_another_session_is_not_listed(raw, out):
+    man = chunk(raw / DEV, "pm", "2026102110", 1, [env(1, 5)])
+    mp = raw / DEV / man["gz"].replace(".jsonl.gz", ".manifest.json")
+    m = json.loads(mp.read_text())
+    m["session"] = "999_zz"
+    mp.write_text(json.dumps(m))
+    X.main(["ledger", str(raw), str(out)])
+    assert not list((out / ".ledger").glob("*/session_*/*.json"))
