@@ -977,12 +977,20 @@ session?
 
 **H1 step 1 build: the m-index job (for QMS #166 code review; plan r5 sections 2-3 with the r2 R4 ledger).**
 Files: chunk_mindex.py (the tool and the ledger), chunk_mindex_hourly.sh (the runner, cron :47), install_mindex.sh
-(new files plus one crontab line), and three tests: test_chunk_mindex.py (21 unit tests), test_chunk_mindex_hourly.sh
+(new files plus one crontab line), and three tests: test_chunk_mindex.py (26 unit tests), test_chunk_mindex_hourly.sh
 (the runner, 5 cases on the box) and test_install_mindex.sh (8 cases on the box).
-- Ledger: one record per chunk the box lists (complete pm manifests of dev, pmb of second, the session matching the
-  directory), never dropped.  States: pending, written (entry_status ok or invalid), mismatch, gone, failing,
-  conflict.  Attempt and outcome records; a stale attempt is settled as interrupted; K_FAIL = 3 and a 2 h backoff.
-  Lost publication and recovery from a published entry follow R4.
+- Listing: every complete pm manifest of dev and pmb manifest of second (the session matching the directory), and
+  every pmb chunk whose manifest stage 3 has removed, from its reference manifest's source block.
+- Reads (section 2): the full gz when it is on the box (gz bytes and sha256, then raw sha256 and lines); otherwise,
+  for a pmb chunk, the verified rebuild from the reference pair with the installed decoder
+  (/usr/local/lib/rv4prod/pmb_ref.py, its sha256 in the entry).  The reference manifest must name the chunk; the
+  body and every witness must have the recorded bytes and sha256; the rebuilt lines must give the source's raw
+  sha256 and line count.  A missing witness or body makes the chunk `gone`; a difference is a `mismatch` with a
+  failure record and no entry.
+- Ledger: one record per listed chunk, never dropped.  States: pending, written (entry_status ok or invalid),
+  mismatch, gone, failing, conflict; `gone` is left only through an entry (the backfill: `file` for a full chunk,
+  `ref` for a reference pair).  Attempt and outcome records; a stale attempt is settled as interrupted; K_FAIL = 3
+  and a 2 h backoff.  Lost publication and recovery from a published entry follow R4.
 - Records, attempt files, failure records and the status are written with a temporary file, fsync, rename and a
   directory fsync.  Entries are written once with a hard link.  The progress lines are fsynced one by one.
 - The steps ledger, select, settle and defer run in capped scopes of their own, outside the heavy lock.  Only batch,
@@ -990,18 +998,22 @@ Files: chunk_mindex.py (the tool and the ledger), chunk_mindex_hourly.sh (the ru
 - The heavy lock is taken with flock -n as R4 says; if it is busy, the run is deferred.  The worker's 10-minute ticks
   found the lock held at 49, 55 and 70 of the 126 ticks between 03:00 and 23:59 on 10-18, 10-19 and 10-20 (39%, 44%,
   56%), and at 47 of 84 on 10-21 between 03:00 and 16:59 (56%).  At the :50 tick it was held 11 of 21, 9 of 21, 11 of
-  21 and 6 of 14 times (segments_hourly.log).
-  So about half the hourly runs get the lock.  A run indexes up to 60 chunks, and the box makes 10 per hour.
+  21 and 6 of 14 times (segments_hourly.log).  So about half the hourly runs get the lock.
+- Lifecycle on the box (sync_rv4raw.sh, pmb_stage3.py): the raw sync never uploads a full pmb chunk (only its
+  manifest and reference pair; the full chunk only as the 36 h fallback).  The stage-3 prune deletes the full pmb
+  chunk (gz and manifest) after its day's seal; the reference pair stays for 24 h more.  The daily 00:35 sync deletes
+  a dev chunk once it is older than 24 h and its day's seal is on Drive md5-equal, so day D's dev chunks leave at
+  D+2 00:35.  A compacted chunk can thus be rebuilt on the box for about a day; after that the backfill rebuilds it
+  from Drive's reference pair and witnesses.
 Deviations from the plan text, for the review:
-- D1 Chunks that left the box.  The plan's section 3 says a compacted chunk is indexed through the verified rebuild.
-  Instead such a chunk becomes `gone`, and the backfill (`file`, from Drive, verified against the manifest) writes
-  its entry.  Stage 3 removes the full chunk's manifest together with its gz, and so does the raw sync.  The Drive
-  copy is the full chunk itself, so it needs no rebuild.
-- D2 A deferral is a counter plus the last time and reason in each pending record, not one appended line per run.
-- D3 service_check does not yet report failing, conflict, mismatch or gone records.  mindex/.status/ledger.json
+- D1 A deferral is a counter plus the last time and reason in each pending record, not one appended line per run.
+- D2 service_check does not yet report failing, conflict, mismatch or gone records.  mindex/.status/ledger.json
   lists them now.  The service_check change is planned with the union producer's install, which adds its own ledger
   to service_check.
-- D4 Cost.  The plan estimated about 40 s of CPU per hour.  The box shows 5 pm and 5 pmb chunks per hour at 5.0-7.3 s
-  of CPU each, so about 50-73 s per hour.  The probe measured 2 real chunks in 20.2 s wall and 10.0 s CPU at half a
-  core, and the ledger over 346 chunks took 0.34 s CPU and 20 MB.  The catch-up of 346 chunks takes about 6 runs
-  that get the lock (MAX 60 per run).
+- D3 Cost.  The plan estimated about 40 s of CPU per hour.  The box shows 5 pm and 5 pmb chunks per hour.  A full
+  read costs 5.0-7.3 s of CPU per pm chunk; the probe measured 2 real pm chunks in 20.2 s wall and 10.0 s CPU at
+  half a core.  A rebuild costs more: 2 real compacted pmb chunks (3 witnesses each) took 29.7 and 34.1 s wall,
+  14.8 and 17.0 s CPU, 51 and 72 MB peak.  The ledger over 346 chunks took 0.34 s CPU and 20 MB.  New pmb chunks
+  are normally read from their full gz (the prune runs only after the day's seal), so the steady state is about
+  50-75 s of CPU per hour; the catch-up (about 245 pm, 100 full pmb and 140 compacted pmb chunks) is about 70 min of
+  CPU, roughly 10 runs that get the lock.

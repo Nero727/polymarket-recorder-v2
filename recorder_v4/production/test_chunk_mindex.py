@@ -273,3 +273,96 @@ def test_a_manifest_of_another_session_is_not_listed(raw, out):
     mp.write_text(json.dumps(m))
     X.main(["ledger", str(raw), str(out)])
     assert not list((out / ".ledger").glob("*/session_*/*.json"))
+
+
+# ------------------------------------------------------------------ compacted pmb chunks: the verified rebuild
+import pmb_ref as P  # noqa: E402  (the repo's decoder, which chunk_mindex loads here as well)
+
+T0, M0, SLUG = 1792072800.0, 2_590_000_000_000_000, "btc-updown-15m-1792072800"
+
+
+def penv(st, feed, sess, o, dt, p):
+    e = {"v": "raw1", "b": "b" * 64, "s": sess, "st": st, "f": feed, "e": 1, "o": o, "t": T0 + dt,
+         "m": M0 + int(dt * 1e9), "k": "msg", "pt": "text", "n": len(p), "p": p, "pf": M0 + int(dt * 1e9) - 1500}
+    return json.dumps(e, separators=(",", ":"), ensure_ascii=False) + "\n"
+
+
+def pchunk(raw, ns, sid, stream, lines):
+    d = raw / ns / f"session_{sid}"
+    stem = f"{stream}_{sid}_2026101514_001"
+    data = "".join(lines).encode()
+    gz = gzip.compress(data)
+    (d / (stem + ".jsonl.gz")).write_bytes(gz)
+    walls = [json.loads(x)["t"] for x in lines]
+    (d / (stem + ".manifest.json")).write_text(json.dumps({
+        "gz": stem + ".jsonl.gz", "gz_bytes": len(gz), "gz_sha256": hashlib.sha256(gz).hexdigest(),
+        "raw_sha256": hashlib.sha256(data).hexdigest(), "raw_lines": len(lines), "first_recv_wall": min(walls),
+        "last_recv_wall": max(walls), "status": "complete", "stream": stream, "part_kept": False, "namespace": ns,
+        "session": sid, "hour": "2026101514", "part": 1, "first_ordinal": 1, "last_ordinal": len(lines)}))
+    return d / (stem + ".jsonl.gz")
+
+
+@pytest.fixture
+def compacted(raw, monkeypatch):
+    """A main pm chunk and a backup pmb chunk with the same payloads, compacted by pmb_ref itself; then the full
+    backup chunk (gz and manifest) removed as stage 3 does.  Returns (the backup's lines, its gz path)."""
+    pay = [json.dumps([{"market": "0xabc", "price": f"0.{i % 97:02d}", "seq": i, "pad": "x" * 200}]) for i in range(60)]
+    pchunk(raw, "dev", "100_aa", "pm", [penv("pm", "PM:" + SLUG, "100_aa", 1 + i, i * 0.5, p) for i, p in enumerate(pay)])
+    lines = [penv("pmb", "PMB:" + SLUG, "200_bb", 1 + i, i * 0.5 + 0.05, p) for i, p in enumerate(pay)]
+    gz = pchunk(raw, "second", "200_bb", "pmb", lines)
+    monkeypatch.setattr(P, "free_bytes", lambda p: 10 ** 13)
+    assert P.compact(str(raw), emit=lambda x: None)["done"] == 1
+    gz.unlink()
+    Path(str(gz).replace(".jsonl.gz", ".manifest.json")).unlink()
+    return lines, gz
+
+
+PMB = "second/session_200_bb/pmb_2026101514_001"
+
+
+def test_a_compacted_chunk_is_indexed_through_the_verified_rebuild(raw, out, compacted):
+    lines, _ = compacted
+    assert cycle(raw, out, "a1") == 0
+    e = entry(out, PMB)
+    ms = [json.loads(x)["m"] for x in lines]
+    assert (e["status"], e["read"], e["lines"], e["min_m"], e["max_m"]) == ("ok", "rebuild", 60, min(ms), max(ms))
+    assert e["witnesses"][0]["gz"] == "pm_100_aa_2026101514_001.jsonl.gz" and len(e["decoder_sha256"]) == 64
+    assert entry(out, f"{DEV}/pm_2026101514_001")["read"] == "gz"
+    assert rec(out, PMB)["state"] == "written"
+
+
+def test_a_compacted_chunk_without_its_witness_is_gone_and_stays_gone(raw, out, compacted):
+    (raw / DEV / "pm_100_aa_2026101514_001.jsonl.gz").unlink()
+    (raw / DEV / "pm_100_aa_2026101514_001.manifest.json").unlink()
+    cycle(raw, out, "a1")
+    r = rec(out, PMB)
+    assert r["state"] == "gone" and "witness" in r["events"][-1]["why"]
+    assert not (out / (PMB + ".json")).exists()
+    assert cycle(raw, out, "a2") is None and rec(out, PMB)["state"] == "gone"     # not selected again
+
+
+def test_a_damaged_reference_body_is_a_mismatch_with_a_failure_record(raw, out, compacted):
+    body = raw / "second/session_200_bb/pmb_200_bb_2026101514_001.ref.gz"
+    b = bytearray(body.read_bytes())
+    b[-12] ^= 0xFF
+    body.write_bytes(bytes(b))
+    cycle(raw, out, "a1")
+    assert rec(out, PMB)["state"] == "mismatch" and not (out / (PMB + ".json")).exists()
+    f = json.loads(next((out / ".failures").glob("second_*.json")).read_text())
+    assert f["read"] == "rebuild" and "body" in f["detail"]
+
+
+def test_a_witness_that_differs_is_a_mismatch(raw, out, compacted):
+    w = raw / DEV / "pm_100_aa_2026101514_001.jsonl.gz"
+    w.write_bytes(w.read_bytes() + b"\0")
+    cycle(raw, out, "a1")
+    assert rec(out, PMB)["state"] == "mismatch"
+
+
+def test_the_ref_backfill_marks_drive(raw, out, compacted):
+    rm = raw / "second/session_200_bb/pmb_200_bb_2026101514_001.ref.manifest.json"
+    assert X.main(["ref", str(rm), str(raw), str(out)]) == 0
+    e = entry(out, PMB)
+    assert (e["source"], e["read"], e["status"]) == ("drive", "rebuild", "ok")
+    X.main(["ledger", str(raw), str(out)])
+    assert rec(out, PMB)["state"] == "written"

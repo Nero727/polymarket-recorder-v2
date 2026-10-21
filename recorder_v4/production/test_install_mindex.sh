@@ -82,7 +82,7 @@ rm -rf $SB
 echo "H: a second invocation during a run -> STOP at the installer lock; the run completes"
 setup; touch $SB/pause
 ( PATH=$SB/bin:$PATH bash $SB/install.sh > $SB/out_a.txt 2>&1; echo $? > $SB/rc_a ) &
-while [ ! -e $SB/paused ]; do sleep 0.1; done
+k=0; while [ ! -e $SB/paused ] && [ $k -lt 300 ]; do sleep 0.1; k=$((k+1)); done
 rc_b=$(inst); rm -f $SB/pause; wait
 check "the second exits 1 at the lock; the first completes" '[ "$rc_b" = 1 ] && grep -q "another install_mindex.sh run holds" $SB/out.txt && [ "$(cat $SB/rc_a)" = 0 ] && installed'
 rm -rf $SB

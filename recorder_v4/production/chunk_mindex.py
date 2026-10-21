@@ -4,18 +4,26 @@ receive monotonic time m over ALL its envelopes, from a full structural read of 
 producer selects chunks by these ranges only (no wall time); a chunk of a candidate session without an entry is
 `unknown` there.
 
-Per chunk (a manifest with status complete):
-  - the gz file must have the manifest's gz_bytes and gz_sha256; its decompressed bytes must have raw_sha256 and
-    raw_lines (all verified while reading, before an entry is written);
+Per chunk (a manifest with status complete, or for a compacted pmb chunk the source block of its reference
+manifest), one verified read (plan r5 section 2):
+  - the full chunk: the gz file must have the manifest's gz_bytes and gz_sha256; its decompressed bytes must have
+    raw_sha256 and raw_lines (all verified while reading, before an entry is written);
+  - a compacted pmb chunk whose full gz has left the box: the verified rebuild from its reference pair with the
+    production decoder (pmb_ref.rebuild from /usr/local/lib/rv4prod): the reference manifest must name the chunk
+    (gz, gz_bytes, gz_sha256, raw_sha256, raw_lines); the body and every witness (a main pm chunk) must have the
+    recorded bytes and sha256; the rebuilt lines must give the source's raw_sha256 and raw_lines;
   - every line is parsed as JSON; m must be an exact integer (not a bool); min, max and the line count are kept;
   - status "ok", or "invalid" with the reason (a line that does not parse, an m that is not an integer, a raw sha256 or
     line count that differs): the chunk's content is then demonstrably not usable, and the producer treats it so;
-  - a gz whose size or sha256 differs from its manifest writes no entry but a failure record (.failures/), because the
-    local file is not the manifest's chunk (a demonstrated mismatch for the producer).
+  - a gz whose size or sha256 differs from its manifest, or a reference pair whose body, witnesses or rebuild do not
+    verify, writes no entry but a failure record (.failures/): the local files do not give the chunk (a demonstrated
+    mismatch).  A witness or body that is not there makes the chunk `gone`.
 Entry: OUT_DIR/<namespace>/<session>/<stream>_<hour>_<part:03d>.json, written once: temporary file, fsync, hard link,
-directory fsync.  It binds the chunk's identity (session, stream, hour, part, first/last ordinal, raw_lines,
-raw_sha256, gz_sha256), the source ("box" or "drive"), and this tool's sha256.  An existing entry for the same chunk
-identity is kept; one for a different gz_sha256, or one that does not parse, is a conflict.
+directory fsync.  It binds the chunk's identity (session, stream, hour, part, the first/last ordinal when a chunk
+manifest gave them, raw_lines, raw_sha256, gz_sha256), the source ("box" or "drive"), the read ("gz", or "rebuild"
+with the reference manifest's and body's sha256, the witnesses and the decoder's sha256), and this tool's sha256.  An
+existing entry for the same chunk identity is kept; one for a different gz_sha256, or one that does not parse, is a
+conflict.
 
 The runner ledger (plan r5 section 3 with the r2 R4 ledger): one record per chunk the box has listed,
 OUT_DIR/.ledger/<namespace>/<session>/<stream>_<hour>_<part:03d>.json, replaced atomically (temporary file, fsync,
@@ -23,8 +31,9 @@ rename, directory fsync), never dropped.  States:
   pending   to index (its gz is on the box);
   written   the entry exists and verifies (the chunk's identity and gz_sha256); entry_status ok or invalid;
   mismatch  the box's gz is not the manifest's (a failure record exists);
-  gone      the chunk left the box (raw sync deletion, stage 3 compaction) before it was indexed; the backfill from
-            Drive (`file`) writes its entry, and the next `ledger` records `written`;
+  gone      the chunk (for a compacted one: its reference pair or a witness) left the box before it was indexed; the
+            backfill from Drive (`file` for a full chunk, `ref` for a reference pair) writes its entry, and the next
+            `ledger` records `written`.  `gone` is left only through an entry;
   failing   K_FAIL failed attempts; kept and reported, not retried automatically;
   conflict  the entry under the chunk's name is another chunk's or does not parse, or the box lists another gz_sha256.
 A run (chunk_mindex_hourly.sh):
@@ -43,7 +52,9 @@ Usage:
   chunk_mindex.py select OUT_DIR --id ID --max N --max-s SECONDS       (prints the number selected)
   chunk_mindex.py batch RAW_ROOT OUT_DIR ID --deadline EPOCH
   chunk_mindex.py settle OUT_DIR ID --exit RC --scope-result RESULT
-  chunk_mindex.py file NAMESPACE GZ MANIFEST OUT_DIR                  (the backfill; source "drive")
+  chunk_mindex.py file NAMESPACE GZ MANIFEST OUT_DIR                  (the backfill of a full chunk; source "drive")
+  chunk_mindex.py ref REF_MANIFEST WITNESS_ROOT OUT_DIR              (the backfill of a compacted pmb chunk: the body
+        beside REF_MANIFEST, the witnesses under WITNESS_ROOT/<namespace>/<session dir>/; source "drive")
 Exit: 0 done, 3 the batch stopped at its deadline, 1 an error (an uncaught one too).
 """
 from __future__ import annotations
@@ -51,6 +62,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
+import importlib.util
 import json
 import os
 import sys
@@ -65,6 +77,8 @@ K_FAIL = 3                              # failed attempts before a chunk is `fai
 BACKOFF_S = 2 * 3600                    # a failed chunk waits this long, so the others get their turn (R4)
 KEEP = 20                               # attempt and event records kept per chunk (the counters keep the totals)
 FAILED = {"error", "oom", "timeout", "interrupted", "failed"}
+REF_LIB = Path("/usr/local/lib/rv4prod")    # the installed production decoder pmb_ref.py (tests: this directory's)
+_ref = None
 
 
 def utc(t: Optional[float] = None) -> str:
@@ -86,11 +100,32 @@ def tool_sha256() -> str:
     return sha256_file(Path(__file__))[1]
 
 
+def pmb_ref():
+    """(module, sha256) of the production decoder, loaded from its file: REF_LIB on the box, else this directory."""
+    global _ref
+    if _ref is None:
+        for d in (REF_LIB, Path(__file__).resolve().parent):
+            f = d / "pmb_ref.py"
+            if f.is_file():
+                spec = importlib.util.spec_from_file_location("pmb_ref", f)
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                _ref = (mod, sha256_file(f)[1])
+                break
+        else:
+            raise RuntimeError("pmb_ref.py not found")
+    return _ref
+
+
 def ident(ns: str, man: dict, manifest_name: Optional[str] = None) -> dict:
     return {"namespace": ns, "session": man["session"], "stream": man["stream"], "hour": man["hour"],
             "part": int(man["part"]), "gz": man.get("gz"), "gz_bytes": man.get("gz_bytes"),
             "gz_sha256": man.get("gz_sha256"), "raw_sha256": man.get("raw_sha256"), "raw_lines": man.get("raw_lines"),
-            "manifest": manifest_name}
+            "first_ordinal": man.get("first_ordinal"), "last_ordinal": man.get("last_ordinal"), "manifest": manifest_name}
+
+
+def ref_name(c: dict) -> str:
+    return c["gz"][:-len(".jsonl.gz")] + ".ref.manifest.json"
 
 
 def cid(c: dict) -> str:
@@ -139,33 +174,48 @@ def entry_check(out: Path, c: dict) -> tuple[str, Optional[str]]:
     return ("ok", e["status"]) if e.get("status") in ("ok", "invalid") else ("unreadable", None)
 
 
+class Scan:
+    """The structural read of a stream of lines: sha256, count, the first failure, min and max m."""
+
+    def __init__(self) -> None:
+        self.h, self.n, self.lo, self.hi, self.reason = hashlib.sha256(), 0, None, None, None
+
+    def feed(self, line: bytes) -> None:
+        self.h.update(line)
+        self.n += 1
+        if self.reason is not None:
+            return
+        try:
+            env = json.loads(line)
+        except ValueError:
+            self.reason = f"line {self.n}: not JSON"
+            return
+        m = env.get("m") if isinstance(env, dict) else None
+        if not isinstance(m, int) or isinstance(m, bool):
+            self.reason = f"line {self.n}: m is not an integer"
+            return
+        self.lo = m if self.lo is None or m < self.lo else self.lo
+        self.hi = m if self.hi is None or m > self.hi else self.hi
+
+    def result(self, raw_sha256: Optional[str], raw_lines: Optional[int]) -> dict:
+        reason = self.reason
+        if reason is None and self.h.hexdigest() != raw_sha256:
+            reason = "raw_sha256 differs from the manifest"
+        if reason is None and self.n != raw_lines:
+            reason = f"{self.n} lines, the manifest says {raw_lines}"
+        if reason is None and self.n == 0:
+            reason = "no line"
+        return {"status": "invalid" if reason else "ok", "reason": reason, "lines": self.n, "min_m": self.lo,
+                "max_m": self.hi}
+
+
 def scan(gz: Path, man: dict) -> dict:
     """The full structural read of a verified gz: {status, reason, lines, min_m, max_m}."""
-    h, n, lo, hi, reason = hashlib.sha256(), 0, None, None, None
+    sc = Scan()
     with gzip.open(gz, "rb") as fh:
         for line in fh:
-            h.update(line)
-            n += 1
-            if reason is not None:
-                continue
-            try:
-                env = json.loads(line)
-            except ValueError:
-                reason = f"line {n}: not JSON"
-                continue
-            m = env.get("m") if isinstance(env, dict) else None
-            if not isinstance(m, int) or isinstance(m, bool):
-                reason = f"line {n}: m is not an integer"
-                continue
-            lo = m if lo is None or m < lo else lo
-            hi = m if hi is None or m > hi else hi
-    if reason is None and h.hexdigest() != man.get("raw_sha256"):
-        reason = "raw_sha256 differs from the manifest"
-    if reason is None and n != man.get("raw_lines"):
-        reason = f"{n} lines, the manifest says {man.get('raw_lines')}"
-    if reason is None and n == 0:
-        reason = "no line"
-    return {"status": "invalid" if reason else "ok", "reason": reason, "lines": n, "min_m": lo, "max_m": hi}
+            sc.feed(line)
+    return sc.result(man.get("raw_sha256"), man.get("raw_lines"))
 
 
 def durable_write(final: Path, doc: dict) -> str:
@@ -202,22 +252,74 @@ def index_one(ns: str, gz: Path, man: dict, out: Path, source: str, tool: str) -
         return "exists", None
     if e != "missing":
         raise RuntimeError(f"{entry_path(out, ns, man)}: an entry that is {e} exists")
+    c = ident(ns, man)
     n, sha = sha256_file(gz)
     if n != man.get("gz_bytes") or sha != man.get("gz_sha256"):
-        rec = {"namespace": ns, "session": man["session"], "stream": man["stream"], "hour": man["hour"],
-               "part": man["part"], "gz": gz.name, "manifest_gz_bytes": man.get("gz_bytes"),
-               "manifest_gz_sha256": man.get("gz_sha256"), "file_gz_bytes": n, "file_gz_sha256": sha,
-               "source": source, "at_utc": utc()}
-        replace_write(out / ".failures" / (cid(ident(ns, man)).replace("/", "_") + ".json"), rec)
-        return "mismatch", f"gz {n} B {sha[:12]} vs manifest {man.get('gz_bytes')} B {str(man.get('gz_sha256'))[:12]}"
+        detail = f"gz {n} B {sha[:12]} vs manifest {man.get('gz_bytes')} B {str(man.get('gz_sha256'))[:12]}"
+        return failure(out, c, source, detail, {"read": "gz", "gz": gz.name, "manifest_gz_bytes": man.get("gz_bytes"),
+                                                "manifest_gz_sha256": man.get("gz_sha256"), "file_gz_bytes": n,
+                                                "file_gz_sha256": sha})
     r = scan(gz, man)
-    doc = {"tool": "chunk_mindex.py", "tool_sha256": tool, "design": "DESIGN_RESEARCH_READY.md H1 r5 (QMS #165r5)",
-           "namespace": ns, "session": man["session"], "stream": man["stream"], "hour": man["hour"],
-           "part": int(man["part"]), "first_ordinal": man.get("first_ordinal"), "last_ordinal": man.get("last_ordinal"),
-           "raw_lines": man.get("raw_lines"), "raw_sha256": man.get("raw_sha256"), "gz": man.get("gz"),
-           "gz_bytes": man.get("gz_bytes"), "gz_sha256": man.get("gz_sha256"), "source": source,
-           "indexed_utc": utc(), **r}
-    return durable_write(entry_path(out, ns, man), doc), r["reason"]
+    return durable_write(out / (cid(c) + ".json"), entry_doc(c, source, tool, {"read": "gz"}, r)), r["reason"]
+
+
+def failure(out: Path, c: dict, source: str, detail: str, extra: dict) -> tuple[str, str]:
+    """A failure record (.failures/<chunk>.json): the local files do not give the chunk.  ('mismatch', detail)."""
+    rec = {"namespace": c["namespace"], "session": c["session"], "stream": c["stream"], "hour": c["hour"],
+           "part": c["part"], "chunk_gz_sha256": c["gz_sha256"], "detail": detail, "source": source,
+           "at_utc": utc(), **extra}
+    replace_write(out / ".failures" / (cid(c).replace("/", "_") + ".json"), rec)
+    return "mismatch", detail
+
+
+def entry_doc(c: dict, source: str, tool: str, read: dict, r: dict) -> dict:
+    return {"tool": "chunk_mindex.py", "tool_sha256": tool, "design": "DESIGN_RESEARCH_READY.md H1 r5 (QMS #165r5)",
+            **{k: c[k] for k in ("namespace", "session", "stream", "hour", "part", "first_ordinal", "last_ordinal",
+                                 "raw_lines", "raw_sha256", "gz", "gz_bytes", "gz_sha256")},
+            "source": source, **read, "indexed_utc": utc(), **r}
+
+
+def index_rebuild(c: dict, rm_path: Path, wroot: Path, out: Path, source: str, tool: str) -> tuple[str, Optional[str]]:
+    """('written' | 'exists' | 'mismatch' | 'vanished', detail): a compacted pmb chunk through the verified rebuild of
+    its reference pair (rm_path, the body beside it, the witnesses under wroot/<namespace>/<session dir>/<gz>).  An
+    entry under the chunk's name that is another chunk's or does not parse raises RuntimeError (a conflict)."""
+    e, _ = entry_check(out, c)
+    if e == "ok":
+        return "exists", None
+    if e != "missing":
+        raise RuntimeError(f"{out / (cid(c) + '.json')}: an entry that is {e} exists")
+    rm = json.loads(rm_path.read_text(encoding="utf-8"))
+    src = rm.get("source") or {}
+    if any(src.get(k) != c[k] for k in ("gz", "gz_bytes", "gz_sha256", "raw_sha256", "raw_lines")):
+        return failure(out, c, source, "the reference manifest names another chunk", {"read": "rebuild"})
+    wpaths, wrec = [], []
+    for w in rm["witnesses"]:
+        p = wroot / w["namespace"] / w["session"] / w["gz"]
+        if not p.is_file():
+            return "vanished", f"witness {w['gz']} is not here"
+        n, sha = sha256_file(p)
+        if n != w["gz_bytes"] or sha != w["gz_sha256"]:
+            return failure(out, c, source, f"witness {w['gz']} differs from the reference manifest", {"read": "rebuild"})
+        wpaths.append(p)
+        wrec.append({k: w[k] for k in ("namespace", "session", "gz", "gz_sha256")})
+    body = rm_path.parent / rm["ref"]["name"]
+    if not body.is_file():
+        return "vanished", "the reference body is not here"
+    n, sha = sha256_file(body)
+    if n != rm["ref"]["bytes"] or sha != rm["ref"]["sha256"]:
+        return failure(out, c, source, "the reference body differs from its manifest", {"read": "rebuild"})
+    dec, dec_sha = pmb_ref()
+    sc = Scan()
+    try:
+        rb = dec.rebuild(body, rm["dictionary"], wpaths, on_line=sc.feed)
+    except ValueError as ex:
+        return failure(out, c, source, f"the rebuild failed: {ex}", {"read": "rebuild"})
+    if rb["raw_sha256"] != c["raw_sha256"] or rb["raw_lines"] != c["raw_lines"]:
+        return failure(out, c, source, "the rebuild differs from the source", {"read": "rebuild", **rb})
+    r = sc.result(c["raw_sha256"], c["raw_lines"])
+    read = {"read": "rebuild", "ref_manifest_sha256": sha256_file(rm_path)[1], "ref_sha256": rm["ref"]["sha256"],
+            "witnesses": wrec, "decoder_sha256": dec_sha}
+    return durable_write(out / (cid(c) + ".json"), entry_doc(c, source, tool, read, r)), r["reason"]
 
 
 def manifests(session_dir: Path, stream: str) -> list:
@@ -236,19 +338,45 @@ def manifests(session_dir: Path, stream: str) -> list:
     return out
 
 
+def ref_listed(session_dir: Path, ns: str) -> list:
+    """Identities of the compacted pmb chunks in a session directory, from their reference manifests' source block
+    (hour and part from the chunk's file name)."""
+    sid, out = session_dir.name[len("session_"):], []
+    for p in sorted(session_dir.glob("pmb_*.ref.manifest.json")):
+        try:
+            s = json.loads(p.read_text(encoding="utf-8"))["source"]
+            head, hour, part = s["gz"][:-len(".jsonl.gz")].rsplit("_", 2)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+        if s.get("namespace") != ns or s.get("session") != session_dir.name or head != f"pmb_{sid}" \
+                or not (hour.isdigit() and len(hour) == 10 and part.isdigit()) \
+                or not s["gz"].endswith(".jsonl.gz") or p.name != s["gz"][:-len(".jsonl.gz")] + ".ref.manifest.json":
+            continue
+        out.append({"namespace": ns, "session": sid, "stream": "pmb", "hour": hour, "part": int(part), "gz": s["gz"],
+                    "gz_bytes": s.get("gz_bytes"), "gz_sha256": s.get("gz_sha256"), "raw_sha256": s.get("raw_sha256"),
+                    "raw_lines": s.get("raw_lines"), "first_ordinal": None, "last_ordinal": None, "manifest": None})
+    return out
+
+
 def box_chunks(raw: Path) -> dict:
-    """{cid: identity} of every complete pm (dev) and pmb (second) chunk the box lists."""
+    """{cid: identity} of every complete pm (dev) and pmb (second) chunk the box lists: from the chunk manifests, and
+    for a pmb chunk whose manifest stage 3 has removed, from its reference manifest."""
     out = {}
     for ns, stream in STREAMS.items():
         for sd in sorted((raw / ns).glob("session_*")):
             for name, m in manifests(sd, stream):
                 c = ident(ns, m, name)
                 out[cid(c)] = c
+            if stream == "pmb":
+                for c in ref_listed(sd, ns):
+                    out.setdefault(cid(c), c)
     return out
 
 
 def on_box(raw: Path, c: dict) -> bool:
-    return (raw / c["namespace"] / f"session_{c['session']}" / c["gz"]).is_file()
+    """The full gz, or for a pmb chunk its reference manifest, is on the box."""
+    sd = raw / c["namespace"] / f"session_{c['session']}"
+    return (sd / c["gz"]).is_file() or (c["stream"] == "pmb" and (sd / ref_name(c)).is_file())
 
 
 def ledger_dir(out: Path) -> Path:
@@ -285,8 +413,6 @@ def reconcile(raw: Path, out: Path, rec: dict, box_c: Optional[dict]) -> bool:
         return move(rec, "pending" if here else "gone", "lost publication: the entry is missing")
     if st == "pending" and not here:
         return move(rec, "gone", "the chunk is not on the box and has no entry")
-    if st == "gone" and here:
-        return move(rec, "pending", "the chunk is on the box again")
     return False
 
 
@@ -390,11 +516,16 @@ def cmd_batch(raw: Path, out: Path, aid: str, deadline: float) -> int:
             sd = raw / c["namespace"] / f"session_{c['session']}"
             note({"begin": k, "t": utc()})
             try:
-                man = json.loads((sd / c["manifest"]).read_text(encoding="utf-8"))
-                if man.get("gz_sha256") != c["gz_sha256"]:
-                    what, detail = "conflict", "the manifest on the box names another gz_sha256"
+                if c.get("manifest") and (sd / c["gz"]).is_file() and (sd / c["manifest"]).is_file():
+                    man = json.loads((sd / c["manifest"]).read_text(encoding="utf-8"))
+                    if man.get("gz_sha256") != c["gz_sha256"]:
+                        what, detail = "conflict", "the manifest on the box names another gz_sha256"
+                    else:
+                        what, detail = index_one(c["namespace"], sd / c["gz"], man, out, "box", tool)
+                elif c["stream"] == "pmb" and (sd / ref_name(c)).is_file():
+                    what, detail = index_rebuild(c, sd / ref_name(c), raw, out, "box", tool)
                 else:
-                    what, detail = index_one(c["namespace"], sd / c["gz"], man, out, "box", tool)
+                    what, detail = "vanished", None
             except FileNotFoundError:
                 what, detail = "vanished", None
             except RuntimeError as e:
@@ -450,7 +581,7 @@ def settle(out: Path, aid: str, rc: Optional[int], scope_result: str) -> int:
             elif outcome == "mismatch":
                 move(rec, "mismatch", detail or "the gz is not the manifest's")
             elif outcome == "vanished":
-                move(rec, "gone", f"the chunk left the box during attempt {aid}")
+                move(rec, "gone", f"attempt {aid}: {detail or 'the chunk left the box'}")
             elif outcome == "conflict":
                 move(rec, "conflict", detail or "conflict")
             elif outcome in FAILED:
@@ -497,6 +628,10 @@ def main(argv: list) -> int:
     a.add_argument("gz")
     a.add_argument("manifest")
     a.add_argument("out")
+    a = sub.add_parser("ref")
+    a.add_argument("ref_manifest")
+    a.add_argument("witness_root")
+    a.add_argument("out")
     a = ap.parse_args(argv)
     if a.cmd == "ledger":
         return cmd_ledger(Path(a.raw), Path(a.out))
@@ -508,6 +643,19 @@ def main(argv: list) -> int:
         return cmd_batch(Path(a.raw), Path(a.out), a.id, a.deadline)
     if a.cmd == "settle":
         return settle(Path(a.out), a.id, a.exit, a.scope_result)
+    if a.cmd == "ref":
+        rp = Path(a.ref_manifest)
+        cs = [c for c in ref_listed(rp.parent, "second") if ref_name(c) == rp.name]
+        if not cs:
+            print("chunk_mindex: not the reference manifest of a pmb chunk of namespace second in its session directory")
+            return 1
+        try:
+            what, detail = index_rebuild(cs[0], rp, Path(a.witness_root), Path(a.out), "drive", tool_sha256())
+        except RuntimeError as e:
+            print(f"chunk_mindex: {rp.name}: conflict: {e}")
+            return 1
+        print(f"chunk_mindex: {rp.name}: {what}{': ' + detail if detail else ''}")
+        return 0 if what in ("written", "exists") else 1
     man = json.loads(Path(a.manifest).read_text(encoding="utf-8"))
     if man.get("status") != "complete" or man.get("stream") != STREAMS[a.namespace]:
         print("chunk_mindex: the manifest is not a complete chunk of the namespace's stream")
