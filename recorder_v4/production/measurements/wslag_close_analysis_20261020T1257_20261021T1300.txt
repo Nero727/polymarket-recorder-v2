@@ -1,0 +1,116 @@
+{"unit": "recorder_v4_aux", "t": 1792502187.9996207, "feed": "PMB:btc-updown-15m-1792502100", "session": "session_1792492331_a638f808", "code": "1013", "samples": 30, "join": "close_wait", "candidates": [4808388], "max_rx_by_candidate": [15052], "cpu_stall_share": 0.2298, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4_aux", "t": 1792502683.2513661, "feed": "PMB:btc-updown-15m-1792502100", "session": "session_1792492331_a638f808", "code": "1013", "samples": 30, "join": "close_wait", "candidates": [4814409], "max_rx_by_candidate": [1933], "cpu_stall_share": 0.025, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4", "t": 1792502775.3974664, "feed": "PM:btc-updown-15m-1792502100", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [4808773], "max_rx_by_candidate": [76436], "cpu_stall_share": 0.148, "category": "between 64 KiB and 1 MiB"}
+{"unit": "recorder_v4", "t": 1792502788.7924616, "feed": "PM:btc-updown-15m-1792502100", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [4827705], "max_rx_by_candidate": [62436], "cpu_stall_share": 0.1695, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4_aux", "t": 1792505961.1476138, "feed": "PMB:btc-updown-15m-1792505700", "session": "session_1792492331_a638f808", "code": "1013", "samples": 30, "join": "close_wait", "candidates": [4895067], "max_rx_by_candidate": [47150], "cpu_stall_share": 0.1173, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4_aux", "t": 1792507039.339451, "feed": "PMB:btc-updown-15m-1792506600", "session": "session_1792492331_a638f808", "code": "1013", "samples": 30, "join": "established_then_gone", "candidates": [], "category": "insufficient evidence: no socket of the unit went from ESTABLISHED to CLOSE_WAIT or gone"}
+{"unit": "recorder_v4", "t": 1792507673.691799, "feed": "PM:btc-updown-15m-1792507500", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [4932201], "max_rx_by_candidate": [21356], "cpu_stall_share": 0.1009, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4", "t": 1792509361.6042728, "feed": "PM:btc-updown-15m-1792509300", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [4974725], "max_rx_by_candidate": [78254], "cpu_stall_share": 0.2823, "category": "between 64 KiB and 1 MiB"}
+{"unit": "recorder_v4_aux", "t": 1792514859.5361657, "feed": "PMB:btc-updown-15m-1792514700", "session": "session_1792492331_a638f808", "code": "1013", "samples": 30, "join": "close_wait", "candidates": [5109801], "max_rx_by_candidate": [644], "cpu_stall_share": 0.0209, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4", "t": 1792516238.4054036, "feed": "PM:btc-updown-15m-1792515600", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [5142166], "max_rx_by_candidate": [24502], "cpu_stall_share": 0.0335, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4", "t": 1792517167.7481892, "feed": "PM:btc-updown-15m-1792516500", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [5187513], "max_rx_by_candidate": [1914], "cpu_stall_share": 0.0627, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4", "t": 1792517189.5374346, "feed": "PM:btc-updown-15m-1792516500", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [5233101], "max_rx_by_candidate": [1248], "cpu_stall_share": 0.072, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4_aux", "t": 1792519203.184069, "feed": "PMB:btc-updown-15m-1792519200", "session": "session_1792492331_a638f808", "code": "1013", "samples": 30, "join": "close_wait", "candidates": [5292578], "max_rx_by_candidate": [36110], "cpu_stall_share": 0.0739, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4", "t": 1792519239.6416178, "feed": "PM:btc-updown-15m-1792519200", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [5291705], "max_rx_by_candidate": [65033], "cpu_stall_share": 0.2889, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4_aux", "t": 1792519583.353527, "feed": "PMB:btc-updown-15m-1792519200", "session": "session_1792492331_a638f808", "code": "1013", "samples": 30, "join": "close_wait", "candidates": [5295705], "max_rx_by_candidate": [646], "cpu_stall_share": 0.0269, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4", "t": 1792520358.891982, "feed": "PM:btc-updown-15m-1792520100", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [5314349], "max_rx_by_candidate": [66232], "cpu_stall_share": 0.0607, "category": "between 64 KiB and 1 MiB"}
+{"unit": "recorder_v4_aux", "t": 1792522837.6799147, "feed": "PMB:btc-updown-15m-1792522800", "session": "session_1792492331_a638f808", "code": "1013", "samples": 30, "join": "established_then_gone", "candidates": [5366801], "max_rx_by_candidate": [639], "cpu_stall_share": 0.0357, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4", "t": 1792523732.757788, "feed": "PM:btc-updown-15m-1792523700", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [5385381], "max_rx_by_candidate": [0], "cpu_stall_share": 0.0454, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4", "t": 1792525969.4110558, "feed": "PM:btc-updown-15m-1792525500", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [5432147], "max_rx_by_candidate": [7444], "cpu_stall_share": 0.11, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4", "t": 1792527365.9965594, "feed": "PM:btc-updown-15m-1792527300", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [5493311], "max_rx_by_candidate": [3734], "cpu_stall_share": 0.045, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4_aux", "t": 1792531038.6978087, "feed": "PMB:btc-updown-15m-1792530900", "session": "session_1792492331_a638f808", "code": "1013", "samples": 30, "join": "close_wait", "candidates": [5617393], "max_rx_by_candidate": [0], "cpu_stall_share": 0.0101, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4_aux", "t": 1792531225.6900756, "feed": "PMB:btc-updown-15m-1792530900", "session": "session_1792492331_a638f808", "code": "1013", "samples": 30, "join": "close_wait", "candidates": [5625187], "max_rx_by_candidate": [24], "cpu_stall_share": 0.0143, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4_aux", "t": 1792533212.5757656, "feed": "PMB:btc-updown-15m-1792532700", "session": "session_1792531336_f4ab9b27", "code": "1013", "samples": 30, "join": "close_wait", "candidates": [5660929], "max_rx_by_candidate": [0], "cpu_stall_share": 0.024, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4", "t": 1792533726.457016, "feed": "PM:btc-updown-15m-1792533600", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [5682537], "max_rx_by_candidate": [27474], "cpu_stall_share": 0.022, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4_aux", "t": 1792533758.5412478, "feed": "PMB:btc-updown-15m-1792533600", "session": "session_1792531336_f4ab9b27", "code": "1013", "samples": 30, "join": "close_wait", "candidates": [5683489], "max_rx_by_candidate": [43747], "cpu_stall_share": 0.0192, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4_aux", "t": 1792534997.0555637, "feed": "PMB:btc-updown-15m-1792534500", "session": "session_1792531336_f4ab9b27", "code": "1013", "samples": 30, "join": "close_wait", "candidates": [5704395], "max_rx_by_candidate": [643], "cpu_stall_share": 0.004, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4_aux", "t": 1792538252.4817011, "feed": "PMB:btc-updown-15m-1792538100", "session": "session_1792531336_f4ab9b27", "code": "1013", "samples": 30, "join": "close_wait", "candidates": [5771373], "max_rx_by_candidate": [643], "cpu_stall_share": 0.0082, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4", "t": 1792539936.346422, "feed": "PM:btc-updown-15m-1792539900", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [5802311], "max_rx_by_candidate": [10471], "cpu_stall_share": 0.0352, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4_aux", "t": 1792542672.0859478, "feed": "PMB:btc-updown-15m-1792542600", "session": "session_1792531336_f4ab9b27", "code": "1013", "samples": 30, "join": "close_wait", "candidates": [5846493], "max_rx_by_candidate": [0], "cpu_stall_share": 0.0147, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4", "t": 1792544141.13029, "feed": "PM:btc-updown-15m-1792543500", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [5865058], "max_rx_by_candidate": [3161], "cpu_stall_share": 0.0249, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4", "t": 1792551122.2522411, "feed": "PM:btc-updown-15m-1792550700", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [5982113], "max_rx_by_candidate": [1258], "cpu_stall_share": 0.0161, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4_aux", "t": 1792553420.8552592, "feed": "PMB:btc-updown-15m-1792553400", "session": "session_1792531336_f4ab9b27", "code": "1013", "samples": 30, "join": "close_wait", "candidates": [6027908], "max_rx_by_candidate": [1906], "cpu_stall_share": 0.048, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4", "t": 1792553459.3441548, "feed": "PM:btc-updown-15m-1792553400", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [6027892], "max_rx_by_candidate": [643], "cpu_stall_share": 0.0855, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4", "t": 1792553850.4640732, "feed": "PM:btc-updown-15m-1792553400", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [6031354], "max_rx_by_candidate": [0], "cpu_stall_share": 0.0447, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4_aux", "t": 1792554021.8428185, "feed": "PMB:btc-updown-15m-1792553400", "session": "session_1792531336_f4ab9b27", "code": "1001", "samples": 30, "join": "close_wait", "candidates": [6031194], "max_rx_by_candidate": [1254], "cpu_stall_share": 0.0357, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4", "t": 1792554313.1151078, "feed": "PM:btc-updown-15m-1792554300", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "established_then_gone", "candidates": [6042244], "max_rx_by_candidate": [12965], "cpu_stall_share": 0.0297, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4_aux", "t": 1792557202.8306136, "feed": "PMB:btc-updown-15m-1792557000", "session": "session_1792531336_f4ab9b27", "code": "1013", "samples": 30, "join": "established_then_gone", "candidates": [], "category": "insufficient evidence: no socket of the unit went from ESTABLISHED to CLOSE_WAIT or gone"}
+{"unit": "recorder_v4", "t": 1792557402.713033, "feed": "PM:btc-updown-15m-1792557000", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [6091747], "max_rx_by_candidate": [2508], "cpu_stall_share": 0.0522, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4_aux", "t": 1792557941.5814686, "feed": "PMB:btc-updown-15m-1792557900", "session": "session_1792531336_f4ab9b27", "code": "1001", "samples": 30, "join": "close_wait", "candidates": [6102625], "max_rx_by_candidate": [1254], "cpu_stall_share": 0.0387, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4_aux", "t": 1792561336.503533, "feed": "PMB:btc-updown-15m-1792560600", "session": "session_1792531336_f4ab9b27", "code": "1001", "samples": 30, "join": "close_wait", "candidates": [6153533], "max_rx_by_candidate": [0], "cpu_stall_share": 0.0148, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4", "t": 1792562255.0570629, "feed": "PM:btc-updown-15m-1792561500", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [6166254], "max_rx_by_candidate": [0], "cpu_stall_share": 0.0224, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4_aux", "t": 1792562934.26714, "feed": "PMB:btc-updown-15m-1792562400", "session": "session_1792531336_f4ab9b27", "code": "1013", "samples": 30, "join": "close_wait", "candidates": [6182159], "max_rx_by_candidate": [1258], "cpu_stall_share": 0.0297, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4_aux", "t": 1792563130.5626597, "feed": "PMB:btc-updown-15m-1792562400", "session": "session_1792531336_f4ab9b27", "code": "1013", "samples": 30, "join": "close_wait", "candidates": [6192705], "max_rx_by_candidate": [0], "cpu_stall_share": 0.0311, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4", "t": 1792563152.8922117, "feed": "PM:btc-updown-15m-1792562400", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [6182090], "max_rx_by_candidate": [1914], "cpu_stall_share": 0.0914, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4_aux", "t": 1792563621.3542821, "feed": "PMB:btc-updown-15m-1792563300", "session": "session_1792531336_f4ab9b27", "code": "1013", "samples": 30, "join": "close_wait", "candidates": [6198413], "max_rx_by_candidate": [0], "cpu_stall_share": 0.0362, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4_aux", "t": 1792565492.0910485, "feed": "PMB:btc-updown-15m-1792565100", "session": "session_1792531336_f4ab9b27", "code": "1013", "samples": 30, "join": "close_wait", "candidates": [6238810], "max_rx_by_candidate": [0], "cpu_stall_share": 0.0482, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4", "t": 1792565493.8648872, "feed": "PM:btc-updown-15m-1792565100", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [6238815], "max_rx_by_candidate": [0], "cpu_stall_share": 0.0486, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4", "t": 1792565505.777847, "feed": "PM:btc-updown-15m-1792565100", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [6238988], "max_rx_by_candidate": [0], "cpu_stall_share": 0.0383, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4", "t": 1792565515.5509903, "feed": "PM:btc-updown-15m-1792565100", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [6240500], "max_rx_by_candidate": [0], "cpu_stall_share": 0.0291, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4_aux", "t": 1792569423.9181647, "feed": "PMB:btc-updown-15m-1792568700", "session": "session_1792531336_f4ab9b27", "code": "1013", "samples": 30, "join": "close_wait", "candidates": [6307105], "max_rx_by_candidate": [0], "cpu_stall_share": 0.0962, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4_aux", "t": 1792570883.7763634, "feed": "PMB:btc-updown-15m-1792570500", "session": "session_1792531336_f4ab9b27", "code": "1013", "samples": 30, "join": "close_wait", "candidates": [6323976], "max_rx_by_candidate": [642], "cpu_stall_share": 0.0336, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4_aux", "t": 1792571107.5946016, "feed": "PMB:btc-updown-15m-1792570500", "session": "session_1792531336_f4ab9b27", "code": "1013", "samples": 30, "join": "close_wait", "candidates": [6334077], "max_rx_by_candidate": [640], "cpu_stall_share": 0.0594, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4_aux", "t": 1792572779.2807565, "feed": "PMB:btc-updown-15m-1792572300", "session": "session_1792531336_f4ab9b27", "code": "1013", "samples": 30, "join": "close_wait", "candidates": [6355880], "max_rx_by_candidate": [642], "cpu_stall_share": 0.0144, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4_aux", "t": 1792574543.9648676, "feed": "PMB:btc-updown-15m-1792574100", "session": "session_1792531336_f4ab9b27", "code": "1013", "samples": 30, "join": "close_wait", "candidates": [6390424], "max_rx_by_candidate": [17414], "cpu_stall_share": 0.0435, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4", "t": 1792574757.8215163, "feed": "PM:btc-updown-15m-1792574100", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [6391149], "max_rx_by_candidate": [7737], "cpu_stall_share": 0.0983, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4", "t": 1792575757.13504, "feed": "PM:btc-updown-15m-1792575000", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "established_then_gone", "candidates": [6405702], "max_rx_by_candidate": [137335], "cpu_stall_share": 0.1217, "category": "between 64 KiB and 1 MiB"}
+{"unit": "recorder_v4_aux", "t": 1792576267.66459, "feed": "PMB:btc-updown-15m-1792575900", "session": "session_1792531336_f4ab9b27", "code": "1013", "samples": 30, "join": "close_wait", "candidates": [6422147], "max_rx_by_candidate": [644], "cpu_stall_share": 0.0396, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4_aux", "t": 1792576395.3675551, "feed": "PMB:btc-updown-15m-1792575900", "session": "session_1792531336_f4ab9b27", "code": "1013", "samples": 30, "join": "close_wait", "candidates": [6431038], "max_rx_by_candidate": [27916], "cpu_stall_share": 0.0361, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4", "t": 1792576802.5572877, "feed": "PM:btc-updown-15m-1792576800", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [6438148], "max_rx_by_candidate": [636], "cpu_stall_share": 0.0523, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4", "t": 1792577568.2426188, "feed": "PM:btc-updown-15m-1792576800", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [6440992], "max_rx_by_candidate": [640], "cpu_stall_share": 0.0632, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4", "t": 1792578399.216156, "feed": "PM:btc-updown-15m-1792577700", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [6453972], "max_rx_by_candidate": [8120], "cpu_stall_share": 0.0881, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4_aux", "t": 1792579981.4983299, "feed": "PMB:btc-updown-15m-1792579500", "session": "session_1792576630_01a7a8bb", "code": "1013", "samples": 30, "join": "close_wait", "candidates": [6486073], "max_rx_by_candidate": [634], "cpu_stall_share": 0.0075, "category": "no observed backlog >= 64 KiB"}
+{"unit": "recorder_v4", "t": 1792585583.017472, "feed": "PM:btc-updown-15m-1792584900", "session": "session_1792238196_b6ad44f2", "code": "unknown", "samples": 30, "join": "close_wait", "candidates": [6583363], "max_rx_by_candidate": [0], "cpu_stall_share": 0.0467, "category": "no observed backlog >= 64 KiB"}
+{
+ "summary": {
+  "from": "2026-10-20T12:57",
+  "to": "2026-10-21T13:00",
+  "window_s": 86580.0,
+  "samples": 85046,
+  "paused_s": 1534.0,
+  "pre_s": 30.0,
+  "join_s": 5.0,
+  "min_samples": 24,
+  "by_unit_code": {
+   "recorder_v4 code unknown": {
+    "closes": 31,
+    "eligible": 31,
+    "categories": {
+     "between 64 KiB and 1 MiB": 4,
+     "no observed backlog >= 64 KiB": 27
+    },
+    "share_ge_1MiB": 0.0,
+    "share_lt_64KiB": 0.871
+   },
+   "recorder_v4_aux code 1001": {
+    "closes": 3,
+    "eligible": 3,
+    "categories": {
+     "no observed backlog >= 64 KiB": 3
+    },
+    "share_ge_1MiB": 0.0,
+    "share_lt_64KiB": 1.0
+   },
+   "recorder_v4_aux code 1013": {
+    "closes": 29,
+    "eligible": 27,
+    "categories": {
+     "no observed backlog >= 64 KiB": 27,
+     "insufficient evidence: no socket of the unit went from ESTABLISHED to CLOSE_WAIT or gone": 2
+    },
+    "share_ge_1MiB": 0.0,
+    "share_lt_64KiB": 1.0
+   }
+  },
+  "excluded_errors": {
+   "recorder_v4 | not a server close: WebSocketConnectionClosedException('Conn": 3,
+   "recorder_v4 | not a server close: WebSocketTimeoutException('ping/pong tim": 1,
+   "recorder_v4 | other feed CB": 12,
+   "recorder_v4_aux | not a server close: AttributeError(\"'NoneType' object has no": 1,
+   "recorder_v4_aux | not a server close: WebSocketConnectionClosedException('Conn": 6,
+   "recorder_v4_aux | not a server close: WebSocketTimeoutException('ping/pong tim": 1,
+   "recorder_v4_aux | not a server close: reassembly_opcode_patch": 1,
+   "recorder_v4_aux | not a server close: subscribe": 1
+  }
+ }
+}

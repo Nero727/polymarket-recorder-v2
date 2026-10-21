@@ -1263,3 +1263,48 @@ So the sample overstated the net rate by about 2-3x.
 - The evening low point would probably have reached the aux guard around midnight.
 **Follow-up (a design for Astra, after the 1013 analysis).**  The largest daytime consumer that can be removed is the
 legacy v4 log: compress it hourly, or retire it if the task-7 sync no longer needs it.
+
+## A23. The 1013 analysis over 24 h: results (the analysis round of A17; QMS #164)
+**Tool:** wslag_close_analysis.py (b039bbc, ef24f32d...), per #157 R1/R2.
+- Closes come from the hourly coverage files (the recorders' own records):
+  - backup: PMB `error` records with detail server_close and a close_code;
+  - main: PM `error` records whose detail is a raw websocket close frame (the 10-10 build decodes no code: "unknown").
+  Every other error (client-side connection loss, ping/pong timeouts, the reassembly patch, subscribe, other feeds)
+  is excluded and counted.
+- Join, by the unit and the time window:
+  - "close_wait": the socket that was ESTABLISHED in the last sample at or before the close and is in CLOSE_WAIT
+    (the server's FIN) within 5 s after it;
+  - "established_then_gone": only when no socket shows CLOSE_WAIT, the sockets established before and absent from
+    every sample within 5 s.
+  A disappearance alone is not the key: the closed socket's descriptor lingers about 30 s while other sockets come
+  and go.
+- Per close: the joined socket's largest rx_queue over the 30 s before the close, and the recorder's CPU stall share
+  there.  It is insufficient evidence on a sampler pause or a unit read error in the window, on fewer than 24 samples,
+  on no joined socket, or on candidates that disagree.
+**Window:** 2026-10-20 12:57 to 2026-10-21 13:00 UTC (86,580 s).  85,046 samples; the sampler paused 1,534 s at its
+7 GiB disk floor (10-20 evening, A22).  The recorders' CPUWeight changed from 100 to 1000 at 20:14:42 inside the window
+(A21).
+
+| unit, code | closes | eligible | >= 1 MiB | 64 KiB-1 MiB | < 64 KiB | max rx_queue median / max | CPU stall median / max |
+|---|---|---|---|---|---|---|---|
+| backup, 1013 | 29 | 27 | 0 | 0 | 27 (100%) | 643 B / 47,150 B | 3.1% / 23.0% |
+| backup, 1001 | 3 | 3 | 0 | 0 | 3 | 1,254 B / 1,254 B | 3.6% / 3.9% |
+| main, unknown | 31 | 31 | 0 | 4 | 27 (87.1%) | 3,161 B / 137,335 B | 5.2% / 28.9% |
+
+- Joins: backup 1013, 26 close_wait and 3 established_then_gone; backup 1001, 3 close_wait; main, 29 close_wait and 2
+  established_then_gone.
+- Insufficient evidence: 2 backup 1013 closes (no socket joined).
+- Excluded errors: main 3 client-side connection losses, 1 ping/pong timeout, 12 on the CB feed.  Backup 6 connection
+  losses, 1 ping/pong timeout, 1 AttributeError, 1 reassembly patch, 1 subscribe.
+**Reading (R1: observed backlog / no observed backlog; no cause verdict).**
+- No close of either recorder was preceded by an observed receive backlog of 1 MiB or more.  The 1013 closes ("slow
+  consumer: send buffer full") were all preceded by less than 64 KiB on the closed socket, with a median of 643
+  bytes.
+- By A17's exploratory summary (>= 80% below 64 KiB), this falls on the side of "not our consumption".  The remedy
+  path named there is faster reconnection and the union tape's redundancy (H1); no recorder tuning follows from it
+  (#157 R4).
+- Limits (R1): rx_queue is sampled once a second, so a brief stall between samples is not excluded, nor is
+  buffering in TLS or in the client library, nor path effects.  1,534 s of the window were unobserved.
+**Owed from #157r2 (non-blocking, the sampler's docstring):** the PID-cache update in sample(), checkpoint flags from
+an unverified observation, and the "never exceeds" disk bound.  These are text corrections for the next sampler
+install.
