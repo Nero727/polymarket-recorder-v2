@@ -569,7 +569,7 @@ including transaction_hash), paired with a provisional bound of 10 s.
   - Over the 7 measured hours the largest |d| is 6.07 s.  DELTA = 10 s keeps a margin; it is still to be fixed in the
     producer's review.
 
-**H1 + H2 implementation plan (H5 steps 2-3; for QMS #165, before building).**  The design is approved (#150r2;
+**H1 + H2 implementation plan (H5 steps 2-3; for QMS #165, before building; #165 REVISE -- see r1 below).**  The design is approved (#150r2;
 #150r1 for H2-H4).  Step 1 is done: session_boot.py, the coverage epoch intervals, bin_windows.py and the DELTA
 measurements.  These are the choices left open, for a ruling before the build.
 
@@ -650,3 +650,91 @@ reader; then H2.  Each step gets its own code review.
 - Q3 Are the schedule and caps right: hourly after segments, under the heavy lock, 300 MiB, half a core, 900 s?
 - Q4 Is it enough for the reader to reproduce the producer's counts (else IntegrityError)?
 - Q5 H2 at 60 s with about 61-65 s sample spacing: accept the resulting `unknown`s, or ask for denser chrony samples?
+
+**H1 + H2 implementation plan r1 (for QMS #165r1; answers #165 R1-R5).**  Q1 (DELTA = 10 s, a versioned matching
+parameter, not a delay or uniqueness guarantee) and Q5 (60 s; the gaps are `unknown`) are approved.  The r0 plan
+above stands where it is not changed here.
+- Correction: overlapping backup sessions are `invalid`, as approved in H1, not `not_eligible`.
+- Note: the 60 s probe covered other hours than the 10 s probe.  It does not show that the earlier unmatched
+  notifications were one-sided.
+
+*R1 Inventory and closure.*
+- The inventory of a source is, per session, the ordered list of its chunk manifests of the stream: pm for main;
+  pmb for backup, with each compacted chunk represented by its reference-pair manifest, which names the source
+  chunk.
+- It covers every session of the source attributed to S's boot whose chunks overlap the context range, including any
+  session met during the outward extension.
+- It is complete over an interval when, per session:
+  - the hours run consecutively;
+  - the parts of each hour are consecutive from 1, and every chunk has status complete;
+  - consecutive chunks have increasing, non-overlapping ordinal ranges;
+  - the interval lies within the session's span, or between consecutive sessions, where the restart gap is a known
+    absence of that source (no connection).
+- "One chunk" means the next chunk in that inventory order, not a duration.  The inventory is bound as the list of
+  (session, stream, hour, part, gz_sha256 or the reference manifest's sha256) and its digest.
+- Closure: per relevant identity X (an occurrence in [m0 - DELTA, m1 + DELTA]), its segment is closed only by a reset
+  gap that lies inside the read range of BOTH sources, with both inventories complete there.  That is, no occurrence
+  of X in either source within more than DELTA of the segment's first and last occurrence, inside verified coverage.
+  - Local end of file, or absence from a listing, is never closure.
+  - The closure witnesses are recorded: per side, the chunks that cover the gap.
+- Admission (label) checks the producer's inventory against the day seals of every touched day.  Each session/stream/
+  hour listed by the seal must equal the inventory.  A seal that is missing, or a difference, means not admitted:
+  `unknown` while the seal is pending, `invalid` on a contradiction.
+- New relevant chunks, sessions or attributions make the evidence stale.  The label runner re-checks the inventory
+  digest, and the union runner recomputes (R4).
+
+*R2 Structural parsing.*  No substring prefilter.
+- Every envelope of the read chunks is parsed: line JSON; exact integer m; the feed; the kind.
+- For msg envelopes of the window's feed (PM:<slug> / PMB:<slug>), the payload is parsed and every event is examined.
+  An event with event_type exactly "last_trade_price" and the leg's asset is an occurrence, keeping its event index.
+- A relevant envelope or payload that does not parse, or an m that is not an exact integer, is `invalid` for every
+  window of the hour, never skipped.
+- Cost estimate: a full parse of 1.85 M envelopes is about 27 s of CPU per hour of one source (#160 benchmark); about
+  four source-hours per run.  RuntimeMaxSec 900 at half a core leaves a margin, to be confirmed in the box check.
+
+*R3 Failure table* (producer and label; the reader raises IntegrityError before yielding on any of these):
+
+| condition | state |
+|---|---|
+| an expected input absent: the segments result, a coverage hour, an attribution not yet observed, the next hour not complete, a seal pending | `unknown` |
+| a chunk with neither a full local copy nor a reference pair (absent) | `unknown` |
+| the full copy mismatches but the reference pair rebuilds and verifies | use the rebuild; both facts recorded |
+| the full copy mismatches and there is no reference pair; or a rebuild that does not verify | `invalid` (a demonstrated mismatch) |
+| conflicting boot attribution; overlapping backup sessions; malformed relevant evidence; an inventory that contradicts a seal | `invalid` |
+| a union coverage residue; a segment longer than 600 s | `not_eligible` |
+| otherwise | `covered` |
+
+*R4 Runner, publication, dispositions.*
+- union_windows_hourly.sh (outside any capped scope; cron; it takes the heavy lock with flock -n, like the worker)
+  launches union_windows.py per hour in its capped scope.  The caps stay: 300 MiB, no swap, half a core,
+  RuntimeMaxSec 900, nice 19, ionice idle.
+- After each launch it writes a durable per-hour disposition: written, not_ready, deferred_input, oom, timeout,
+  failed, with the exit code, the time and the scope result.  It is written atomically (tmp, fsync, rename) under
+  union_windows/dispositions/.
+- Every expected window of the hour is accounted for, by a record or by the hour's disposition.
+- Publication is atomic: union_<S>_<H>_v<k>.json (tmp, fsync, link).  Each version records its dependency digest:
+  the segments result's sha256, the coverage files, the session_boot lines, the inventory digest, DELTA and the
+  matching version.
+- There is no exists-skip.  The runner recomputes an hour whose dependency digest changed, and retries hours whose
+  disposition is not `written`, at most N hours per run, oldest first.  A new version supersedes the old; the label
+  runner picks the newest version and checks its digest against the current inputs.
+
+*R5 Reader and H2 bindings.*
+- The reader verifies, before yielding anything:
+  - the label's current segments hash and the exact S, H, W, m0, m1 binding;
+  - every source manifest and chunk, by the same verified reads (rebuild included);
+  - the boot evidence lines (file, offset, sha256);
+  - the complete context and closure (R1) and the coverage and admission evidence;
+  - the matching version, DELTA, the coordinate order, and the feed and asset selection.
+  It then computes independently the canonical pairs, both receipt coordinates and the first-receipt half-open
+  membership.  Only then does it compare the counts with the producer's.  Any mismatch raises IntegrityError.
+- H2: each boundary binds the two chrony sample lines (file, byte offset, sha256 of the line), the parse rule (the
+  CSV field numbers and units: seconds), and the F2 file (name, sha256) with its assumptions.
+  - Absent inputs are listed: no chrony file yet, no sample within 60 s, no F2 run within 1 h.  The label runner
+    supersedes the label when they arrive.
+  - The wording stays descriptive only.
+- Current mode (rv4_research): the freshness checks extend to the union version and inventory digest, and to the
+  chrony and F2 inputs.  Historical reads stay explicitly pinned and marked historical.
+
+**Questions (#165r1):** Q1 Do R1-R5 as specified close #165?  Q2 Is checking the inventory against the day seals at
+admission the right completeness anchor?
