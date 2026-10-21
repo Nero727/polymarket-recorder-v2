@@ -2,13 +2,12 @@
 # Harness for chunk_mindex_hourly.sh (QMS #166), on Linux with the real flock, in a sandbox: the runner with its paths
 # moved into the sandbox, the hour fixed at 12 UTC, and stubs for sudo (drops sudo, systemd-run, nice and ionice, and
 # records each unit name) and systemctl (Result from $SB/result).  chunk_mindex.py runs for real on a small raw tree.
-#   R1  a run indexes every chunk: written records, status done, its own .heavy.want flag removed;
-#   R2  the heavy lock is held elsewhere: deferred, each pending record counts it, the flag removed;
-#   R3  a foreign .heavy.want flag (a restore's) is neither overwritten nor removed;
-#   R4  MAX=1 of three chunks: the oldest first, the rest pending; the next run takes the next;
-#   R5  the previous run is still active: skipped, nothing changed;
-#   R6  a failed scope (Result oom-kill) is passed to settle and reset;
-#   R7  every step ran in a named scope (ledger, select, batch, settle).
+#   R1  a run indexes every chunk: written records, status done; no .heavy.want flag is ever written;
+#   R2  the heavy lock is held elsewhere: deferred at once (flock -n), each pending record counts it;
+#   R3  MAX=1 of three chunks: the oldest first, the rest pending; the next run takes the next;
+#   R4  the previous run is still active: skipped, nothing changed;
+#   R5  a failed scope (Result oom-kill) is passed to settle and reset;
+#   R6  every step ran in a named scope (ledger, select, batch, settle).
 # Run on the box from recorder_v4/production:  bash test_chunk_mindex_hourly.sh
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -19,7 +18,7 @@ setup() {
   Q=$SB/q; RAW=$SB/raw; mkdir -p $Q $SB/bin $RAW/dev/session_100_aa $RAW/second/session_200_bb
   cp $HERE/chunk_mindex.py $Q/
   sed -e "s#^Q=/home/ubuntu/rv4_quality; OUT=\$Q/mindex; RAW=/srv/rv4prod/raw#Q=$Q; OUT=\$Q/mindex; RAW=$RAW#" \
-      -e 's#$(date -u +%H)#12#g' -e "1a echo \$\$ >> $SB/runpid" $HERE/chunk_mindex_hourly.sh > $SB/run.sh
+      -e 's#$(date -u +%H)#12#g' $HERE/chunk_mindex_hourly.sh > $SB/run.sh
   grep -q "^Q=$Q;" $SB/run.sh || { echo "sandbox rewrite failed"; exit 1; }
   cat > $SB/bin/sudo <<'EOF'
 #!/bin/bash
@@ -62,38 +61,31 @@ lastrun() { python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['out
 
 echo "R1: a run indexes every chunk"
 setup; run
-check "three written, status done, no flag left" '[ "$(states)" = "written written written" ] && [ "$(lastrun)" = done ] && [ ! -e $Q/.heavy.want ]'
-check "R7: ledger, select, batch and settle each in a named scope" \
+check "three written, status done, no want flag" '[ "$(states)" = "written written written" ] && [ "$(lastrun)" = done ] && [ ! -e $Q/.heavy.want ]'
+check "R6: ledger, select, batch and settle each in a named scope" \
   '[ "$(sed -E "s/^rv4-mindex-([a-z]+)-[0-9]+$/\1/" $SB/units | tr "\n" " ")" = "ledger select batch settle " ]'
 rm -rf $SB
 
-echo "R2: the heavy lock is held elsewhere -> deferred"
-setup; ( exec 9> $Q/.heavy.lock; flock 9; touch $SB/held; sleep 8 ) & while [ ! -e $SB/held ]; do sleep 0.1; done
-run WAIT=3 & r=$!; k=0; while [ ! -s $Q/.heavy.want ] && [ $k -lt 50 ]; do sleep 0.1; k=$((k+1)); done
-w=$(cat $Q/.heavy.want 2>/dev/null); wait $r; wait
-check "while it waits the flag holds the runner's PID" '[ -n "$w" ] && [ "$w" = "$(tail -1 $SB/runpid)" ]'
-check "three pending with one deferral each, status deferred, no flag left" '[ "$(states)" = "pending pending pending" ] && [ "$(lastrun)" = deferred ] && [ ! -e $Q/.heavy.want ] && [ "$(grep -h "\"deferrals\": 1" $Q/mindex/.ledger/*/session_*/*.json | wc -l)" = 3 ]'
+echo "R2: the heavy lock is held elsewhere -> deferred at once"
+setup; ( exec 9> $Q/.heavy.lock; flock 9; touch $SB/held; sleep 30 ) & h=$!; while [ ! -e $SB/held ]; do sleep 0.1; done
+t0=$(date +%s); run; t1=$(date +%s); kill $h 2>/dev/null; wait
+check "within 10 s; three pending with one deferral each, status deferred, no want flag" '[ $((t1 - t0)) -lt 10 ] && [ "$(states)" = "pending pending pending" ] && [ "$(lastrun)" = deferred ] && [ ! -e $Q/.heavy.want ] && [ "$(grep -h "\"deferrals\": 1" $Q/mindex/.ledger/*/session_*/*.json | wc -l)" = 3 ]'
 rm -rf $SB
 
-echo "R3: a foreign .heavy.want flag is kept"
-setup; echo 999999 > $Q/.heavy.want; run
-check "the run completes and the flag is unchanged" '[ "$(states)" = "written written written" ] && [ "$(cat $Q/.heavy.want)" = 999999 ]'
-rm -rf $SB
-
-echo "R4: MAX=1 -> the oldest first, the next run the next"
+echo "R3: MAX=1 -> the oldest first, the next run the next"
 setup; run MAX=1
 check "the oldest hour written, two pending" '[ "$(states)" = "pending pending written" ] && python3 -c "import json; assert json.load(open(\"$Q/mindex/.ledger/dev/session_100_aa/pm_2026102110_001.json\"))[\"state\"] == \"written\""'
 run MAX=1
 check "the second run takes the next hour" 'python3 -c "import json; assert json.load(open(\"$Q/mindex/.ledger/dev/session_100_aa/pm_2026102111_001.json\"))[\"state\"] == \"written\""'
 rm -rf $SB
 
-echo "R5: the previous run is still active -> skipped"
+echo "R4: the previous run is still active -> skipped"
 setup; touch $SB/hang_batch; run & k=0; while [ ! -e $SB/in_batch ] && [ $k -lt 300 ]; do sleep 0.1; k=$((k+1)); done
 run; grep -q "previous run still active; skipped" $SB/log; s=$?; rm -f $SB/hang_batch; wait
 check "the second run skipped; the first completes" '[ $s = 0 ] && [ "$(states)" = "written written written" ]'
 rm -rf $SB
 
-echo "R6: a failed scope's Result is passed to settle and reset"
+echo "R5: a failed scope's Result is passed to settle and reset"
 setup; echo oom-kill > $SB/result; run
 check "settled with oom-kill, the scope reset" 'grep -q "\"scope_result\": \"oom-kill\"" $Q/mindex/.ledger/attempts/*.settled && grep -q "^rv4-mindex-batch-" $SB/resets'
 rm -rf $SB

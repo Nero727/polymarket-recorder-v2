@@ -978,7 +978,7 @@ session?
 **H1 step 1 build: the m-index job (for QMS #166 code review; plan r5 sections 2-3 with the r2 R4 ledger).**
 Files: chunk_mindex.py (the tool and the ledger), chunk_mindex_hourly.sh (the runner, cron :47), install_mindex.sh
 (new files plus one crontab line), and three tests: test_chunk_mindex.py (21 unit tests), test_chunk_mindex_hourly.sh
-(the runner, 7 cases on the box) and test_install_mindex.sh (8 cases on the box).
+(the runner, 5 cases on the box) and test_install_mindex.sh (8 cases on the box).
 - Ledger: one record per chunk the box lists (complete pm manifests of dev, pmb of second, the session matching the
   directory), never dropped.  States: pending, written (entry_status ok or invalid), mismatch, gone, failing,
   conflict.  Attempt and outcome records; a stale attempt is settled as interrupted; K_FAIL = 3 and a 2 h backoff.
@@ -987,22 +987,21 @@ Files: chunk_mindex.py (the tool and the ledger), chunk_mindex_hourly.sh (the ru
   directory fsync.  Entries are written once with a hard link.  The progress lines are fsynced one by one.
 - The steps ledger, select, settle and defer run in capped scopes of their own, outside the heavy lock.  Only batch,
   the structural reads, runs under it.
+- The heavy lock is taken with flock -n as R4 says; if it is busy, the run is deferred.  The worker's 10-minute ticks
+  found the lock held at 49, 55 and 70 of the 126 ticks between 03:00 and 23:59 on 10-18, 10-19 and 10-20 (39%, 44%,
+  56%), and at 47 of 84 on 10-21 between 03:00 and 16:59 (56%).  At the :50 tick it was held 11 of 21, 9 of 21, 11 of
+  21 and 6 of 14 times (segments_hourly.log).
+  So about half the hourly runs get the lock.  A run indexes up to 60 chunks, and the box makes 10 per hour.
 Deviations from the plan text, for the review:
-- D1 The heavy lock.  R4 says flock -n, else deferred.  The worker holds the lock most of each hour.  It is about 3 h
-  behind and processes about one data hour per wall hour (segments_hourly.log, 10-21), so at :47 the lock is usually
-  taken and flock -n would starve the job past the deletion horizon.  The runner therefore uses the restore's
-  protocol (QMS #137 R2): it writes its PID to .heavy.want unless another flag is there, waits up to 3000 s, and
-  removes only its own flag.  The worker then finishes its running unit and starts no new one.  If the lock is still
-  not obtained, the run is deferred as in R4.
-- D2 Chunks that left the box.  The plan's section 3 says a compacted chunk is indexed through the verified rebuild.
+- D1 Chunks that left the box.  The plan's section 3 says a compacted chunk is indexed through the verified rebuild.
   Instead such a chunk becomes `gone`, and the backfill (`file`, from Drive, verified against the manifest) writes
   its entry.  Stage 3 removes the full chunk's manifest together with its gz, and so does the raw sync.  The Drive
   copy is the full chunk itself, so it needs no rebuild.
-- D3 A deferral is a counter plus the last time and reason in each pending record, not one appended line per run.
-- D4 service_check does not yet report failing, conflict, mismatch or gone records.  mindex/.status/ledger.json
+- D2 A deferral is a counter plus the last time and reason in each pending record, not one appended line per run.
+- D3 service_check does not yet report failing, conflict, mismatch or gone records.  mindex/.status/ledger.json
   lists them now.  The service_check change is planned with the union producer's install, which adds its own ledger
   to service_check.
-- D5 Cost.  The plan estimated about 40 s of CPU per hour.  The box shows 5 pm and 5 pmb chunks per hour at 5.0-7.3 s
+- D4 Cost.  The plan estimated about 40 s of CPU per hour.  The box shows 5 pm and 5 pmb chunks per hour at 5.0-7.3 s
   of CPU each, so about 50-73 s per hour.  The probe measured 2 real chunks in 20.2 s wall and 10.0 s CPU at half a
   core, and the ledger over 346 chunks took 0.34 s CPU and 20 MB.  The catch-up of 346 chunks takes about 6 runs
-  with a budget of 840 s each.
+  that get the lock (MAX 60 per run).

@@ -23,7 +23,7 @@ LINE='47 * * * * /home/ubuntu/rv4_quality/chunk_mindex_hourly.sh >> /home/ubuntu
 SELF=$(readlink -f "$0")
 new() { case $1 in
   chunk_mindex.py) echo 908f00dfb120896aff7514cb1fb981a545f5e75a9987fcec353fa639c644a566;;
-  chunk_mindex_hourly.sh) echo 2640ebc965f8d2140bab757913e000bc0964cd9fed7ba4353298d888a96a43f3;;
+  chunk_mindex_hourly.sh) echo 663d1c47f5c9a47106bd532f11e4a6342a78b173b9b8f021431e298fe725408b;;
   esac; }
 mode() { case $1 in chunk_mindex.py) echo 644;; chunk_mindex_hourly.sh) echo 755;; esac; }
 FILES="chunk_mindex.py chunk_mindex_hourly.sh"
