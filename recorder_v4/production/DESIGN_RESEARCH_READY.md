@@ -909,7 +909,14 @@ the boot.
 **Questions (#165r4):** Q1 Does this bound close #165r3 R1?  Q2 Is the slew-rate argument (no external step larger
 than 0.0834 x G can escape the per-minute samples) acceptable, with the chrony config bound as evidence?
 
-**H1 implementation plan r5 (for QMS #165r5; answers #165r4 R1; operator choice 2026-10-21: build the m-index).**  r4
+**H1 implementation plan r5 (for QMS #165r5; answers #165r4 R1; operator choice 2026-10-21: build the m-index).**
+**#165r5: APPROVE, no required changes** (Astra, header-verified).  Conditions noted for the build:
+- a finite stop bound is used only for a genuinely closed sink (final_sink_status present and clean); otherwise the
+  span's upper end is open, or the session is `unknown`;
+- the provenance of a callback-supplied m matters: put_tracked keeps it.
+Astra's corrections:
+- the session manifest is written after bin/cb startup; the anchor precedes it, which is what the bound needs;
+- a future boot-id upgrade cannot attribute old sessions retrospectively.  r4
 is withdrawn: a sampled clock record cannot bound an external +X/-X step pair between samples, and makestep's limit
 applies per chronyd start.  r5 uses NO wall time and NO clock-step argument for discovery.  It selects by monotonic
 time only, from evidence that covers every envelope.  R2 and everything else accepted stays.
