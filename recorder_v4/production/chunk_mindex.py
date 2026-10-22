@@ -710,6 +710,28 @@ def seal_claim_finding(c: dict, i: int, why: str) -> dict:
             "disposition": "problem", "reason": why}
 
 
+def claims_conflict(cs: list) -> list:
+    """The identity fields on which any two listings of one chunk disagree: every IDENT field, and each ordinal among
+    the listings that know it, so an unknown ordinal never masks two known ones that differ (#170r1 R2)."""
+    out = [k for k in IDENT if len({json.dumps(c.get(k)) for c in cs}) > 1]
+    return out + [k for k in ("first_ordinal", "last_ordinal") if len({c[k] for c in cs if c.get(k) is not None}) > 1]
+
+
+def claim_findings(cs: list, why: str) -> list:
+    """One discovery record per listing of a conflicting chunk: a seal claim (its seal, day, session, chunk and its
+    index among the chunk's seal claims) or the box's manifest."""
+    out, j = [], 0
+    for c in cs:
+        if c.get("seal"):
+            out.append(seal_claim_finding(c, j, why))
+            j += 1
+        else:
+            out.append({"namespace": c["namespace"], "session_dir": f"session_{c['session']}",
+                        "file": c.get("manifest") or ref_name(c), "kind": "chunk", "name": None,
+                        "claimed": ident_fields(c), "disposition": "problem", "reason": why})
+    return out
+
+
 def new_record(c: dict) -> dict:
     return {"chunk": {k: v for k, v in c.items() if k != "seal"}, "seal": c.get("seal"), "state": "pending",
             "entry_status": None, "created_utc": utc(), "updated_utc": utc(), "attempts": [], "failures": 0,
@@ -753,40 +775,41 @@ def cmd_ledger(raw: Path, out: Path, seals: Optional[Path] = None, btime: Option
     box, findings = discover(raw)
     listed, disagree = dict(box), {}
     recs = list(records(out))
+    claims: dict = {}
     if seals is not None:                                   # QMS #169 r1-R2: the seals list what left the box too
         ids, sfind = seal_inventory(seals, boot_time() if btime is None else btime,
                                     today or time.strftime("%Y%m%d", time.gmtime()))
         findings += sfind
-        claims: dict = {}
         for c in ids:
             claims.setdefault(cid(c), []).append(c)
-        for k, cs in claims.items():                        # #170 R2: every claim of a chunk compared before one is used
-            b = box.get(k)
-            allc = ([b] if b is not None else []) + cs
-            fields = sorted({f for x in allc[1:] for f in identity_diff(allc[0], x)})
-            if fields:
-                disagree[k] = {"fields": fields, "claims": [claim_of(x) for x in allc]}
-                for i, x in enumerate(cs):
-                    findings.append(seal_claim_finding(x, i, "the seal's claim differs from another listing of this "
-                                                             "chunk on " + ", ".join(fields)))
-                listed.setdefault(k, allc[0])
-            else:
-                listed[k] = {**allc[0], "seal": cs[0]["seal"],
-                             **{x: cs[0][x] for x in ("first_ordinal", "last_ordinal") if allc[0].get(x) is None}}
-    for _, rec in recs:                                     # #170 R2: a listing that differs from the record itself
-        k = cid(rec["chunk"])
-        lst = listed.get(k)
-        fields = identity_diff(rec["chunk"], lst) if lst is not None and k not in disagree else []
+    orig = {k: [b] for k, b in box.items()}                 # every listing of each chunk: the box's, then the seals'
+    for k, cs in claims.items():
+        orig.setdefault(k, []).extend(cs)
+    for k, allc in orig.items():                            # #170 R2, #170r1 R2: all listings compared at once
+        fields = claims_conflict(allc)
         if fields:
-            disagree[k] = {"fields": fields, "claims": [{"source": "record", "claimed": ident_fields(rec["chunk"])},
-                                                        claim_of(lst)]}
-            why = "this listing differs from the chunk's ledger record on " + ", ".join(fields)
-            if lst.get("seal"):
-                findings.append(seal_claim_finding(lst, 0, why))
-            else:
-                findings.append({"namespace": lst["namespace"], "session_dir": f"session_{lst['session']}",
-                                 "file": lst.get("manifest") or ref_name(lst), "kind": "chunk", "name": None,
-                                 "claimed": ident_fields(lst), "disposition": "problem", "reason": why})
+            disagree[k] = {"fields": fields, "claims": [claim_of(x) for x in allc]}
+            findings += claim_findings(allc, "the listings of this chunk differ on " + ", ".join(fields))
+            listed.setdefault(k, allc[0])
+        elif k in claims:
+            known = {x: next((c[x] for c in allc if c.get(x) is not None), None)
+                     for x in ("first_ordinal", "last_ordinal")}
+            listed[k] = {**allc[0], "seal": claims[k][0]["seal"],
+                         **{x: v for x, v in known.items() if allc[0].get(x) is None}}
+    for _, rec in recs:                                     # the record is a claim too
+        k = cid(rec["chunk"])
+        if k not in orig:
+            continue
+        mine = {"source": "record", "claimed": ident_fields(rec["chunk"])}
+        if k in disagree:
+            if mine not in disagree[k]["claims"]:
+                disagree[k]["claims"] = [mine] + disagree[k]["claims"]
+            continue
+        fields = claims_conflict([rec["chunk"]] + orig[k])
+        if fields:
+            disagree[k] = {"fields": fields, "claims": [mine] + [claim_of(x) for x in orig[k]]}
+            findings += claim_findings(orig[k], "the listings of this chunk differ from its ledger record on "
+                                                + ", ".join(fields))
     update_discovery(raw, out, findings, seals is not None)
     seen, n_new = set(), 0
     for p, rec in recs:

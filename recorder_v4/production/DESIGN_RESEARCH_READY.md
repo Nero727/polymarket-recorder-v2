@@ -1199,3 +1199,21 @@ production batch running at the time (a harness fault only; production was only 
 directory raises TransportError; the dev parent listing returns 7 session directories (S's included); 3 more Drive
 chunks read and verified.  The #168 update shows in production: the 15:17 run wrote 70 chunks in one batch (about 45
 before).
+**#170r1: REVISE** (R1 and R3 closed; R2 not: every claim was compared only with the first, and identity_diff ignores
+an ordinal that one side lacks, so a box listing from a reference manifest (no ordinals) let two seal claims with
+contradictory ordinals pass, and the first one's would have been published; my "every claim compared" was false).
+The r2 build:
+- claims_conflict() compares all listings of a chunk at once: every IDENT field across all of them, and each ordinal
+  across those that know it.  An unknown ordinal never masks two known ones that differ.
+- cmd_ledger gathers, per chunk, the box's listing and every seal claim, and treats the existing record as one more
+  claim (its comparison runs against the original listings, not a merged one).  A conflict keeps all of them, the
+  record's included (the #170r1 non-blocking note), with one discovery record per listing (claim_findings: each seal
+  claim, the box's manifest or reference manifest).
+- When nothing conflicts, the known ordinals fill a listing that lacks them.
+Tests: 81 on the workstation, new:
+- a box reference without ordinals plus two seal claims with contradictory ordinals, in both orders: a conflict
+  with box, seal and seal claims, three discovery records, nothing published;
+- an existing record without ordinals, then those claims: a conflict that keeps the record's claim too;
+- agreeing seal ordinals fill the box listing.
+Real data (box, scratch output, the real raw tree and seals): 1327 records (409 pending, 918 gone), no conflict, one
+excluded discovery record (the recovered artefact), nothing in needs_attention; 8.3 s wall, 27 MB.

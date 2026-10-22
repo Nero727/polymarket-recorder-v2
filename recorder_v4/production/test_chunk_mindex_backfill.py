@@ -191,7 +191,8 @@ def test_a_seal_that_disagrees_with_the_box_manifest_is_a_conflict(bf):
     ledger(bf)
     assert drec(bf, DK)["state"] == "conflict"
     att = [a for a in dstatus(bf)["needs_attention"] if a["state"] == "discovery"]
-    assert len(att) == 1 and "raw_lines" in att[0]["reason"]
+    assert len(att) == 2 and all("raw_lines" in a["reason"] for a in att)            # the seal's and the box's
+    assert {a["manifest"].split("/")[1] for a in att} == {"seals", f"session_{DS}"}
 
 
 def test_an_incomplete_seal_lists_its_valid_entries_with_the_status_and_older_sessions_are_skipped(bf):
@@ -426,3 +427,67 @@ def test_cached_listings_keep_their_own_observation_time(bf, monkeypatch):
     t = [drec(bf, f"dev/session_{DS}/pm_2026102110_00{p}")["attempts"][-1]["detail"]["absent"][0]["observed_utc"]
          for p in (1, 2)]
     assert t[0] == t[1]                                            # one listing, observed once, not restamped
+
+
+# ------------------------------------------------------------------ #170r1 R2: an unknown ordinal never masks two known
+@pytest.fixture
+def ref_on_box(bf, monkeypatch):
+    """A compacted pmb chunk of this boot (day 10-15) whose full manifest stage 3 has removed: the box lists it from its
+    reference manifest only, with no ordinals.  Returns its source manifest (for seal claims)."""
+    pay = [json.dumps([{"seq": i, "pad": "y" * 80}]) for i in range(30)]
+    pchunk(bf["raw"], "dev", DS, "pm", [penv("pm", "PM:" + SLUG, DS, 1 + i, i * 0.5, p) for i, p in enumerate(pay)])
+    gb = pchunk(bf["raw"], "second", SS, "pmb", [penv("pmb", "PMB:" + SLUG, SS, 1 + i, i * 0.5 + 0.05, p)
+                                                 for i, p in enumerate(pay)])
+    monkeypatch.setattr(P, "free_bytes", lambda p: 10 ** 13)
+    assert P.compact(str(bf["raw"]), emit=lambda x: None)["done"] == 1
+    mp = Path(str(gb).replace(".jsonl.gz", ".manifest.json"))
+    man = json.loads(mp.read_text())
+    gb.unlink()
+    mp.unlink()
+    bf["bt"] = 1792000000                                          # 2026-10-14: seals from then to yesterday
+    for d in ("20261014", "20261016", "20261017", "20261018", "20261019", "20261020", "20261021"):
+        empty_seals(bf, d)
+    return dict(man, stream="pmb")
+
+
+def two_ordinal_claims(bf, man, order):
+    a, b = dict(man, first_ordinal=1, last_ordinal=30), dict(man, first_ordinal=101, last_ordinal=130)
+    d = {"day": "20261015", "namespace": "second", "status": "complete",
+         "sessions": [{"session": SS, "status": "complete", "chunks": [a, b] if order == 0 else [b, a]}]}
+    (bf["seals"] / "second" / "20261015.json").write_text(json.dumps(d))
+    seal(bf, "dev", "20261015", DS, [])
+
+
+@pytest.mark.parametrize("order", [0, 1])
+def test_contradictory_seal_ordinals_behind_an_ordinal_less_box_listing_are_a_conflict(bf, ref_on_box, order):
+    two_ordinal_claims(bf, ref_on_box, order)
+    drun(bf, "a1", LocalDrive(bf["drive"]))
+    r = drec(bf, PK)
+    assert r["state"] == "conflict" and set(r["events"][-1]["why"].split(" on ")[1].split(", ")) == \
+        {"first_ordinal", "last_ordinal"}
+    src = sorted(c["source"] for c in r["conflicting_claims"])
+    assert src == ["box", "seal", "seal"]
+    assert {c["claimed"]["first_ordinal"] for c in r["conflicting_claims"] if c["source"] == "seal"} == {1, 101}
+    assert not (bf["mindex"] / (PK + ".json")).exists()             # nothing published
+    att = [a for a in dstatus(bf)["needs_attention"] if a["state"] == "discovery"]
+    assert len(att) == 3                                            # two seal claims and the box's reference manifest
+
+
+def test_an_existing_record_without_ordinals_does_not_mask_contradictory_seal_ordinals(bf, ref_on_box):
+    assert X.cmd_ledger(bf["raw"], bf["mindex"]) == 0               # no seals yet: listed from the reference only
+    r = drec(bf, PK)
+    assert r["chunk"]["first_ordinal"] is None and r["state"] == "pending"
+    two_ordinal_claims(bf, ref_on_box, 0)
+    ledger(bf)
+    r = drec(bf, PK)
+    assert r["state"] == "conflict"
+    assert sorted(c["source"] for c in r["conflicting_claims"]) == ["box", "record", "seal", "seal"]
+    assert not (bf["mindex"] / (PK + ".json")).exists()
+
+
+def test_agreeing_seal_ordinals_fill_an_ordinal_less_box_listing(bf, ref_on_box):
+    seal(bf, "second", "20261015", SS, [dict(ref_on_box, first_ordinal=1, last_ordinal=30)])
+    seal(bf, "dev", "20261015", DS, [])
+    ledger(bf)
+    r = drec(bf, PK)
+    assert (r["state"], r["chunk"]["first_ordinal"], r["chunk"]["last_ordinal"]) == ("pending", 1, 30)
