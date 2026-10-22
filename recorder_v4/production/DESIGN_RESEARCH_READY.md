@@ -1062,3 +1062,7 @@ runner and the crontab line (chunk_mindex.py unchanged):
 Installer install_mindex_r2.sh (pinned old and new runner; holds the m-index runner lock, so no run is in progress;
 the runner and the crontab backed up and restored on any failure) and test_install_mindex_r2.sh (7 cases on the box);
 test_chunk_mindex_hourly.sh R1-R9 (R9: the quotas) and test_chunk_mindex_scope.sh pass on the box with the new runner.
+**#168: APPROVE, no required changes** (Astra, header-verified, commit 6a14115).  Framing note: the higher
+throughput is not shown yet (both cron times can stay contended); the 140 `gone` chunks still need the backfill.
+INSTALLED 2026-10-22 14:57 UTC (records /home/ubuntu/rv4prod_records/install_mindex_r2): the runner 5318121d, cron
+17,47; chunk_mindex.py unchanged (85210c36).  To watch: lock acquisitions per day and the pending backlog.
