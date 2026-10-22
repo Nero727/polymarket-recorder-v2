@@ -1335,7 +1335,8 @@ install.
   - recorder_v4_aux was back at 06:34:04 (19 s down) and recorder_v4 at 06:34:13 (28 s down).
   - The main session 1792238196_b6ad44f2 closed with every stream's accounting closing ("RAW SESSION NOT CLEAN"
     because the BIN_TRADE producer did not confirm its stop; exit 3).  The new main session is 1792650853_838b93e3.
-  - Both capture paths were down at the same time, the one case the backup cannot cover.
+  - Both capture paths were down at the same time.  The backup cannot cover that, nor a host or network failure
+    shared by both paths (#167r1 framing note).
 - Decision (operator): the updates stay automatic; needrestart's restart of the two recorder services does not.
   needrestart_rv4.conf, installed as /etc/needrestart/conf.d/rv4_recorders.conf, sets override_rc 0 for exactly
   recorder_v4.service and recorder_v4_aux.service.  It prevents only needrestart-driven restarts: a reboot, a manual
@@ -1351,3 +1352,8 @@ install.
 - Tests: test_needrestart_rv4.sh (against the box's needrestart.conf: default, the drop-in, a broken drop-in,
   look-alike names) and test_install_needrestart_rv4.sh (success, not the reviewed file, the target exists,
   needrestart failing after the install, a second run): ALL PASS on the box.
+- **#167: REVISE** (the sources were not inspected: my prompt said "do not run anything").  **#167r1: APPROVE, no
+  required changes** (Astra, header-verified, commit 29ce42f).  INSTALLED 2026-10-22 14:51 UTC as
+  /etc/needrestart/conf.d/rv4_recorders.conf (records /home/ubuntu/rv4prod_records/install_needrestart_rv4): the
+  check shows recorder_v4 and recorder_v4_aux at 0 (one pattern each), cron at the default; the recorders were not
+  restarted.  Restarts from now on are planned and staggered: aux first, main only after aux is capturing again.
