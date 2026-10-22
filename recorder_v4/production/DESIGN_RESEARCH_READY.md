@@ -1217,3 +1217,8 @@ Tests: 81 on the workstation, new:
 - agreeing seal ordinals fill the box listing.
 Real data (box, scratch output, the real raw tree and seals): 1327 records (409 pending, 918 gone), no conflict, one
 excluded discovery record (the recovered artefact), nothing in needs_attention; 8.3 s wall, 27 MB.
+**#170r2: APPROVE, no required changes** (Astra, header-verified, commit 2ef2452; R1-R3 closed).  Non-blocking note:
+when listings already conflict, the record's claim is kept but its fields are not compared, so record-only
+differences are not added to the conflict's field list (publication is blocked anyway).  INSTALLED 2026-10-22 15:40
+UTC with install_mindex_r3.sh (records /home/ubuntu/rv4prod_records/install_mindex_r3): chunk_mindex.py 63248fc8, the
+runner 7a55b470, cron unchanged (17,47).
