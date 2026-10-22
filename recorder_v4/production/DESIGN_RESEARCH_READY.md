@@ -1047,3 +1047,18 @@ Deviations from the plan text, for the review:
   are normally read from their full gz (the prune runs only after the day's seal), so the steady state is about
   50-75 s of CPU per hour; the catch-up (about 245 pm, 100 full pmb and 140 compacted pmb chunks) is about 70 min of
   CPU, roughly 10 runs that get the lock.
+
+**H1 step 1 update: the m-index throughput (for QMS #168).**  Installed #166r2 on 2026-10-21 18:12 UTC.  From then
+until 2026-10-22 14:47, 6 of the 19 runs got the heavy lock (32%); each wrote 27-45 chunks before its 840 s budget
+(about 45 at half a core), 248 in 21 h, about 12 per hour against the 10 the box makes.  Every run from 07:47 to 14:47
+was deferred: in busy hours the worker holds the lock at :47.  140 chunks became `gone` before they were indexed (67
+of S's 10-20 pm chunks, 73 compacted pmb chunks of 10-20) and wait for the backfill.  The update changes only the
+runner and the crontab line (chunk_mindex.py unchanged):
+- the batch scope gets CPUQuota 100% instead of 50%.  It runs only while its process holds the heavy lock, so the
+  worker's G10 (one core, #162) cannot run at the same time; the recorders keep CPUWeight 1000 (#163).  The
+  bookkeeping steps stay at 50%;
+- MAX 120 instead of 60 (the 840 s budget still bounds a batch);
+- cron 17,47 instead of 47: two tries an hour, each still flock -n with a deferral when busy (R4).
+Installer install_mindex_r2.sh (pinned old and new runner; holds the m-index runner lock, so no run is in progress;
+the runner and the crontab backed up and restored on any failure) and test_install_mindex_r2.sh (7 cases on the box);
+test_chunk_mindex_hourly.sh R1-R9 (R9: the quotas) and test_chunk_mindex_scope.sh pass on the box with the new runner.

@@ -14,7 +14,8 @@
 #   R6  ledger, batch and settle each ran in a named scope, every one with TimeoutStopSec 10;
 #   R7  a slow ledger at 23:47 (4 min): the batch and the settle are launched with their enforced ends before 23:58,
 #       the batch's 60 s before;
-#   R8  a slower ledger (8 min): too little time, so no batch is launched and no attempt recorded; deferred.
+#   R8  a slower ledger (8 min): too little time, so no batch is launched and no attempt recorded; deferred;
+#   R9  the batch scope has CPUQuota 100%, the bookkeeping scopes 50% (QMS #168).
 # Run on the box from recorder_v4/production:  bash test_chunk_mindex_hourly.sh
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -29,14 +30,15 @@ setup() {
   grep -q "^Q=$Q;" $SB/run.sh || { echo "sandbox rewrite failed"; exit 1; }
   cat > $SB/bin/sudo <<'EOF'
 #!/bin/bash
-unit= rms= tss=
+unit= rms= tss= cpu=
 while [ $# -gt 0 ]; do case $1 in
   -n) shift;; -u) shift 2;; sudo) shift;;
   systemctl) shift; exec $SB/bin/systemctl "$@";;
   systemd-run) shift; while [ $# -gt 0 ]; do case $1 in --quiet|--scope) shift;; --unit) unit=$2; shift 2;;
-                 -p) case $2 in RuntimeMaxSec=*) rms=${2#*=};; TimeoutStopSec=*) tss=${2#*=};; esac; shift 2;;
+                 -p) case $2 in RuntimeMaxSec=*) rms=${2#*=};; TimeoutStopSec=*) tss=${2#*=};;
+                       CPUQuota=*) cpu=${2#*=};; esac; shift 2;;
                  *) break;; esac; done
-               echo "$unit $(date +%s) $rms $tss" >> $SB/scopes;;
+               echo "$unit $(date +%s) $rms $tss $cpu" >> $SB/scopes;;
   *) break;; esac; done
 case "$unit" in rv4-mindex-ledger-*) [ -e $SB/slow_ledger ] && echo $(( $(cat $SB/clock) + $(cat $SB/slow_ledger) )) > $SB/clock;; esac
 for a in "$@"; do [ "$a" = run ] && [ -e $SB/hang_batch ] && { touch $SB/in_batch; while [ -e $SB/hang_batch ]; do sleep 0.1; done; }; done
@@ -75,7 +77,7 @@ import json, sys
 from pathlib import Path
 print(' '.join(sorted(json.loads(p.read_text())['state'] for p in Path(sys.argv[1]).glob('*/session_*/*.json'))))" $Q/mindex/.ledger; }
 lastrun() { python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(d['outcome'], d['detail'])" $Q/mindex/.status/last_run.json; }
-scope() { grep "^rv4-mindex-$1-" $SB/scopes | tail -1; }            # unit launch RuntimeMaxSec TimeoutStopSec
+scope() { grep "^rv4-mindex-$1-" $SB/scopes | tail -1; }            # unit launch RuntimeMaxSec TimeoutStopSec CPUQuota
 at2347() { echo $(( ($(/bin/date +%s) / 86400) * 86400 + 23 * 3600 + 47 * 60 )) > $SB/clock; }
 
 echo "R1: a run indexes every chunk"
@@ -83,6 +85,8 @@ setup; run
 check "three written, status done, no want flag" '[ "$(states)" = "written written written" ] && [ "$(lastrun | cut -d" " -f1)" = done ] && [ ! -e $Q/.heavy.want ]'
 check "R6: ledger, batch and settle each in a named scope with TimeoutStopSec 10" \
   '[ "$(cut -d" " -f1 $SB/scopes | sed -E "s/^rv4-mindex-([a-z]+)-[0-9]+$/\1/" | tr "\n" " ")" = "ledger batch settle " ] && [ "$(cut -d" " -f4 $SB/scopes | sort -u)" = 10 ]'
+check "R9: the batch has CPUQuota 100%, ledger and settle 50%" \
+  '[ "$(scope batch | cut -d" " -f5)" = 100% ] && [ "$(scope ledger | cut -d" " -f5)" = 50% ] && [ "$(scope settle | cut -d" " -f5)" = 50% ]'
 rm -rf $SB
 
 echo "R2: the heavy lock is held elsewhere -> the batch exits 75, deferred"
@@ -111,7 +115,7 @@ rm -rf $SB
 
 echo "R7: a 4-minute ledger at 23:47 -> enforced ends before 23:58"
 setup; at2347; echo 240 > $SB/slow_ledger; cutoff=$(( ($(cat $SB/clock) / 86400 + 1) * 86400 - 120 )); run
-read -r _ bl br bt <<< "$(scope batch)"; read -r _ sl sr st <<< "$(scope settle)"
+read -r _ bl br bt _ <<< "$(scope batch)"; read -r _ sl sr st _ <<< "$(scope settle)"
 check "batch launched 23:51 with its end + 60 s before 23:58; settle's end before 23:58; all written" \
   '[ "$bl" = $((cutoff - 420)) ] && [ $((bl + br + bt + 60)) -le $cutoff ] && [ $((sl + sr + st)) -le $cutoff ] && [ "$(states)" = "written written written" ]'
 rm -rf $SB
