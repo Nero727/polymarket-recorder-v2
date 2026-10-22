@@ -1135,3 +1135,36 @@ with positive, recorded absence, never a reason to delete; Q4 R1-R3.  Design r1 
   S3 work) is a separate design: it needs independently verified S3 copies of every original, reference body,
   manifest and cross-day witness, and fails closed on any day without full ledger coverage or with open discovery or
   conflict records.  An m-index entry is not raw data.
+
+**H1 step 4 build: the backfill (for QMS #170 code review; design #169 r1).**  chunk_mindex.py and the runner change;
+the crontab does not.  Installer install_mindex_r3.sh (both files pinned old and new; the runner lock held; backups and
+a verified restore).
+- Seals (r1-R2): seal_inventory() and seal_identity() validate every seal and every entry of an indexed stream, and
+  record an absent expected seal.  Findings are discovery records (session_dir "seals") that resolve only when the
+  seal validates (or when the seal inventory ran and the finding is gone).  identity_diff() compares gz, gz_bytes,
+  gz_sha256, raw_sha256, raw_lines, and the ordinals where both listings have them.  A seal that disagrees with the
+  box's manifest is a conflict plus a discovery record.  Records keep `seal` (path, sha256, day, status,
+  session_status), and the seal fills the ordinals a reference manifest lacks.
+- Drive (r1-R1, r1-R3):
+  - `run --drive` builds Rclone(remote, the lock descriptor).  Every rclone child gets pass_fds = (lock,) and a
+    timeout.
+  - ls() returns None only for exit 3 with "directory not found"; any other failure raises TransportError (an
+    attempt failure).  fetch() passes --max-transfer = the maximum size; exit 8 (cut) or any failure is a
+    TransportError.
+  - Scratch is bounded by SCRATCH_MAX_B (400 MB) and RESERVE_B (6.5 GB); it is removed at the start of every `run`
+    (under the lock) and at the end of every batch.  The witness cache keeps at most 6 dev chunks.
+  - `missing` comes only from a successful listing that lacks a needed object; its paths and the listing time go
+    into the record.
+  - settle applies outcomes to `gone` records; `deferred` (disk) is neither a failure nor a change.
+- The #166r2 non-blocking note is applied: a finding's reason, kind, name, claimed and path are refreshed whenever
+  they change.
+Tests: test_chunk_mindex.py 39 and test_chunk_mindex_backfill.py 15 (seals, Drive, absence, transport failures,
+disk deferral, scratch, a compacted chunk rebuilt from Drive with its witness from the cache, rclone's arguments and
+exit codes) pass on the workstation.  On the box: test_chunk_mindex_hourly.sh R1-R9, test_chunk_mindex_scope.sh S1-S4
+(S4: a child given the lock descriptor holds the lock after its parent is SIGKILLed) and test_install_mindex_r3.sh A-G
+all pass.
+Real-data probe (box, scratch output, an empty raw root so that every sealed chunk is `gone`, half a core, no heavy
+lock):
+- ledger over the real seals: 1181 sealed chunks of this boot, no discovery finding, 7.3 s wall, 25 MB;
+- run --max 8 from Drive: 5 pm read from their gz and 3 pmb rebuilt (witnesses from the cache), all `ok`, with seal
+  ordinals; 269 s wall, 86 s CPU, 70 MB peak; the scratch removed.

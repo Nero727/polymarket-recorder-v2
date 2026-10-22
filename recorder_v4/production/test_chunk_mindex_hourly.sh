@@ -26,7 +26,7 @@ setup() {
   Q=$SB/q; RAW=$SB/raw; mkdir -p $Q $SB/bin $RAW/dev/session_100_aa $RAW/second/session_200_bb
   cp $HERE/chunk_mindex.py $HERE/pmb_ref.py $Q/
   sed -e "s#^Q=/home/ubuntu/rv4_quality; OUT=\$Q/mindex; RAW=/srv/rv4prod/raw#Q=$Q; OUT=\$Q/mindex; RAW=$RAW#" \
-      -e 's#$(date -u +%H)#12#g' $HERE/chunk_mindex_hourly.sh > $SB/run.sh
+      -e "s#^SEALS=/var/lib/rv4_seal; DRIVE=.*#SEALS=$SB/seals; DRIVE=$SB/drive#" -e 's#$(date -u +%H)#12#g' $HERE/chunk_mindex_hourly.sh > $SB/run.sh
   grep -q "^Q=$Q;" $SB/run.sh || { echo "sandbox rewrite failed"; exit 1; }
   cat > $SB/bin/sudo <<'EOF'
 #!/bin/bash

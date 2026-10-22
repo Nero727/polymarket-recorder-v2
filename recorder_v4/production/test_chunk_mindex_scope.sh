@@ -8,7 +8,9 @@
 #   S2  a scope like the runner's with RuntimeMaxSec=3 and TimeoutStopSec=4 whose process holds the lock and ignores
 #       SIGTERM: 1.5 s after the SIGTERM the process lives and the lock is still held; the scope ends within 3 + 4 s
 #       (+1 s) with Result timeout, and the lock is free;
-#   S3  the production `run --lock` while another process holds the lock: exit 75 at once, nothing selected.
+#   S3  the production `run --lock` while another process holds the lock: exit 75 at once, nothing selected;
+#   S4  a child given the lock descriptor (pass_fds, as the batch starts rclone) keeps the lock after its parent is
+#       SIGKILLed, and frees it when it ends (QMS #169 r1-R1).
 # Run on the box from recorder_v4/production:  bash test_chunk_mindex_scope.sh   (about 40 s)
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -34,7 +36,8 @@ if sys.argv[1] == "run":
 sys.exit(0)
 EOF
 sed -e "s#^Q=/home/ubuntu/rv4_quality; OUT=\$Q/mindex; RAW=/srv/rv4prod/raw#Q=$Q; OUT=\$Q/mindex; RAW=$RAW#" \
-    -e 's#$(date -u +%H)#12#g' $HERE/chunk_mindex_hourly.sh > $SB/run.sh
+    -e "s#^SEALS=/var/lib/rv4_seal; DRIVE=.*#SEALS=$SB/seals; DRIVE=$SB/drive#" -e 's#$(date -u +%H)#12#g' \
+    $HERE/chunk_mindex_hourly.sh > $SB/run.sh
 grep -q "^Q=$Q;" $SB/run.sh || { echo "sandbox rewrite failed"; exit 1; }
 free() { flock -n $Q/.heavy.lock true; }
 alive() { case $(systemctl show -p ActiveState --value $1 2>/dev/null) in active|activating|deactivating|reloading) return 0;; esac; return 1; }
@@ -79,6 +82,19 @@ mkdir -p $SB/out2; t0=$(date +%s)
 /usr/bin/python3 -I $HERE/chunk_mindex.py run $RAW $SB/out2 s3 --max 1 --max-s 10 --deadline 9e12 --lock $Q/.heavy.lock
 rc=$?; t1=$(date +%s); kill $h 2>/dev/null; wait $h 2>/dev/null
 check "rc $rc within 3 s, no attempt" '[ $rc = 75 ] && [ $((t1 - t0)) -le 3 ] && [ ! -e $SB/out2/.ledger ]'
+
+echo "S4: a child given the lock descriptor (as rclone is, pass_fds) holds the lock after its parent is SIGKILLed"
+/usr/bin/python3 -I -c "
+import os, signal, subprocess, sys
+sys.path.insert(0, '$HERE')
+import chunk_mindex as X
+fd = X.hold_heavy_lock('$Q/.heavy.lock')
+assert fd is not None
+subprocess.Popen(['sleep', '5'], pass_fds=(fd,))
+os.kill(os.getpid(), signal.SIGKILL)" 2>/dev/null
+sleep 1; held=1; free && held=0
+sleep 5
+check "held after the parent died (held=$held), free once the child has gone" '[ $held = 1 ] && free'
 
 rm -rf $SB
 [ $fail = 0 ] && echo "ALL PASS" || { echo "FAILURES"; exit 1; }

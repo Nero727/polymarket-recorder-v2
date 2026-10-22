@@ -10,12 +10,14 @@
 #   - Every step runs in its own capped scope: 200 MiB, no swap, nice 19, ionice idle.  The bookkeeping steps get half
 #     a core; the batch gets one core (QMS #168): it runs only while it holds the heavy lock, so the worker's G10 (one
 #     core, #162) cannot run at the same time.  Cron tries twice an hour (:17 and :47); MAX 120 chunks per batch.
-#   - 1 `ledger`: discovery (every manifest that cannot be listed gets a durable record), new chunks pending,
-#     disagreements with the published entries recovered, stale attempts settled.
+#   - 1 `ledger`: discovery (every manifest that cannot be listed gets a durable record), the day seals of $SEALS
+#     (QMS #169: every sealed chunk of this boot's sessions gets a record; one no longer on the box is `gone`), new
+#     chunks pending, disagreements with the published entries recovered, stale attempts settled.
 #   - 2 `run` (select, then batch) in its scope: the Python process takes the heavy lock (flock -n, as R4 says) on
 #     its own descriptor, so the lock is held exactly as long as the batch process lives, also if this shell dies or
 #     the scope is being stopped (QMS #166 R2); busy (exit 75) -> `defer` (each pending record counts it).  The
-#     batch's cooperative deadline is RuntimeMaxSec - 60 s.
+#     batch's cooperative deadline is RuntimeMaxSec - 60 s.  After the pending chunks it reads `gone` ones from
+#     $DRIVE (QMS #169): rclone runs as its child inside the scope and inherits the lock descriptor.
 #   - 3 Once the scope is empty (waited for at most TimeoutStopSec + 5 s after its command returned; still active ->
 #     no settle now, the next ledger settles the attempt when it is stale), `settle` records every chunk's outcome
 #     with the batch's exit code and the scope's Result (oom-kill, timeout).
@@ -25,6 +27,7 @@
 set -u -o pipefail
 Q=/home/ubuntu/rv4_quality; OUT=$Q/mindex; RAW=/srv/rv4prod/raw; MAX=${MAX:-120}
 LOCK=$Q/.heavy.lock; STOP_S=10; SETTLE_S=60
+SEALS=/var/lib/rv4_seal; DRIVE="drive:Recorder v4 raw"
 now() { date -u +%FT%TZ; }
 case $(date -u +%H) in 00|01|02) exit 0;; esac
 exec 8> $Q/.chunk_mindex.lock
@@ -56,7 +59,7 @@ step() {                                # $1 name, then the chunk_mindex.py argu
   s=$(cap 300 30) || { echo "$(now) $n not run: too close to the maintenance window"; return 75; }
   scoped rv4-mindex-$n-$(date +%s%N) $s 50 $PY "$@"
 }
-step ledger ledger $RAW $OUT || fail "ledger exit $?"
+step ledger ledger $RAW $OUT --seals $SEALS || fail "ledger exit $?"
 if ! s=$(cap $(( 900 + SETTLE_S )) $(( 180 + SETTLE_S ))); then
   step defer defer $OUT "maintenance window"; status deferred "maintenance window"; exit 0
 fi
@@ -65,7 +68,7 @@ ID=$(date -u +%Y%m%dT%H%M%S)_$$
 U=rv4-mindex-batch-$(date +%s%N)
 t=$(date +%s)
 scoped $U $s 100 $PY run $RAW $OUT $ID --max $MAX --max-s $(( s + STOP_S + 60 )) --deadline $(( t + s - 60 )) \
-  --lock $LOCK
+  --lock $LOCK --drive "$DRIVE"
 rc=$?
 k=0; while alive $U.scope && [ $k -lt $(( (STOP_S + 5) * 10 )) ]; do sleep 0.1; k=$((k+1)); done
 alive $U.scope && fail "the batch scope $U is still active $(( STOP_S + 5 )) s after its command returned; not settled (the next ledger settles $ID once it is stale)"

@@ -71,17 +71,20 @@ Exit: 0 done, 3 the batch stopped at its deadline, 75 the heavy lock is busy (ru
 from __future__ import annotations
 
 import argparse
+import datetime
 import gzip
 import hashlib
 import importlib.util
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import time
 import zlib
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 STREAMS = {"dev": "pm", "second": "pmb"}
 CHUNK = 1 << 20
@@ -91,6 +94,10 @@ KEEP = 20                               # attempt and event records kept per chu
 FAILED = {"error", "oom", "timeout", "interrupted", "failed"}
 REF_LIB = Path("/usr/local/lib/rv4prod")    # the installed production decoder pmb_ref.py (tests: this directory's)
 _ref = None
+RESERVE_B = 6_500_000_000                   # free disk kept after every download (the worker's floor; QMS #169 r1-R1)
+SCRATCH_MAX_B = 400 * 2 ** 20               # all downloaded files of a batch together, the witness cache included
+MANIFEST_MAX_B = 2 ** 20                    # the most a manifest of unknown size may be
+WITNESS_CACHE = 6                           # dev chunks kept as witnesses for the following pmb rebuilds
 
 
 def utc(t: Optional[float] = None) -> str:
@@ -291,10 +298,12 @@ def entry_doc(c: dict, source: str, tool: str, read: dict, r: dict) -> dict:
             "source": source, **read, "indexed_utc": utc(), **r}
 
 
-def index_rebuild(c: dict, rm_path: Path, wroot: Path, out: Path, source: str, tool: str) -> tuple[str, Optional[str]]:
+def index_rebuild(c: dict, rm_path: Path, wroot: Optional[Path], out: Path, source: str, tool: str,
+                  locate: Optional[Callable[[dict], Path]] = None) -> tuple[str, Optional[str]]:
     """('written' | 'exists' | 'mismatch' | 'vanished', detail): a compacted pmb chunk through the verified rebuild of
-    its reference pair (rm_path, the body beside it, the witnesses under wroot/<namespace>/<session dir>/<gz>).  An
-    entry under the chunk's name that is another chunk's or does not parse raises RuntimeError (a conflict)."""
+    its reference pair (rm_path, the body beside it, the witnesses under wroot/<namespace>/<session dir>/<gz>, or where
+    locate(witness record) says).  An entry under the chunk's name that is another chunk's or does not parse raises
+    RuntimeError (a conflict)."""
     e, _ = entry_check(out, c)
     if e == "ok":
         return "exists", None
@@ -306,7 +315,7 @@ def index_rebuild(c: dict, rm_path: Path, wroot: Path, out: Path, source: str, t
         return failure(out, c, source, "the reference manifest names another chunk", {"read": "rebuild"})
     wpaths, wrec = [], []
     for w in rm["witnesses"]:
-        p = wroot / w["namespace"] / w["session"] / w["gz"]
+        p = locate(w) if locate is not None else wroot / w["namespace"] / w["session"] / w["gz"]
         if not p.is_file():
             return "vanished", f"witness {w['gz']} is not here"
         n, sha = sha256_file(p)
@@ -468,6 +477,101 @@ def ref_listed(session_dir: Path, ns: str) -> list:
     return out
 
 
+SID_RE = re.compile(r"^\d+_[0-9a-z]+$")
+IDENT = ("gz", "gz_bytes", "gz_sha256", "raw_sha256", "raw_lines")
+
+
+def identity_diff(a: dict, b: dict) -> list:
+    """The identity fields on which two listings of one chunk disagree; the ordinals only where both have them."""
+    d = [k for k in IDENT if a.get(k) != b.get(k)]
+    return d + [k for k in ("first_ordinal", "last_ordinal")
+                if a.get(k) is not None and b.get(k) is not None and a[k] != b[k]]
+
+
+def boot_time(stat: str = "/proc/stat") -> int:
+    with open(stat) as fh:
+        for ln in fh:
+            if ln.startswith("btime "):
+                return int(ln.split()[1])
+    raise RuntimeError("no btime in /proc/stat")
+
+
+def seal_identity(ch: dict, ns: str, stream: str, sid: str, day: str) -> tuple[Optional[dict], str]:
+    """A seal's chunk entry -> (identity, '') or (None, the reason it is malformed)."""
+    hour, part = ch.get("hour"), ch.get("part")
+    if not (isinstance(hour, str) and len(hour) == 10 and hour.isdigit() and hour.startswith(day)):
+        return None, "its hour is not an hour of the seal's day"
+    if not isinstance(part, int) or isinstance(part, bool) or part < 1:
+        return None, "its part is not a positive integer"
+    why = bad_identity(ch.get("gz"), ch.get("gz_bytes"), ch.get("gz_sha256"), ch.get("raw_sha256"), ch.get("raw_lines"),
+                       f"{stream}_{sid}_{hour}_{part:03d}.jsonl.gz")
+    if why:
+        return None, why
+    fo, lo = ch.get("first_ordinal"), ch.get("last_ordinal")
+    if not all(isinstance(x, int) and not isinstance(x, bool) and x >= 1 for x in (fo, lo)) or fo > lo:
+        return None, "its ordinals are not a range"
+    return {"namespace": ns, "session": sid, "stream": stream, "hour": hour, "part": part, "gz": ch["gz"],
+            "gz_bytes": ch["gz_bytes"], "gz_sha256": ch["gz_sha256"], "raw_sha256": ch["raw_sha256"],
+            "raw_lines": ch["raw_lines"], "first_ordinal": fo, "last_ordinal": lo, "manifest": None}, ""
+
+
+def seal_inventory(seals: Path, btime: int, today: str) -> tuple[list, list]:
+    """(identities, findings) from the day seals (QMS #169 r1-R2): every valid entry of an indexed stream (pm of dev,
+    pmb of second) in a session whose id epoch is >= btime -- a work-selection rule only, never boot attribution or
+    admission -- with the seal's provenance (path, sha256, day, status).  Findings (open discovery records): a seal
+    directory or an expected seal (every day from the boot day to yesterday) that is absent, a seal that does not
+    parse or is malformed, and every malformed session or entry.  An incomplete seal's valid entries are listed with
+    its status; nothing here says that a day is complete."""
+    ids, findings = [], []
+    first = time.strftime("%Y%m%d", time.gmtime(btime))
+
+    def find(ns: str, path: Path, key: str, why: str, claimed: Optional[dict] = None) -> None:
+        findings.append({"namespace": ns, "session_dir": "seals", "file": key, "path": str(path), "kind": "seal",
+                         "name": None, "claimed": claimed, "disposition": "problem", "reason": why})
+    for ns, stream in STREAMS.items():
+        d = seals / ns
+        files = {p.stem: p for p in sorted(d.glob("*.json"))} if d.is_dir() else {}
+        if not d.is_dir():
+            find(ns, d, "_directory", "the seal directory is absent")
+        day = first
+        while day < today:
+            if day not in files:
+                find(ns, d / f"{day}.json", f"{day}.json", "an expected seal is absent")
+            day = (datetime.datetime.strptime(day, "%Y%m%d") + datetime.timedelta(days=1)).strftime("%Y%m%d")
+        for day, p in files.items():
+            doc, why = read_json(p)
+            if doc is None:
+                find(ns, p, f"{day}.json", why)
+                continue
+            ss = doc.get("sessions")
+            ss = list(ss.values()) if isinstance(ss, dict) else ss
+            if doc.get("day") != day or doc.get("namespace") != ns or not isinstance(doc.get("status"), str) \
+                    or not isinstance(ss, list):
+                find(ns, p, f"{day}.json", "its day, namespace, status or sessions are malformed")
+                continue
+            prov = {"path": str(p), "sha256": sha256_file(p)[1], "day": day, "status": doc["status"]}
+            for si, s in enumerate(ss):
+                sid = s.get("session") if isinstance(s, dict) else None
+                if not (isinstance(sid, str) and SID_RE.match(sid) and isinstance(s.get("chunks"), list)):
+                    find(ns, p, f"{day}.json~session{si}", "a malformed session")
+                    continue
+                if int(sid.split("_")[0]) < btime:
+                    continue
+                for i, ch in enumerate(s["chunks"]):
+                    if not isinstance(ch, dict) or not isinstance(ch.get("stream"), str):
+                        find(ns, p, f"{day}.json~{sid}~{i}", "a malformed chunk entry")
+                        continue
+                    if ch["stream"] != stream:
+                        continue
+                    c, why = seal_identity(ch, ns, stream, sid, day)
+                    if c is None:
+                        find(ns, p, f"{day}.json~{sid}~{i}", why, {k: ch.get(k) for k in CLAIM if k in ch})
+                        continue
+                    c["seal"] = {**prov, "session_status": s.get("status")}
+                    ids.append(c)
+    return ids, findings
+
+
 def disc_path(out: Path, f: dict) -> Path:
     return ledger_dir(out) / "discovery" / f["namespace"] / f["session_dir"] / (f["file"] + ".json")
 
@@ -489,7 +593,7 @@ def ref_moot(out: Path, d: dict) -> bool:
     return entry.get("read") == "gz"
 
 
-def update_discovery(raw: Path, out: Path, findings: list) -> None:
+def update_discovery(raw: Path, out: Path, findings: list, seals_checked: bool = False) -> None:
     """One durable record per finding, never dropped (QMS #166 R1).  A problem stays open until its own file validates
     (or, for a reference manifest, its chunk was read from the validated full manifest: ref_moot); a matching name or
     an entry alone never resolves one (QMS #166r1 R1).  A file that has gone keeps its record, marked gone."""
@@ -501,19 +605,22 @@ def update_discovery(raw: Path, out: Path, findings: list) -> None:
         old = read_json(p)[0] if p.exists() else None
         if old is None:
             replace_write(p, {**f, "state": state, "first_seen_utc": utc(), "updated_utc": utc()})
-        elif (old.get("state"), old.get("reason")) != (state, f["reason"]) or old.get("file_gone_utc"):
+        elif any(old.get(k) != f.get(k) for k in ("reason", "kind", "name", "claimed", "path")) \
+                or old.get("state") != state or old.get("file_gone_utc"):         # #166r2 note: claimed refreshed too
             old.update(f, state=state, updated_utc=utc(), file_gone_utc=None)
             replace_write(p, old)
-    for p in sorted((ledger_dir(out) / "discovery").glob("*/session_*/*.json")):
+    for p in sorted((ledger_dir(out) / "discovery").glob("*/*/*.json")):
         if p in seen:
             continue
         d = read_json(p)[0]
         if d is None:
             raise RuntimeError(f"{p}: a discovery record that does not parse")
-        if d["state"] == "resolved":
+        if d["state"] == "resolved" or (d.get("kind") == "seal" and not seals_checked):
             continue
-        if (raw / d["namespace"] / d["session_dir"] / d["file"]).exists():     # still here, no longer a finding
-            d.update(state="resolved", updated_utc=utc(), why_resolved="the manifest now validates")
+        here = Path(d["path"]) if d.get("path") else raw / d["namespace"] / d["session_dir"] / d["file"]
+        if here.exists():                                                   # still here, no longer a finding
+            d.update(state="resolved", updated_utc=utc(),
+                     why_resolved="the seal now validates" if d.get("kind") == "seal" else "the manifest now validates")
         elif d["state"] == "open" and ref_moot(out, d):
             d.update(state="resolved", updated_utc=utc(),
                      why_resolved="its chunk was read from the validated full chunk manifest")
@@ -545,32 +652,45 @@ def move(rec: dict, state: str, why: str) -> bool:
     return True
 
 
-def reconcile(raw: Path, out: Path, rec: dict, box_c: Optional[dict]) -> bool:
-    """Bring a record in line with the box and the published entry (R4 disagreement recovery); True if changed."""
-    c, st = rec["chunk"], rec["state"]
-    if box_c is not None and box_c["gz_sha256"] != c["gz_sha256"]:
-        return st != "conflict" and move(rec, "conflict", "the box lists another gz_sha256 under this chunk's name")
+def reconcile(raw: Path, out: Path, rec: dict, listed: Optional[dict], disagree: Optional[list] = None) -> bool:
+    """Bring a record in line with the box, the seals and the published entry (R4 disagreement recovery; QMS #169
+    r1-R2: every identity field is compared, and a seal that disagrees with the box makes a conflict); True if
+    changed.  The seal's provenance is kept, and its ordinals fill those a reference manifest lacks."""
+    c, st, changed = rec["chunk"], rec["state"], False
+    if listed is not None:
+        if listed.get("seal") and rec.get("seal") != listed["seal"]:
+            rec["seal"], changed = listed["seal"], True
+        diff = identity_diff(c, listed)
+        if diff:
+            return (st != "conflict" and move(rec, "conflict", "another listing of this chunk's name differs on "
+                                                               + ", ".join(diff))) or changed
+        for k in ("first_ordinal", "last_ordinal"):
+            if c.get(k) is None and listed.get(k) is not None:
+                c[k], changed = listed[k], True
+    if disagree:
+        return (st != "conflict" and move(rec, "conflict", "the seal and the box's manifest differ on "
+                                                           + ", ".join(disagree))) or changed
     e, est = entry_check(out, c)
     if e == "ok":
         if st == "written" and rec.get("entry_status") == est:
-            return False
+            return changed
         rec["entry_status"] = est
         return move(rec, "written", f"the published entry verifies (was {st})")
     if e != "missing":
-        return st != "conflict" and move(rec, "conflict", f"the entry under this chunk's name is {e}")
-    here = box_c is not None and on_box(raw, c)
+        return (st != "conflict" and move(rec, "conflict", f"the entry under this chunk's name is {e}")) or changed
+    here = listed is not None and on_box(raw, c)
     if st == "written":
         rec["entry_status"] = None
         return move(rec, "pending" if here else "gone", "lost publication: the entry is missing")
     if st == "pending" and not here:
         return move(rec, "gone", "the chunk is not on the box and has no entry")
-    return False
+    return changed
 
 
 def new_record(c: dict) -> dict:
-    return {"chunk": c, "state": "pending", "entry_status": None, "created_utc": utc(), "updated_utc": utc(),
-            "attempts": [], "failures": 0, "retry_after": None, "deferrals": 0, "last_deferred_utc": None,
-            "events": []}
+    return {"chunk": {k: v for k, v in c.items() if k != "seal"}, "seal": c.get("seal"), "state": "pending",
+            "entry_status": None, "created_utc": utc(), "updated_utc": utc(), "attempts": [], "failures": 0,
+            "retry_after": None, "deferrals": 0, "last_deferred_utc": None, "events": []}
 
 
 def write_status(out: Path) -> dict:
@@ -580,13 +700,13 @@ def write_status(out: Path) -> dict:
         counts[st] = counts.get(st, 0) + 1
         if st == "pending" and (oldest is None or c["hour"] < oldest):
             oldest = c["hour"]
-        if st in ("failing", "conflict", "mismatch"):
+        if st in ("failing", "conflict", "mismatch", "missing"):
             attention.append({"chunk": cid(c), "state": st})
         if st == "gone":
             s = f"{c['namespace']}/session_{c['session']}"
             gone[s] = gone.get(s, 0) + 1
     disc = {}
-    for p in sorted((ledger_dir(out) / "discovery").glob("*/session_*/*.json")):
+    for p in sorted((ledger_dir(out) / "discovery").glob("*/*/*.json")):
         d = json.loads(p.read_text(encoding="utf-8"))
         disc[d["state"]] = disc.get(d["state"], 0) + 1
         if d["state"] == "open":
@@ -600,24 +720,47 @@ def write_status(out: Path) -> dict:
     return doc
 
 
-def cmd_ledger(raw: Path, out: Path) -> int:
+def cmd_ledger(raw: Path, out: Path, seals: Optional[Path] = None, btime: Optional[int] = None,
+               today: Optional[str] = None) -> int:
     ad = ledger_dir(out) / "attempts"
     for p in sorted(ad.glob("*.json")):                     # step 5 of R4: a stale attempt without an outcome
         a = json.loads(p.read_text(encoding="utf-8"))
         if not (ad / f"{p.stem}.settled").exists() and time.time() > a["started"] + a["max_s"]:
             settle(out, p.stem, None, "interrupted")
     box, findings = discover(raw)
-    update_discovery(raw, out, findings)
+    listed, disagree = dict(box), {}
+    if seals is not None:                                   # QMS #169 r1-R2: the seals list what left the box too
+        ids, sfind = seal_inventory(seals, boot_time() if btime is None else btime,
+                                    today or time.strftime("%Y%m%d", time.gmtime()))
+        findings += sfind
+        for c in ids:
+            k = cid(c)
+            b = box.get(k)
+            if b is None:
+                listed[k] = c
+                continue
+            diff = identity_diff(b, c)
+            if diff:
+                disagree[k] = diff
+                findings.append({"namespace": c["namespace"], "session_dir": "seals",
+                                 "file": f"{c['seal']['day']}.json~{c['session']}~{c['stream']}_{c['hour']}_{c['part']:03d}",
+                                 "path": c["seal"]["path"], "kind": "seal", "name": None,
+                                 "claimed": {x: c.get(x) for x in CLAIM}, "disposition": "problem",
+                                 "reason": "the seal and the box's manifest differ on " + ", ".join(diff)})
+            else:
+                listed[k] = {**b, "seal": c["seal"],
+                             **{x: c[x] for x in ("first_ordinal", "last_ordinal") if b.get(x) is None}}
+    update_discovery(raw, out, findings, seals is not None)
     seen, n_new = set(), 0
     for p, rec in list(records(out)):
         k = cid(rec["chunk"])
         seen.add(k)
-        if reconcile(raw, out, rec, box.get(k)):
+        if reconcile(raw, out, rec, listed.get(k), disagree.get(k)):
             replace_write(p, rec)
-    for k, c in box.items():
+    for k, c in listed.items():
         if k not in seen:
             rec = new_record(c)
-            reconcile(raw, out, rec, c)
+            reconcile(raw, out, rec, c, disagree.get(k))
             replace_write(ledger_dir(out) / (k + ".json"), rec)
             n_new += 1
     s = write_status(out)
@@ -639,20 +782,158 @@ def cmd_defer(out: Path, reason: str) -> int:
     return 0
 
 
-def cmd_select(out: Path, aid: str, max_n: int, max_s: int) -> int:
+# ------------------------------------------------------------------------- the backfill from Drive (QMS #169 r1)
+class TransportError(Exception):
+    """A listing or a copy that did not succeed: an attempt failure, never evidence of absence."""
+
+
+class DiskDeferred(Exception):
+    """A download would break the disk reserve or the scratch bound: the batch stops, nothing fails."""
+
+
+class Rclone:
+    """Drive through rclone.  Every rclone process is a child of the batch process, inside its capped scope, and
+    inherits the heavy-lock descriptor (pass_fds), so the lock is held until the last download has stopped even if
+    the batch process dies (r1-R1)."""
+
+    def __init__(self, remote: str, lock_fd: Optional[int] = None) -> None:
+        self.remote, self.fds = remote.rstrip("/"), (lock_fd,) if lock_fd is not None else ()
+
+    def _run(self, args: list, timeout: int) -> subprocess.CompletedProcess:
+        try:
+            return subprocess.run(["rclone", *args], capture_output=True, timeout=timeout, pass_fds=self.fds)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise TransportError(f"rclone {args[0]}: {type(e).__name__}")
+
+    def ls(self, rel: str) -> Optional[set]:
+        """The file names of a remote directory; None when rclone says the directory does not exist."""
+        p = self._run(["lsjson", "--files-only", "--no-modtime", "--no-mimetype", f"{self.remote}/{rel}"], 600)
+        if p.returncode == 3 and b"directory not found" in p.stderr:
+            return None
+        if p.returncode != 0:
+            raise TransportError(f"rclone lsjson exit {p.returncode}: {p.stderr[-200:].decode('utf-8', 'replace')}")
+        try:
+            return {x["Name"] for x in json.loads(p.stdout)}
+        except (ValueError, KeyError, TypeError) as e:
+            raise TransportError(f"rclone lsjson output: {type(e).__name__}")
+
+    def fetch(self, rel: str, dest: Path, max_b: int) -> None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        p = self._run(["copyto", "--transfers", "1", "--max-transfer", str(max_b), f"{self.remote}/{rel}", str(dest)],
+                      1200)
+        if p.returncode != 0 or not dest.is_file() or dest.stat().st_size > max_b:
+            raise TransportError(f"rclone copyto exit {p.returncode}: {p.stderr[-200:].decode('utf-8', 'replace')}")
+
+
+class Scratch:
+    """OUT/.scratch/<attempt>/: every downloaded file of a batch (work/ and the witness cache cache/), bounded by
+    SCRATCH_MAX_B in all; a transfer is admitted only with RESERVE_B free after its maximum size (r1-R1)."""
+
+    def __init__(self, out: Path, aid: str) -> None:
+        self.root = out / ".scratch" / aid
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.cache: list = []                                 # witness cache keys, oldest first
+
+    def used(self) -> int:
+        return sum(f.stat().st_size for f in self.root.rglob("*") if f.is_file())
+
+    def get(self, tr, rel: str, max_b: int, keep: bool = False) -> Path:
+        if keep and self.cached(rel):
+            return self.root / "cache" / rel
+        if keep:
+            while len(self.cache) >= WITNESS_CACHE:
+                (self.root / "cache" / self.cache.pop(0)).unlink(missing_ok=True)
+        free = shutil.disk_usage(self.root).free
+        if free - max_b < RESERVE_B or self.used() + max_b > SCRATCH_MAX_B:
+            raise DiskDeferred(f"{rel}: {max_b} B would leave {free - max_b} B free / exceed the scratch bound")
+        dest = self.root / ("cache" if keep else "work") / rel
+        tr.fetch(rel, dest, max_b)
+        if keep:
+            self.cache.append(rel)
+        return dest
+
+    def cached(self, rel: str) -> bool:
+        return rel in self.cache and (self.root / "cache" / rel).is_file()
+
+    def clear_work(self) -> None:
+        shutil.rmtree(self.root / "work", ignore_errors=True)
+
+
+def absent_result(missing_paths: list) -> tuple[str, dict]:
+    return "missing", {"absent": missing_paths, "listed_utc": utc()}
+
+
+def drive_read(c: dict, tr, sc: Scratch, raw: Path, out: Path, tool: str, listing: Callable) -> tuple[str, object]:
+    """One `gone` chunk from Drive: (outcome, detail).  A full pm chunk: its gz and manifest, both bound to the
+    record's identity, then the full read.  A pmb chunk: its reference manifest and body and every witness (from the
+    box, the cache or Drive, each verified), then the verified rebuild.  `missing` only when a successful listing
+    lacks a needed object (r1-R3)."""
+    ns, rel = c["namespace"], f"{c['namespace']}/session_{c['session']}"
+    names = listing(rel)
+    stem = c["gz"][:-len(".jsonl.gz")]
+    if c["stream"] == "pm":
+        need = [c["gz"], stem + ".manifest.json"]
+        gone = [f"{rel}/{n}" for n in need if names is None or n not in names]
+        if gone:
+            return absent_result(gone)
+        mp = sc.get(tr, f"{rel}/{stem}.manifest.json", MANIFEST_MAX_B)
+        man, why = read_json(mp)
+        n = NAME_RE.match(mp.name)
+        ci, why2 = chunk_identity(man, ns, "pm", c["session"], n, mp.name) if man is not None and n else (None, why)
+        if ci is None or identity_diff(ci, c):
+            return failure(out, c, "drive", "the Drive manifest is not the record's chunk: "
+                           + (why2 or ", ".join(identity_diff(ci, c))), {"read": "gz"})
+        gz = sc.get(tr, f"{rel}/{c['gz']}", int(c["gz_bytes"]), keep=True)  # it may serve as a witness next
+        return index_one(ns, gz, man, out, "drive", tool)
+    need = [stem + ".ref.manifest.json", stem + ".ref.gz"]
+    gone = [f"{rel}/{n}" for n in need if names is None or n not in names]
+    if gone:
+        return absent_result(gone)
+    rmp = sc.get(tr, f"{rel}/{stem}.ref.manifest.json", MANIFEST_MAX_B)
+    rm, why = read_json(rmp)
+    try:
+        ws = [(w["namespace"], w["session"], w["gz"], int(w["gz_bytes"])) for w in rm["witnesses"]]
+        body_b = int(rm["ref"]["bytes"])
+    except (TypeError, KeyError, ValueError):
+        return failure(out, c, "drive", f"the Drive reference manifest is malformed {why}", {"read": "rebuild"})
+    where, gone = {}, []
+    for wns, wsd, wgz, wb in ws:
+        wrel = f"{wns}/{wsd}"
+        local = raw / wns / wsd / wgz
+        if local.is_file():
+            where[(wns, wsd, wgz)] = local
+        elif sc.cached(f"{wrel}/{wgz}"):
+            where[(wns, wsd, wgz)] = sc.root / "cache" / wrel / wgz
+        else:
+            wn = listing(wrel)
+            if wn is None or wgz not in wn:
+                gone.append(f"{wrel}/{wgz}")
+            else:
+                where[(wns, wsd, wgz)] = sc.get(tr, f"{wrel}/{wgz}", wb, keep=True)
+    if gone:
+        return absent_result(gone)
+    sc.get(tr, f"{rel}/{stem}.ref.gz", body_b)              # beside the reference manifest, as index_rebuild reads it
+    return index_rebuild(c, rmp, None, out, "drive", tool,
+                         locate=lambda w: where[(w["namespace"], w["session"], w["gz"])])
+
+
+def cmd_select(out: Path, aid: str, max_n: int, max_s: int, drive: bool = False) -> int:
+    """At most max_n chunks: pending ones (on the box) first, then -- with a Drive transport -- `gone` ones, each group
+    oldest hour first, a failed one only after its backoff."""
     now, todo = time.time(), []
     for p, rec in records(out):
-        if rec["state"] == "pending" and (rec["retry_after"] or 0) <= now:
+        st = rec["state"]
+        if (st == "pending" or (st == "gone" and drive)) and (rec["retry_after"] or 0) <= now:
             c = rec["chunk"]
-            todo.append((c["hour"], c["namespace"], c["part"], cid(c), p, rec))
-    todo.sort(key=lambda x: x[:4])
+            todo.append((st != "pending", c["hour"], c["namespace"], c["part"], cid(c), p, rec))
+    todo.sort(key=lambda x: x[:5])
     pick = todo[:max_n]
     if pick:
         af = ledger_dir(out) / "attempts" / f"{aid}.json"
         if af.exists():
             raise RuntimeError(f"attempt {aid} exists")
         replace_write(af, {"id": aid, "started": now, "started_utc": utc(now), "max_s": max_s,
-                           "chunks": [x[3] for x in pick]})
+                           "chunks": [x[4] for x in pick]})
         for *_, p, rec in pick:
             rec["attempts"] = (rec["attempts"] + [{"id": aid, "started_utc": utc(now), "max_s": max_s}])[-KEEP:]
             replace_write(p, rec)
@@ -660,10 +941,29 @@ def cmd_select(out: Path, aid: str, max_n: int, max_s: int) -> int:
     return 0
 
 
-def cmd_batch(raw: Path, out: Path, aid: str, deadline: float) -> int:
+def cmd_batch(raw: Path, out: Path, aid: str, deadline: float, transport=None) -> int:
+    """Reads the attempt's chunks in order: a pending one from the box, a `gone` one from Drive (with a transport).
+    The scratch is removed at the end; a download the disk reserve or the scratch bound does not admit stops the
+    batch (`deferred`, exit 3)."""
     ad = ledger_dir(out) / "attempts"
     a = json.loads((ad / f"{aid}.json").read_text(encoding="utf-8"))
     tool, done = tool_sha256(), 0
+    sc = Scratch(out, aid) if transport is not None else None
+    lists: dict = {}
+
+    def listing(rel: str) -> Optional[set]:
+        if rel not in lists:
+            lists[rel] = transport.ls(rel)
+        return lists[rel]
+    try:
+        return batch_loop(raw, out, aid, a, deadline, tool, transport, sc, listing)
+    finally:
+        if sc is not None:
+            shutil.rmtree(sc.root, ignore_errors=True)
+
+
+def batch_loop(raw: Path, out: Path, aid: str, a: dict, deadline: float, tool: str, transport, sc, listing) -> int:
+    ad, done = ledger_dir(out) / "attempts", 0
     with open(ad / f"{aid}.progress", "a", encoding="utf-8") as pf:
         def note(r: dict) -> None:
             pf.write(json.dumps(r, sort_keys=True) + "\n")
@@ -673,9 +973,28 @@ def cmd_batch(raw: Path, out: Path, aid: str, deadline: float) -> int:
             if time.time() >= deadline:
                 print(f"chunk_mindex: batch {aid}: {done} of {len(a['chunks'])} before the deadline")
                 return 3
-            c = json.loads((ledger_dir(out) / (k + ".json")).read_text(encoding="utf-8"))["chunk"]
+            rec = json.loads((ledger_dir(out) / (k + ".json")).read_text(encoding="utf-8"))
+            c = rec["chunk"]
             sd = raw / c["namespace"] / f"session_{c['session']}"
             note({"begin": k, "t": utc()})
+            if rec["state"] == "gone" and transport is not None:
+                try:
+                    what, detail = drive_read(c, transport, sc, raw, out, tool, listing)
+                except DiskDeferred as e:
+                    note({"end": k, "what": "deferred", "detail": str(e), "t": utc()})
+                    print(f"chunk_mindex: batch {aid}: stopped, {e}")
+                    return 3
+                except TransportError as e:
+                    what, detail = "error", f"transport: {e}"
+                except RuntimeError as e:
+                    what, detail = "conflict", str(e)
+                except (OSError, ValueError, EOFError, zlib.error) as e:
+                    what, detail = "error", f"{type(e).__name__}: {e}"
+                finally:
+                    sc.clear_work()
+                note({"end": k, "what": what, "detail": detail, "t": utc()})
+                done += 1
+                continue
             try:
                 if c.get("manifest") and (sd / c["gz"]).is_file() and (sd / c["manifest"]).is_file():
                     man = json.loads((sd / c["manifest"]).read_text(encoding="utf-8"))
@@ -713,16 +1032,24 @@ def hold_heavy_lock(path: str) -> Optional[int]:
 
 
 def cmd_run(raw: Path, out: Path, aid: str, max_n: int, max_s: int, deadline: float,
-            lock: Optional[str] = None) -> int:
+            lock: Optional[str] = None, drive: Optional[str] = None, transport=None) -> int:
     """select, then batch, in the runner's capped scope; with --lock this process holds the heavy lock for its whole
-    life (exit 75 when it is busy, before anything is selected)."""
-    if lock is not None and hold_heavy_lock(lock) is None:
-        print("chunk_mindex: the heavy lock is busy")
-        return 75
-    cmd_select(out, aid, max_n, max_s)
+    life (exit 75 when it is busy, before anything is selected).  With --drive (an rclone remote) `gone` chunks are
+    read from Drive after the pending ones; every rclone child inherits the lock descriptor.  Leftover scratch of an
+    earlier batch is removed first: under the lock no other batch, and no download of one, can be alive (r1-R1)."""
+    fd = None
+    if lock is not None:
+        fd = hold_heavy_lock(lock)
+        if fd is None:
+            print("chunk_mindex: the heavy lock is busy")
+            return 75
+    shutil.rmtree(out / ".scratch", ignore_errors=True)
+    if transport is None and drive is not None:
+        transport = Rclone(drive, fd)
+    cmd_select(out, aid, max_n, max_s, drive=transport is not None)
     if not (ledger_dir(out) / "attempts" / f"{aid}.json").exists():
         return 0
-    return cmd_batch(raw, out, aid, deadline)
+    return cmd_batch(raw, out, aid, deadline, transport)
 
 
 def settle(out: Path, aid: str, rc: Optional[int], scope_result: str) -> int:
@@ -759,19 +1086,21 @@ def settle(out: Path, aid: str, rc: Optional[int], scope_result: str) -> int:
             rec["attempts"] = (rec["attempts"] + [att])[-KEEP:]
         att.update({"outcome": outcome, "exit": rc, "scope_result": scope_result, "ended_utc": utc(),
                     "detail": detail})
-        if rec["state"] == "pending":
+        if rec["state"] in ("pending", "gone"):                # gone: a read from Drive (QMS #169)
             if outcome in ("written", "exists"):
                 e, est = entry_check(out, rec["chunk"])
                 if e == "ok":
                     rec["entry_status"] = est
                     move(rec, "written", f"attempt {aid}")
                 else:
-                    move(rec, "conflict" if e != "missing" else "pending",
+                    move(rec, "conflict" if e != "missing" else rec["state"],
                          f"attempt {aid} reported {outcome}, but the entry is {e}")
             elif outcome == "mismatch":
                 move(rec, "mismatch", detail or "the gz is not the manifest's")
             elif outcome == "vanished":
                 move(rec, "gone", f"attempt {aid}: {detail or 'the chunk left the box'}")
+            elif outcome == "missing":                         # positive absence, with the paths (r1-R3)
+                move(rec, "missing", f"attempt {aid}: " + json.dumps(detail, sort_keys=True))
             elif outcome == "conflict":
                 move(rec, "conflict", detail or "conflict")
             elif outcome in FAILED:
@@ -795,6 +1124,8 @@ def main(argv: list) -> int:
     a = sub.add_parser("ledger")
     a.add_argument("raw")
     a.add_argument("out")
+    a.add_argument("--seals")
+    a.add_argument("--btime", type=int)
     a = sub.add_parser("defer")
     a.add_argument("out")
     a.add_argument("reason")
@@ -816,6 +1147,7 @@ def main(argv: list) -> int:
     a.add_argument("--max-s", type=int, required=True)
     a.add_argument("--deadline", type=float, required=True)
     a.add_argument("--lock")
+    a.add_argument("--drive")
     a = sub.add_parser("settle")
     a.add_argument("out")
     a.add_argument("id")
@@ -832,7 +1164,7 @@ def main(argv: list) -> int:
     a.add_argument("out")
     a = ap.parse_args(argv)
     if a.cmd == "ledger":
-        return cmd_ledger(Path(a.raw), Path(a.out))
+        return cmd_ledger(Path(a.raw), Path(a.out), Path(a.seals) if a.seals else None, a.btime)
     if a.cmd == "defer":
         return cmd_defer(Path(a.out), a.reason)
     if a.cmd == "select":
@@ -840,7 +1172,7 @@ def main(argv: list) -> int:
     if a.cmd == "batch":
         return cmd_batch(Path(a.raw), Path(a.out), a.id, a.deadline)
     if a.cmd == "run":
-        return cmd_run(Path(a.raw), Path(a.out), a.id, a.max, a.max_s, a.deadline, a.lock)
+        return cmd_run(Path(a.raw), Path(a.out), a.id, a.max, a.max_s, a.deadline, a.lock, a.drive)
     if a.cmd == "settle":
         return settle(Path(a.out), a.id, a.exit, a.scope_result)
     if a.cmd == "ref":
