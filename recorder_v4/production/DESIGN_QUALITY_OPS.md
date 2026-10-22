@@ -1327,3 +1327,26 @@ ef24f32d...), per #157 R1/R2 and #164 R1-R3.
 **Owed from #157r2 (non-blocking, the sampler's docstring):** the PID-cache update in sample(), checkpoint flags from
 an unverified observation, and the "never exceeds" disk bound.  These are text corrections for the next sampler
 install.
+
+## A24. Automatic restarts after library updates (QMS #167; operator decision 2026-10-22)
+- Observed 2026-10-22: unattended-upgrade installed liblzma5/xz-utils 06:33:34-06:33:40 UTC (/var/log/apt/history.log).
+  needrestart (apt post-invoke, mode automatic) then restarted every service using the old library at 06:33:45,
+  both recorders included, together with networkd, resolved, journald, cron and trades_sidecar.
+  - recorder_v4_aux was back at 06:34:04 (19 s down) and recorder_v4 at 06:34:13 (28 s down).
+  - The main session 1792238196_b6ad44f2 closed with every stream's accounting closing ("RAW SESSION NOT CLEAN"
+    because the BIN_TRADE producer did not confirm its stop; exit 3).  The new main session is 1792650853_838b93e3.
+  - Both capture paths were down at the same time, the one case the backup cannot cover.
+- Decision (operator): the updates stay automatic; the restart of the two recorder services does not.
+  needrestart_rv4.conf, installed as /etc/needrestart/conf.d/rv4_recorders.conf, sets override_rc 0 for exactly
+  recorder_v4.service and recorder_v4_aux.service.
+  - needrestart 3.6 evals conf.d/*.conf after its main config and dies on a parse error.  It takes the first
+    override_rc pattern (hash order) that matches the unit name; no default pattern matches these units, so exactly
+    one decides (check_needrestart_rv4.sh reproduces both rules).
+  - needrestart also restarts interpreters whose script files changed, so the override also covers a deployment of
+    a new recorder file during an apt run.
+- Consequence: after a library update the recorders keep the old library until a planned restart.
+  `needrestart -r l -b` lists them meanwhile.  Follow-ups: a staggered planned restart (aux first, main after aux
+  is capturing again), and service_check reporting a recorder that needs a restart.
+- Tests: test_needrestart_rv4.sh (against the box's needrestart.conf: default, the drop-in, a broken drop-in,
+  look-alike names) and test_install_needrestart_rv4.sh (success, not the reviewed file, the target exists,
+  needrestart failing after the install, a second run): ALL PASS on the box.
