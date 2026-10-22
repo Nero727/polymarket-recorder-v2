@@ -25,12 +25,15 @@ class LocalDrive:
     def __init__(self, root, fail=()):
         self.root, self.fail, self.calls = root, set(fail), []
 
-    def ls(self, rel):
+    def ls(self, rel, dirs=False):
+        """As rclone: a directory that does not exist is an error (exit 3), never an empty result."""
         self.calls.append(("ls", rel))
         if rel in self.fail:
             raise X.TransportError("injected")
         d = self.root / rel
-        return set(os.listdir(d)) if d.is_dir() else None
+        if not d.is_dir():
+            raise X.TransportError("exit 3: directory not found")
+        return {n for n in os.listdir(d) if (d / n).is_dir() == dirs}
 
     def fetch(self, rel, dest, max_b):
         self.calls.append(("fetch", rel))
@@ -281,9 +284,8 @@ def test_rclone_passes_the_lock_descriptor_and_maps_its_exit_codes(monkeypatch, 
                 Done(3, err=b"permission denied"), Done(1)]
     assert r.ls("dev/s") == {"a.gz"}
     assert seen[0][0][-1] == "drive:Recorder v4 raw/dev/s" and seen[0][1]["pass_fds"] == (7,) and seen[0][1]["timeout"]
-    assert r.ls("dev/x") is None                                   # rclone says the directory does not exist
-    for _ in range(2):
-        with pytest.raises(X.TransportError):                      # anything else is never absence
+    for _ in range(3):                                             # #170 R3: every non-zero exit, exit 3 included,
+        with pytest.raises(X.TransportError):                      # is a failure, never absence
             r.ls("dev/y")
     outcomes = [Done(8)]                                           # --max-transfer reached
     with pytest.raises(X.TransportError):
@@ -297,3 +299,130 @@ def test_a_witness_absent_everywhere_makes_the_pmb_chunk_missing_with_the_witnes
     drun(bf, "a1", LocalDrive(bf["drive"]))
     r = drec(bf, f"second/session_{SS}/pmb_2026101514_001")
     assert r["state"] == "missing" and w.name in r["events"][-1]["why"]
+
+
+# ------------------------------------------------------------------ #170 R1: the reference manifest and the scratch
+PK = f"second/session_{SS}/pmb_2026101514_001"
+
+
+def edit_ref(bf, fn):
+    rm = bf["drive"] / "second" / f"session_{SS}" / f"pmb_{SS}_2026101514_001.ref.manifest.json"
+    d = json.loads(rm.read_text())
+    fn(d)
+    rm.write_text(json.dumps(d))
+
+
+@pytest.mark.parametrize("name, fn", [
+    ("negative witness size", lambda d: d["witnesses"][0].update(gz_bytes=-5)),
+    ("boolean witness size", lambda d: d["witnesses"][0].update(gz_bytes=True)),
+    ("fractional body size", lambda d: d["ref"].update(bytes=12.5)),
+    ("negative body size", lambda d: d["ref"].update(bytes=-1)),
+    ("traversal session", lambda d: d["witnesses"][0].update(session="../../etc")),
+    ("absolute witness name", lambda d: d["witnesses"][0].update(gz="/tmp/x.jsonl.gz")),
+    ("witness of another stream", lambda d: d["witnesses"][0].update(gz=d["witnesses"][0]["gz"].replace("pm_", "spot_"))),
+    ("source of another chunk", lambda d: d["source"].update(raw_lines=1)),
+])
+def test_a_malformed_reference_manifest_fails_durably_before_any_witness_transfer(bf, compacted_on_drive, name, fn):
+    edit_ref(bf, fn)
+    (bf["drive"] / "dev" / f"session_{DS}" / f"pm_{DS}_2026101514_001.jsonl.gz").rename(bf["raw"] / "w.gz")
+    drive = LocalDrive(bf["drive"])
+    drun(bf, "a1", drive)
+    r = drec(bf, PK)
+    assert r["state"] == "mismatch", name                            # a durable failure record, never missing
+    assert "reference manifest" in json.loads(next((bf["mindex"] / ".failures").glob("second_*.json")).read_text())["detail"]
+    fetched = [x for c, x in drive.calls if c == "fetch"]
+    assert fetched == [f"second/session_{SS}/pmb_{SS}_2026101514_001.ref.manifest.json"]   # nothing after it
+
+
+@pytest.mark.parametrize("rel, size", [("../x", 10), ("/abs/x", 10), ("a/./b", 10), ("a//b", 10), ("a\\b", 10),
+                                       ("a/b", -1), ("a/b", True), ("a/b", 1.5)])
+def test_the_scratch_refuses_unsafe_paths_and_sizes_before_transferring(bf, rel, size):
+    sc = X.Scratch(bf["mindex"], "t")
+    drive = LocalDrive(bf["drive"])
+    with pytest.raises(ValueError):
+        sc.get(drive, rel, size)
+    assert drive.calls == []
+
+
+# ------------------------------------------------------------------ #170 R2: contradictory claims
+@pytest.mark.parametrize("order", ["good first", "bad first"])
+def test_contradictory_duplicate_seal_entries_are_a_conflict_with_evidence_and_no_publication(bf, order):
+    man = chunk(bf["drive"] / "dev" / f"session_{DS}", "pm", "2026102110", 1, [env(1, 5)])
+    bad = dict(man, raw_sha256="d" * 64)
+    seal(bf, "dev", "20261021", DS, [man, bad] if order == "good first" else [bad, man])
+    empty_seals(bf)
+    drun(bf, "a1", LocalDrive(bf["drive"]))
+    r = drec(bf, DK)
+    assert r["state"] == "conflict" and len(r["conflicting_claims"]) == 2
+    assert {c["claimed"]["raw_sha256"] for c in r["conflicting_claims"]} == {man["raw_sha256"], "d" * 64}
+    assert all(c["source"] == "seal" and c["seal"]["day"] == "20261021" for c in r["conflicting_claims"])
+    assert not (bf["mindex"] / (DK + ".json")).exists()             # nothing published
+    att = [a for a in dstatus(bf)["needs_attention"] if a["state"] == "discovery"]
+    assert len(att) == 2 and all("raw_sha256" in a["reason"] for a in att)
+
+
+def test_a_seal_that_differs_from_an_existing_record_makes_a_conflict_and_a_discovery_record(bf):
+    man = chunk(bf["drive"] / "dev" / f"session_{DS}", "pm", "2026102110", 1, [env(1, 5)])
+    seal(bf, "dev", "20261021", DS, [man])
+    empty_seals(bf)
+    ledger(bf)
+    assert drec(bf, DK)["state"] == "gone"
+    seal(bf, "dev", "20261021", DS, [dict(man, gz_bytes=man["gz_bytes"] + 1)])
+    ledger(bf)
+    r = drec(bf, DK)
+    assert r["state"] == "conflict" and {c["source"] for c in r["conflicting_claims"]} == {"record", "seal"}
+    att = [a for a in dstatus(bf)["needs_attention"] if a["state"] == "discovery"]
+    assert len(att) == 1 and "ledger record" in att[0]["reason"] and "gz_bytes" in att[0]["reason"]
+
+
+def test_a_box_seal_conflict_keeps_the_seals_provenance_on_the_record(bf):
+    man = chunk(bf["raw"] / "dev" / f"session_{DS}", "pm", "2026102110", 1, [env(1, 5)])
+    seal(bf, "dev", "20261021", DS, [dict(man, raw_lines=99)])
+    empty_seals(bf)
+    ledger(bf)
+    r = drec(bf, DK)
+    src = {c["source"]: c for c in r["conflicting_claims"]}
+    assert r["state"] == "conflict" and src["box"]["manifest"].endswith(".manifest.json")
+    assert src["seal"]["seal"]["path"].endswith("20261021.json") and src["seal"]["claimed"]["raw_lines"] == 99
+
+
+# ------------------------------------------------------------------ #170 R3: absence and its evidence
+def test_an_absent_session_directory_is_missing_only_through_its_parents_listing(bf):
+    man = chunk(bf["drive"] / "dev" / f"session_{DS}", "pm", "2026102110", 1, [env(1, 5)])
+    seal(bf, "dev", "20261021", DS, [man])
+    empty_seals(bf)
+    shutil.rmtree(bf["drive"] / "dev" / f"session_{DS}")
+    drun(bf, "a1", LocalDrive(bf["drive"]))
+    r = drec(bf, DK)
+    assert r["state"] == "missing"
+    ev = r["attempts"][-1]["detail"]["absent"][0]
+    assert (ev["listed"], ev["directory_absent"]) == ("dev", f"session_{DS}") and ev["observed_utc"]
+
+
+def test_a_failing_parent_listing_is_an_attempt_failure(bf):
+    man = chunk(bf["drive"] / "dev" / f"session_{DS}", "pm", "2026102110", 1, [env(1, 5)])
+    seal(bf, "dev", "20261021", DS, [man])
+    empty_seals(bf)
+    shutil.rmtree(bf["drive"] / "dev" / f"session_{DS}")
+    drun(bf, "a1", LocalDrive(bf["drive"], fail={"dev"}))
+    r = drec(bf, DK)
+    assert (r["state"], r["failures"]) == ("gone", 1)
+
+
+def test_cached_listings_keep_their_own_observation_time(bf, monkeypatch):
+    sd = bf["drive"] / "dev" / f"session_{DS}"
+    m1 = chunk(sd, "pm", "2026102110", 1, [env(1, 5)])
+    m2 = chunk(sd, "pm", "2026102110", 2, [env(1, 6)])
+    (sd / m1["gz"]).unlink()
+    (sd / m2["gz"]).unlink()
+    seal(bf, "dev", "20261021", DS, [m1, m2])
+    empty_seals(bf)
+    ledger(bf)
+    ticks = iter(f"2026-10-22T10:00:{s:02d}Z" for s in range(60))
+    monkeypatch.setattr(X, "utc", lambda t=None: next(ticks))
+    X.cmd_run(bf["raw"], bf["mindex"], "a1", 5, 1200, INF, transport=LocalDrive(bf["drive"]))
+    monkeypatch.undo()
+    X.settle(bf["mindex"], "a1", 0, "success")
+    t = [drec(bf, f"dev/session_{DS}/pm_2026102110_00{p}")["attempts"][-1]["detail"]["absent"][0]["observed_utc"]
+         for p in (1, 2)]
+    assert t[0] == t[1]                                            # one listing, observed once, not restamped

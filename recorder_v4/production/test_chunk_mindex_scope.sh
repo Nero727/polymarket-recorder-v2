@@ -30,6 +30,7 @@ if sys.argv[1] == "run":
     out, aid = Path(sys.argv[3]), sys.argv[4]
     (out / ".ledger" / "attempts").mkdir(parents=True, exist_ok=True)
     (out / ".ledger" / "attempts" / f"{aid}.json").write_text("{}")
+    (here / "batch_cgroup").write_text(open("/proc/self/cgroup").read())     # its own scope, not any rv4-mindex one
     (here / "batch_started").write_text(str(time.time()))
     time.sleep(15)
     (here / "batch_done").write_text(str(time.time()))
@@ -47,7 +48,7 @@ bash $SB/run.sh > $SB/log 2>&1 & r=$!
 k=0; while [ ! -e $Q/batch_started ] && [ $k -lt 300 ]; do sleep 0.1; k=$((k+1)); done
 kill -9 $r; wait $r 2>/dev/null
 sleep 1
-u=$(systemctl list-units --type=scope --no-legend --plain 'rv4-mindex-batch-*' | awk '{print $1}' | head -1)
+u=$(grep -o 'rv4-mindex-batch-[0-9]*\.scope' $Q/batch_cgroup | head -1)    # this run's scope (a production batch may run too)
 held=1; free && held=0
 k=0; while [ ! -e $Q/batch_done ] && [ $k -lt 300 ]; do sleep 0.1; k=$((k+1)); done
 k=0; while [ -n "$u" ] && alive "$u" && [ $k -lt 100 ]; do sleep 0.1; k=$((k+1)); done

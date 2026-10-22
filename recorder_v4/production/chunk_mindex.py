@@ -652,24 +652,28 @@ def move(rec: dict, state: str, why: str) -> bool:
     return True
 
 
-def reconcile(raw: Path, out: Path, rec: dict, listed: Optional[dict], disagree: Optional[list] = None) -> bool:
-    """Bring a record in line with the box, the seals and the published entry (R4 disagreement recovery; QMS #169
-    r1-R2: every identity field is compared, and a seal that disagrees with the box makes a conflict); True if
-    changed.  The seal's provenance is kept, and its ordinals fill those a reference manifest lacks."""
+def reconcile(raw: Path, out: Path, rec: dict, listed: Optional[dict], disagree: Optional[dict] = None) -> bool:
+    """Bring a record in line with the box, the seals and the published entry (R4 disagreement recovery); True if
+    changed.  QMS #169 r1-R2, #170 R2: when the listings of this chunk (the box's manifest, every seal claim, the
+    record itself) differ on any identity field, the record is a conflict and keeps every claim with its provenance
+    (conflicting_claims); otherwise the seal's provenance is kept and its ordinals fill those a reference manifest
+    lacks."""
     c, st, changed = rec["chunk"], rec["state"], False
+    if disagree:
+        if rec.get("conflicting_claims") != disagree["claims"]:
+            rec["conflicting_claims"], changed = disagree["claims"], True
+        return (st != "conflict" and move(rec, "conflict", "listings of this chunk differ on "
+                                                           + ", ".join(disagree["fields"]))) or changed
     if listed is not None:
         if listed.get("seal") and rec.get("seal") != listed["seal"]:
             rec["seal"], changed = listed["seal"], True
         diff = identity_diff(c, listed)
-        if diff:
+        if diff:                                            # cmd_ledger records these first; kept as a safety net
             return (st != "conflict" and move(rec, "conflict", "another listing of this chunk's name differs on "
                                                                + ", ".join(diff))) or changed
         for k in ("first_ordinal", "last_ordinal"):
             if c.get(k) is None and listed.get(k) is not None:
                 c[k], changed = listed[k], True
-    if disagree:
-        return (st != "conflict" and move(rec, "conflict", "the seal and the box's manifest differ on "
-                                                           + ", ".join(disagree))) or changed
     e, est = entry_check(out, c)
     if e == "ok":
         if st == "written" and rec.get("entry_status") == est:
@@ -685,6 +689,25 @@ def reconcile(raw: Path, out: Path, rec: dict, listed: Optional[dict], disagree:
     if st == "pending" and not here:
         return move(rec, "gone", "the chunk is not on the box and has no entry")
     return changed
+
+
+def ident_fields(c: dict) -> dict:
+    return {k: c.get(k) for k in IDENT + ("first_ordinal", "last_ordinal")}
+
+
+def claim_of(c: dict) -> dict:
+    """One listing of a chunk with its provenance, as kept in a conflict."""
+    if c.get("seal"):
+        return {"source": "seal", "seal": c["seal"], "claimed": ident_fields(c)}
+    return {"source": "box", "manifest": c.get("manifest") or ref_name(c), "claimed": ident_fields(c)}
+
+
+def seal_claim_finding(c: dict, i: int, why: str) -> dict:
+    s = c["seal"]
+    return {"namespace": c["namespace"], "session_dir": "seals",
+            "file": f"{s['day']}.json~{c['session']}~{c['stream']}_{c['hour']}_{c['part']:03d}~{i}",
+            "path": s["path"], "kind": "seal", "name": None, "claimed": {**ident_fields(c), "seal_sha256": s["sha256"]},
+            "disposition": "problem", "reason": why}
 
 
 def new_record(c: dict) -> dict:
@@ -729,30 +752,44 @@ def cmd_ledger(raw: Path, out: Path, seals: Optional[Path] = None, btime: Option
             settle(out, p.stem, None, "interrupted")
     box, findings = discover(raw)
     listed, disagree = dict(box), {}
+    recs = list(records(out))
     if seals is not None:                                   # QMS #169 r1-R2: the seals list what left the box too
         ids, sfind = seal_inventory(seals, boot_time() if btime is None else btime,
                                     today or time.strftime("%Y%m%d", time.gmtime()))
         findings += sfind
+        claims: dict = {}
         for c in ids:
-            k = cid(c)
+            claims.setdefault(cid(c), []).append(c)
+        for k, cs in claims.items():                        # #170 R2: every claim of a chunk compared before one is used
             b = box.get(k)
-            if b is None:
-                listed[k] = c
-                continue
-            diff = identity_diff(b, c)
-            if diff:
-                disagree[k] = diff
-                findings.append({"namespace": c["namespace"], "session_dir": "seals",
-                                 "file": f"{c['seal']['day']}.json~{c['session']}~{c['stream']}_{c['hour']}_{c['part']:03d}",
-                                 "path": c["seal"]["path"], "kind": "seal", "name": None,
-                                 "claimed": {x: c.get(x) for x in CLAIM}, "disposition": "problem",
-                                 "reason": "the seal and the box's manifest differ on " + ", ".join(diff)})
+            allc = ([b] if b is not None else []) + cs
+            fields = sorted({f for x in allc[1:] for f in identity_diff(allc[0], x)})
+            if fields:
+                disagree[k] = {"fields": fields, "claims": [claim_of(x) for x in allc]}
+                for i, x in enumerate(cs):
+                    findings.append(seal_claim_finding(x, i, "the seal's claim differs from another listing of this "
+                                                             "chunk on " + ", ".join(fields)))
+                listed.setdefault(k, allc[0])
             else:
-                listed[k] = {**b, "seal": c["seal"],
-                             **{x: c[x] for x in ("first_ordinal", "last_ordinal") if b.get(x) is None}}
+                listed[k] = {**allc[0], "seal": cs[0]["seal"],
+                             **{x: cs[0][x] for x in ("first_ordinal", "last_ordinal") if allc[0].get(x) is None}}
+    for _, rec in recs:                                     # #170 R2: a listing that differs from the record itself
+        k = cid(rec["chunk"])
+        lst = listed.get(k)
+        fields = identity_diff(rec["chunk"], lst) if lst is not None and k not in disagree else []
+        if fields:
+            disagree[k] = {"fields": fields, "claims": [{"source": "record", "claimed": ident_fields(rec["chunk"])},
+                                                        claim_of(lst)]}
+            why = "this listing differs from the chunk's ledger record on " + ", ".join(fields)
+            if lst.get("seal"):
+                findings.append(seal_claim_finding(lst, 0, why))
+            else:
+                findings.append({"namespace": lst["namespace"], "session_dir": f"session_{lst['session']}",
+                                 "file": lst.get("manifest") or ref_name(lst), "kind": "chunk", "name": None,
+                                 "claimed": ident_fields(lst), "disposition": "problem", "reason": why})
     update_discovery(raw, out, findings, seals is not None)
     seen, n_new = set(), 0
-    for p, rec in list(records(out)):
+    for p, rec in recs:
         k = cid(rec["chunk"])
         seen.add(k)
         if reconcile(raw, out, rec, listed.get(k), disagree.get(k)):
@@ -805,11 +842,11 @@ class Rclone:
         except (OSError, subprocess.TimeoutExpired) as e:
             raise TransportError(f"rclone {args[0]}: {type(e).__name__}")
 
-    def ls(self, rel: str) -> Optional[set]:
-        """The file names of a remote directory; None when rclone says the directory does not exist."""
-        p = self._run(["lsjson", "--files-only", "--no-modtime", "--no-mimetype", f"{self.remote}/{rel}"], 600)
-        if p.returncode == 3 and b"directory not found" in p.stderr:
-            return None
+    def ls(self, rel: str, dirs: bool = False) -> set:
+        """The file (or, with dirs, directory) names of a remote directory from a successful listing.  Every non-zero
+        exit, a timeout or unreadable output raises TransportError: never evidence of absence (#170 R3)."""
+        p = self._run(["lsjson", "--dirs-only" if dirs else "--files-only", "--no-modtime", "--no-mimetype",
+                       f"{self.remote}/{rel}"], 600)
         if p.returncode != 0:
             raise TransportError(f"rclone lsjson exit {p.returncode}: {p.stderr[-200:].decode('utf-8', 'replace')}")
         try:
@@ -825,9 +862,20 @@ class Rclone:
             raise TransportError(f"rclone copyto exit {p.returncode}: {p.stderr[-200:].decode('utf-8', 'replace')}")
 
 
+def nonneg_int(x) -> bool:
+    return isinstance(x, int) and not isinstance(x, bool) and x >= 0
+
+
+def safe_rel(rel: str) -> bool:
+    """A relative path of plain components (no root, no '.', '..' or empty component, no backslash)."""
+    parts = rel.split("/")
+    return bool(rel) and not rel.startswith("/") and "\\" not in rel and all(x not in ("", ".", "..") for x in parts)
+
+
 class Scratch:
     """OUT/.scratch/<attempt>/: every downloaded file of a batch (work/ and the witness cache cache/), bounded by
-    SCRATCH_MAX_B in all; a transfer is admitted only with RESERVE_B free after its maximum size (r1-R1)."""
+    SCRATCH_MAX_B in all; a transfer is admitted only with RESERVE_B free after its maximum size, which must be a
+    non-negative integer, to a destination that resolves inside the scratch (r1-R1, #170 R1)."""
 
     def __init__(self, out: Path, aid: str) -> None:
         self.root = out / ".scratch" / aid
@@ -837,43 +885,84 @@ class Scratch:
     def used(self) -> int:
         return sum(f.stat().st_size for f in self.root.rglob("*") if f.is_file())
 
+    def path(self, sub: str, rel: str) -> Path:
+        if not safe_rel(rel):
+            raise ValueError(f"{rel!r}: not a plain relative path")
+        dest = self.root / sub / rel
+        if not dest.resolve().is_relative_to(self.root.resolve()):
+            raise ValueError(f"{rel!r}: outside the scratch")
+        return dest
+
     def get(self, tr, rel: str, max_b: int, keep: bool = False) -> Path:
+        if not nonneg_int(max_b):
+            raise ValueError(f"{rel}: the transfer size {max_b!r} is not a non-negative integer")
+        dest = self.path("cache" if keep else "work", rel)
         if keep and self.cached(rel):
-            return self.root / "cache" / rel
+            return dest
         if keep:
             while len(self.cache) >= WITNESS_CACHE:
-                (self.root / "cache" / self.cache.pop(0)).unlink(missing_ok=True)
+                self.path("cache", self.cache.pop(0)).unlink(missing_ok=True)
         free = shutil.disk_usage(self.root).free
         if free - max_b < RESERVE_B or self.used() + max_b > SCRATCH_MAX_B:
             raise DiskDeferred(f"{rel}: {max_b} B would leave {free - max_b} B free / exceed the scratch bound")
-        dest = self.root / ("cache" if keep else "work") / rel
         tr.fetch(rel, dest, max_b)
         if keep:
             self.cache.append(rel)
         return dest
 
     def cached(self, rel: str) -> bool:
-        return rel in self.cache and (self.root / "cache" / rel).is_file()
+        return rel in self.cache and self.path("cache", rel).is_file()
 
     def clear_work(self) -> None:
         shutil.rmtree(self.root / "work", ignore_errors=True)
 
 
-def absent_result(missing_paths: list) -> tuple[str, dict]:
-    return "missing", {"absent": missing_paths, "listed_utc": utc()}
+SESSION_DIR_RE = re.compile(r"^session_(\d+_[0-9a-z]+)$")
+
+
+def ref_schema(rm, c: dict) -> Optional[str]:
+    """None when a reference manifest from Drive names this chunk and every field the backfill uses before the
+    rebuild is well formed; else the reason (#170 R1: checked before any dependent listing, download or cache
+    change).  Witnesses must be main pm chunks of a well-formed session directory, sizes non-negative integers."""
+    if not isinstance(rm, dict):
+        return "not a JSON object"
+    s, ref, ws = rm.get("source"), rm.get("ref"), rm.get("witnesses")
+    if not isinstance(s, dict) or s.get("namespace") != c["namespace"] or s.get("session") != f"session_{c['session']}" \
+            or any(s.get(k) != c[k] for k in IDENT) or not nonneg_int(s.get("gz_bytes")):
+        return "its source block does not name this chunk"
+    if not isinstance(ref, dict) or ref.get("name") != c["gz"][:-len(".jsonl.gz")] + ".ref.gz" \
+            or not nonneg_int(ref.get("bytes")) or not (isinstance(ref.get("sha256"), str) and HEX64.match(ref["sha256"])):
+        return "its ref block is malformed"
+    if not isinstance(rm.get("dictionary"), dict) or not isinstance(ws, list) or not ws:
+        return "no dictionary or no witnesses"
+    for w in ws:
+        m = SESSION_DIR_RE.match(w.get("session")) if isinstance(w, dict) and isinstance(w.get("session"), str) else None
+        if not m or w.get("namespace") != "dev" or not isinstance(w.get("gz"), str) \
+                or not re.fullmatch(rf"pm_{re.escape(m.group(1))}_\d{{10}}_\d{{3}}\.jsonl\.gz", w["gz"]) \
+                or not nonneg_int(w.get("gz_bytes")) \
+                or not (isinstance(w.get("gz_sha256"), str) and HEX64.match(w["gz_sha256"])):
+            return "a witness record is malformed"
+    return None
+
+
+def absent_result(gone: list) -> tuple[str, dict]:
+    """`missing` with, per absent object, its remote path and the listing that showed it absent (the listed
+    directory and that listing's own observation time; #170 R3)."""
+    return "missing", {"absent": gone}
 
 
 def drive_read(c: dict, tr, sc: Scratch, raw: Path, out: Path, tool: str, listing: Callable) -> tuple[str, object]:
     """One `gone` chunk from Drive: (outcome, detail).  A full pm chunk: its gz and manifest, both bound to the
-    record's identity, then the full read.  A pmb chunk: its reference manifest and body and every witness (from the
-    box, the cache or Drive, each verified), then the verified rebuild.  `missing` only when a successful listing
-    lacks a needed object (r1-R3)."""
+    record's identity, then the full read.  A pmb chunk: its reference manifest, validated against the record before
+    anything depends on it, then every witness (from the box, the cache or Drive, each verified) and the body, then
+    the verified rebuild.  `missing` only when a successful listing (of the directory, or of its parent without it)
+    lacks a needed object (r1-R3, #170 R3)."""
     ns, rel = c["namespace"], f"{c['namespace']}/session_{c['session']}"
-    names = listing(rel)
+    names, ev = listing(rel)
     stem = c["gz"][:-len(".jsonl.gz")]
     if c["stream"] == "pm":
         need = [c["gz"], stem + ".manifest.json"]
-        gone = [f"{rel}/{n}" for n in need if names is None or n not in names]
+        gone = [{"path": f"{rel}/{n}", **ev} for n in need if n not in names]
         if gone:
             return absent_result(gone)
         mp = sc.get(tr, f"{rel}/{stem}.manifest.json", MANIFEST_MAX_B)
@@ -883,36 +972,35 @@ def drive_read(c: dict, tr, sc: Scratch, raw: Path, out: Path, tool: str, listin
         if ci is None or identity_diff(ci, c):
             return failure(out, c, "drive", "the Drive manifest is not the record's chunk: "
                            + (why2 or ", ".join(identity_diff(ci, c))), {"read": "gz"})
-        gz = sc.get(tr, f"{rel}/{c['gz']}", int(c["gz_bytes"]), keep=True)  # it may serve as a witness next
+        gz = sc.get(tr, f"{rel}/{c['gz']}", c["gz_bytes"], keep=True)    # it may serve as a witness next
         return index_one(ns, gz, man, out, "drive", tool)
     need = [stem + ".ref.manifest.json", stem + ".ref.gz"]
-    gone = [f"{rel}/{n}" for n in need if names is None or n not in names]
+    gone = [{"path": f"{rel}/{n}", **ev} for n in need if n not in names]
     if gone:
         return absent_result(gone)
     rmp = sc.get(tr, f"{rel}/{stem}.ref.manifest.json", MANIFEST_MAX_B)
     rm, why = read_json(rmp)
-    try:
-        ws = [(w["namespace"], w["session"], w["gz"], int(w["gz_bytes"])) for w in rm["witnesses"]]
-        body_b = int(rm["ref"]["bytes"])
-    except (TypeError, KeyError, ValueError):
-        return failure(out, c, "drive", f"the Drive reference manifest is malformed {why}", {"read": "rebuild"})
+    bad = ref_schema(rm, c) if rm is not None else why
+    if bad:
+        return failure(out, c, "drive", f"the Drive reference manifest: {bad}", {"read": "rebuild"})
     where, gone = {}, []
-    for wns, wsd, wgz, wb in ws:
+    for w in rm["witnesses"]:
+        wns, wsd, wgz = w["namespace"], w["session"], w["gz"]
         wrel = f"{wns}/{wsd}"
         local = raw / wns / wsd / wgz
         if local.is_file():
             where[(wns, wsd, wgz)] = local
         elif sc.cached(f"{wrel}/{wgz}"):
-            where[(wns, wsd, wgz)] = sc.root / "cache" / wrel / wgz
+            where[(wns, wsd, wgz)] = sc.path("cache", f"{wrel}/{wgz}")
         else:
-            wn = listing(wrel)
-            if wn is None or wgz not in wn:
-                gone.append(f"{wrel}/{wgz}")
+            wn, wev = listing(wrel)
+            if wgz not in wn:
+                gone.append({"path": f"{wrel}/{wgz}", **wev})
             else:
-                where[(wns, wsd, wgz)] = sc.get(tr, f"{wrel}/{wgz}", wb, keep=True)
+                where[(wns, wsd, wgz)] = sc.get(tr, f"{wrel}/{wgz}", w["gz_bytes"], keep=True)
     if gone:
         return absent_result(gone)
-    sc.get(tr, f"{rel}/{stem}.ref.gz", body_b)              # beside the reference manifest, as index_rebuild reads it
+    sc.get(tr, f"{rel}/{stem}.ref.gz", rm["ref"]["bytes"])   # beside the reference manifest, as index_rebuild reads it
     return index_rebuild(c, rmp, None, out, "drive", tool,
                          locate=lambda w: where[(w["namespace"], w["session"], w["gz"])])
 
@@ -951,9 +1039,18 @@ def cmd_batch(raw: Path, out: Path, aid: str, deadline: float, transport=None) -
     sc = Scratch(out, aid) if transport is not None else None
     lists: dict = {}
 
-    def listing(rel: str) -> Optional[set]:
+    def listing(rel: str) -> tuple[set, dict]:
+        """(names, evidence) of a remote directory, cached for the batch with the observation time of the listing it
+        came from, never restamped (#170 R3): a successful listing of the directory, or -- when that fails -- a
+        successful listing of its parent that does not contain it (no names).  Raises TransportError otherwise."""
         if rel not in lists:
-            lists[rel] = transport.ls(rel)
+            try:
+                lists[rel] = (transport.ls(rel), {"listed": rel, "observed_utc": utc()})
+            except TransportError:
+                parent, base = rel.rsplit("/", 1)
+                if base in transport.ls(parent, dirs=True):
+                    raise
+                lists[rel] = (set(), {"listed": parent, "observed_utc": utc(), "directory_absent": base})
         return lists[rel]
     try:
         return batch_loop(raw, out, aid, a, deadline, tool, transport, sc, listing)

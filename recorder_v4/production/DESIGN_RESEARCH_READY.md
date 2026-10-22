@@ -1168,3 +1168,34 @@ lock):
 - ledger over the real seals: 1181 sealed chunks of this boot, no discovery finding, 7.3 s wall, 25 MB;
 - run --max 8 from Drive: 5 pm read from their gz and 3 pmb rebuilt (witnesses from the cache), all `ok`, with seal
   ordinals; 269 s wall, 86 s CPU, 70 MB peak; the scratch removed.
+**#170: REVISE** (Astra, header-verified; r1-R1 not fully met: an unvalidated reference manifest could steer
+downloads outside the scratch or past its accounting; r1-R2 not fully met: contradictory duplicate seal claims
+overwrote each other silently, and seal-versus-record conflicts lacked discovery records and provenance; r1-R3 not met:
+I treated rclone exit 3 as absence, a deviation from #169, and cached listings were restamped).  The r1 build:
+- R1: ref_schema() validates a reference manifest from Drive before any dependent listing, download or cache change:
+  - the source block equals the record (namespace, session directory, gz, sizes, sha256s, raw_lines);
+  - ref: name = <stem>.ref.gz, bytes a non-negative integer, sha256;
+  - witnesses: namespace dev, a session_<id> directory, a pm_<id>_<hour>_<part>.jsonl.gz name, gz_bytes a
+    non-negative integer, gz_sha256; a dictionary is present.
+  A failure is a durable mismatch with a failure record, never missing.  Scratch.get() takes only a non-negative
+  integer size and a plain relative path that resolves inside the scratch, eviction included, and refuses before
+  any transfer.  Admission still bounds every transfer by its maximum size; rclone's --max-transfer stops a larger
+  object (exit 8, no file left: measured on the box 2026-10-22).
+- R2:
+  - cmd_ledger compares every claim of a chunk (the box's manifest and every seal entry, duplicates included)
+    before one is used.  Any difference makes the record a conflict that keeps conflicting_claims (each with its
+    source and provenance) and writes one discovery record per seal claim.
+  - A listing that differs from an existing record is a conflict too, with a discovery record (the seal's, or the
+    box manifest's).
+- R3: every non-zero rclone exit is a TransportError.  An absent directory counts only when a successful listing of
+  its parent lacks it (evidence: the listed parent, its observation time, directory_absent).  Listings are cached
+  per batch together with their own observation time; each absent object's evidence names its listing, never
+  restamped.
+Tests: 77 on the workstation (the backfill file now 38: malformed reference manifests of 8 kinds with no transfer
+after the manifest, unsafe scratch paths and sizes, contradictory duplicates in both orders, seal vs record, box vs
+seal provenance, parent-listing absence, a failing parent listing, cached evidence).  On the box: the hourly and scope
+harnesses pass.  The scope harness's S1 now finds its own scope through /proc/self/cgroup: once it had picked the
+production batch running at the time (a harness fault only; production was only read).  Real rclone: a non-existent
+directory raises TransportError; the dev parent listing returns 7 session directories (S's included); 3 more Drive
+chunks read and verified.  The #168 update shows in production: the 15:17 run wrote 70 chunks in one batch (about 45
+before).

@@ -18,7 +18,7 @@ old() { case $1 in
   chunk_mindex_hourly.sh) echo 5318121de267c0ac6440d9541be4f641b89ca422a82b8d7ea11eb16000067811;;
   esac; }
 new() { case $1 in
-  chunk_mindex.py) echo d5c9b0b024fa39c3618ed0c41c4342b5e4c6eea53e558b29079e507aa6ae625c;;
+  chunk_mindex.py) echo 7f2ffe88e0bba554e223347b44df1359ddc2ec4c0cfc345bf2076ed3b7c4f1e1;;
   chunk_mindex_hourly.sh) echo 7a55b4704209db5b19d1ecd0644a2d8af063a4e1d9d50299d1f8978d10f8b1e4;;
   esac; }
 mode() { case $1 in chunk_mindex.py) echo 644;; chunk_mindex_hourly.sh) echo 755;; esac; }
