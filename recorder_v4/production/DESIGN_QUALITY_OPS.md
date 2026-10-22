@@ -1336,9 +1336,10 @@ install.
   - The main session 1792238196_b6ad44f2 closed with every stream's accounting closing ("RAW SESSION NOT CLEAN"
     because the BIN_TRADE producer did not confirm its stop; exit 3).  The new main session is 1792650853_838b93e3.
   - Both capture paths were down at the same time, the one case the backup cannot cover.
-- Decision (operator): the updates stay automatic; the restart of the two recorder services does not.
+- Decision (operator): the updates stay automatic; needrestart's restart of the two recorder services does not.
   needrestart_rv4.conf, installed as /etc/needrestart/conf.d/rv4_recorders.conf, sets override_rc 0 for exactly
-  recorder_v4.service and recorder_v4_aux.service.
+  recorder_v4.service and recorder_v4_aux.service.  It prevents only needrestart-driven restarts: a reboot, a manual
+  restart or systemd's own Restart= handling of a failed service still restart them (#167 framing note).
   - needrestart 3.6 evals conf.d/*.conf after its main config and dies on a parse error.  It takes the first
     override_rc pattern (hash order) that matches the unit name; no default pattern matches these units, so exactly
     one decides (check_needrestart_rv4.sh reproduces both rules).
