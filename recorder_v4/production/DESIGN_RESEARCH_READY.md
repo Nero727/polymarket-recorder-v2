@@ -1105,3 +1105,33 @@ attempts, settle, heavy lock, quotas and cutoff (#166r2, #168).
 Questions (#169): Q1 integrate into the m-index (recommended) or a separate one-time job?  Q2 is the boot attribution
 by session id epoch >= btime acceptable for choosing what to index?  Q3 the new state `missing`?  Q4 anything in D1-D3
 that could admit a wrong entry or lose a chunk without a record?
+**#169: APPROVE WITH CHANGES** (Astra, header-verified).  Q1 integrate; Q2 the epoch filter is a work-selection
+heuristic, not boot attribution and not a complete candidate inventory (my "attribution" was wrong); Q3 `missing` only
+with positive, recorded absence, never a reason to delete; Q4 R1-R3.  Design r1 (what is built):
+- r1-R1 (disk and subprocesses):
+  - Scratch OUT/.scratch/<attempt>/ holds every downloaded file (bodies, manifests, partials) and the witness cache.
+    It is bounded by SCRATCH_MAX_B = 400 MB in all.
+  - A transfer is admitted only if free disk minus its maximum size (recorded bytes, or 1 MiB for a manifest of
+    unknown size) stays >= 6.5 GB, and the scratch plus it stays <= SCRATCH_MAX_B.  rclone gets --max-transfer equal
+    to that maximum.
+  - At the start of every `run` (the heavy lock already held, so no other batch lives) every leftover scratch
+    directory is removed.
+  - rclone is a child of the batch process inside the capped scope.  It inherits the heavy-lock descriptor
+    (pass_fds), so the lock is held until the last download process is gone, even if the Python parent dies.
+- r1-R2 (seal discovery and identity):
+  - Every seal file is validated: day and namespace against its name, sessions, and every chunk entry (stream,
+    hour within the day, part, gz name from session/stream/hour/part, sizes and counts as integers, sha256s,
+    ordinals).
+  - A seal or entry that fails is an open discovery record, never dropped.  So is an expected seal that is absent
+    or unreadable: every day from the boot day to yesterday, both namespaces.
+  - A seal entry is compared on every identity field (gz, gz_bytes, gz_sha256, raw_sha256, raw_lines, ordinals)
+    with the box's manifest and any existing record; a difference is a conflict, plus a discovery record.
+  - Records keep the seal's provenance: path, sha256, day, status.  An incomplete seal's valid entries are indexed
+    with that status kept; neither it nor the filtered inventory says a day is complete.
+- r1-R3 (absence): `missing` only when an rclone listing of the remote directory succeeded and did not contain the
+  needed object (the chunk's gz or manifest; for pmb the reference manifest or body, or a witness on neither the box
+  nor Drive).  The record keeps the absent objects, the remote paths, the listing time and the attempt.  Every rclone
+  error, timeout or authorization failure is an attempt failure (K_FAIL, backoff).  Moving raw days off Drive (the
+  S3 work) is a separate design: it needs independently verified S3 copies of every original, reference body,
+  manifest and cross-day witness, and fails closed on any day without full ledger coverage or with open discovery or
+  conflict records.  An m-index entry is not raw data.
