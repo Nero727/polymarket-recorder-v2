@@ -1066,3 +1066,42 @@ test_chunk_mindex_hourly.sh R1-R9 (R9: the quotas) and test_chunk_mindex_scope.s
 throughput is not shown yet (both cron times can stay contended); the 140 `gone` chunks still need the backfill.
 INSTALLED 2026-10-22 14:57 UTC (records /home/ubuntu/rv4prod_records/install_mindex_r2): the runner 5318121d, cron
 17,47; chunk_mindex.py unchanged (85210c36).  To watch: lock acquisitions per day and the pending backlog.
+
+**H1 step 4 design: the backfill from Drive (for QMS #169, design review before building; plan r5 section 4).**
+Facts (box, 2026-10-22):
+- This boot started at 1792238189 (/proc/stat btime, 10-17 11:56:29 UTC).
+- The local seals (/var/lib/rv4_seal/<ns>/<day>.json, 10-15..10-21) list, for this boot's sessions (session id epoch
+  >= btime), 933 pm (dev) and pmb (second) chunks without an m-index entry: dev 51/110/144/66/89 and second
+  51/110/144/72/96 on 10-17..10-21.  The second seal of 10-18 is `incomplete` (the recovered artefact).  Some of
+  10-21's are still on the box for the hourly job.
+- Each seal entry gives the chunk's gz, gz_bytes, gz_sha256, raw_sha256, raw_lines and ordinals.
+- Drive holds a dev chunk's gz and manifest, and a pmb chunk's source manifest and reference pair (never its full
+  gz).  A 26.8 MB chunk took 6-9 s to copy with rclone, 0.2 s CPU, 64 MB RSS.
+Proposal: no separate job.  The m-index ledger and batch take the backfill over, so it gets the same records,
+attempts, settle, heavy lock, quotas and cutoff (#166r2, #168).
+- D1 Inventory: `ledger` also reads every local seal.  Each sealed chunk of a stream it indexes (pm of dev, pmb of
+  second) in a session of this boot (session id epoch >= btime) becomes a record, if it has none, with the seal
+  entry's identity.  This attribution only chooses what to index; it never admits data (the producer's
+  session_boot rule decides admission).  A seal that does not parse is an open discovery record.  A seal entry that
+  names another gz_sha256 than an existing record is a conflict.
+- D2 A record not on the box is `gone`, as now.  The batch takes pending records first (oldest first), then `gone`
+  ones (oldest first) with Drive as the source, within the same budget:
+  - dev pm: rclone copyto the gz and the manifest into OUT/.scratch/<attempt>/, with --max-transfer bounded by the
+    recorded bytes.  Both must equal the record's identity (bytes, sha256, and the manifest's identity fields); then
+    the full read (index_one, source "drive").
+  - pmb: the reference manifest and body from Drive; every witness gz from Drive into a small witness cache (at most
+    6 dev chunks, oldest evicted; each verified against the witness record's bytes and sha256); then the verified
+    rebuild (index_rebuild, source "drive").  A dev chunk downloaded for its own entry stays in the cache as a
+    witness, since pmb chunks follow their witnesses in hour order.
+  - The scratch and the cache are removed at the end of every batch; free disk must be >= 6.5 GB before each
+    download (the worker's floor).
+- D3 Outcomes: as for box reads, plus `missing` (a new terminal state, listed in needs_attention): neither the box
+  nor Drive has the file.  An rclone failure is an attempt failure (K_FAIL, backoff).  settle also applies outcomes to
+  `gone` records (today it changes only pending ones).
+- Cost: about 15 s of wall time per pm chunk (download plus read at one core), about 20 s per pmb chunk; the 933 are
+  about 4.5 h of batch time, some 20 batches that get the lock, so 1-2 days at two tries an hour.
+- Ordering with the planned move of old raw days from Drive to S3 (operator, 2026-10-22): no day leaves Drive before
+  its chunks have entries or are `missing`; the move tool checks the ledger.
+Questions (#169): Q1 integrate into the m-index (recommended) or a separate one-time job?  Q2 is the boot attribution
+by session id epoch >= btime acceptable for choosing what to index?  Q3 the new state `missing`?  Q4 anything in D1-D3
+that could admit a wrong entry or lose a chunk without a record?
