@@ -1222,3 +1222,61 @@ when listings already conflict, the record's claim is kept but its fields are no
 differences are not added to the conflict's field list (publication is blocked anyway).  INSTALLED 2026-10-22 15:40
 UTC with install_mindex_r3.sh (records /home/ubuntu/rv4prod_records/install_mindex_r3): chunk_mindex.py 63248fc8, the
 runner 7a55b470, cron unchanged (17,47).
+
+**H1 step 5: the union producer, implementation choices (for QMS #171, a design check before building; the plan is
+r0-r5 as approved, with r5's monotonic discovery replacing r3/r4's wall rules).**  union_windows.py writes, per hour H
+of S with a segments result, one versioned record per window W and leg L (UP, DN; the asset from the segments
+result), like trades_tape_main.
+- C1 Inputs per (W, L):
+  - the segments result (m0, m1, slug, the leg's asset) and its segments file: the leg's loss brackets [onset, end)
+    of the feed PM:<slug>, from the records with loss_onset_lower, as trades_tape_main's unknown_ns uses them;
+  - coverage_dev and coverage_second of every hour touched by the context;
+  - the session_boot day files of the boot (session_boot.attribute(), the reviewed consumer rule; a conflict or an
+    EvidenceError is `invalid`);
+  - the session manifests (spans);
+  - the m-index entries and records (chunk selection);
+  - the raw chunks.
+- C2 Epoch intervals (H1 "Epoch intervals"), assembled per (session, feed, epoch) across the hours' coverage files:
+  - start = the epoch's open_m, from the hour that holds its open record, looked for back to 3 hours before m0's
+    hour;
+  - end = its term_m (first close or error), from the first hour that holds one, else last_env_m of the latest
+    covered hour that holds the epoch;
+  - every hour needed for this must exist with the session's status ok (input_incomplete or absent -> `unknown`).
+    An epoch without a found open is `unknown`, never assumed open.
+  - main gaps(L) = [m0, m1) minus S's PM:<slug> epochs, plus L's loss brackets; backup gaps = [m0, m1) minus the
+    union of the attributed backup sessions' PMB:<slug> epochs.  covered iff their intersection is empty; both lists
+    and the residue are recorded.
+- C3 Discovery and reading (r5):
+  - Candidates are every session directory of dev and second on the box and every session in any local seal.  Spans
+    come from the local session manifest: [anchor_mono_ns, the closed sink's stop monotonic, only when
+    final_sink_status is present and clean], else [anchor, +inf).  A missing manifest is `unknown` for a window whose
+    context the session could reach.
+  - A span that intersects the context must be attributed to S's boot (main: S only; backup: every such second
+    session), else `unknown`.  Two attributed backup sessions whose spans overlap inside the context are `invalid`.
+  - Chunks are selected by m-index [min_m, max_m] against the context.  A chunk of an intersecting session with no
+    entry, or a record that is not `written`, is `unknown`.  The reads are the verified reads of the m-index
+    (index_one / index_rebuild semantics: full gz, else the rebuild; a demonstrated mismatch is `invalid`).
+- C4 Context and extension:
+  - The initial context is [m0 - DELTA - X, m1 + DELTA + X] with X = 60 s.
+  - Every identity (canonical JSON) with an occurrence in [m0 - DELTA, m1 + DELTA] must have its segment closed: on
+    each side, a reset gap (> DELTA, no occurrence of X in either source) that lies inside the read context, with
+    both sources' chunk selections complete there, or the identity's first or last occurrence in U, which needs the
+    context to reach the session span's end.
+  - If one is not closed, X doubles (60, 120, 240, 480, 600 s), and chunks and sessions are re-selected.  A segment
+    still open at X = 600 s is `not_eligible` ("segment longer than 600 s").
+- C5 Seals: the producer records the inventory (session, stream, hour, part, gz_sha256 or reference manifest sha256)
+  and its digest, and `seal_pending` while a touched day's seal is absent.  The seal check (bidirectional equality,
+  boundary accounting) is the label's admission step, not the producer's.
+- C6 Runner: union_windows_hourly.sh, the m-index runner's pattern:
+  - a per-hour ledger with pending/written/not_ready/deferred_input/failed/failing, attempts and outcomes;
+  - the batch process holds the heavy lock on its own descriptor; capped scope 300 MiB, half a core, RuntimeMaxSec
+    900, the 23:58 cutoff; cron 27,57 (between the m-index's 17 and 47);
+  - versioned atomic publication union_<S>_<H>_v<k>.json with a dependency digest (segments result sha256, coverage
+    and session_boot file sha256s, the inventory digest, DELTA, the matching version); a changed digest is
+    recomputed.
+  - An hour is ready when H+1's coverage files of both namespaces exist and H's m-index records of the selected
+    chunks are written.
+Questions (#171): Q1 per (W, L) with the leg's own loss brackets, as trades_tape_main?  Q2 the epoch assembly (back to
+3 hours; no open found -> `unknown`)?  Q3 the extension schedule up to 600 s?  Q4 spans from the local session
+manifests, a missing one `unknown`?  Q5 the seal check at admission only, `seal_pending` recorded by the producer?
+Q6 the runner as described?
