@@ -1321,3 +1321,26 @@ Options:
   staggered restart of both recorders.
 Question (#172): is (C) acceptable under the stopping rule, with the monitoring and invalidation as described, or is
 (B) required before union windows are admitted?
+**#172: REVISE (B required for the open-session path)** (Astra, header-verified).
+- C cannot admit open-session windows: an unseen delayed receipt could change the matching, the receipt time or the
+  completeness before the retrospective invalidation (R1).
+- B as written is not enough either: an arbitrarily delayed flagged envelope is the same counterexample.  An
+  open-session path needs a durable receipt-completeness frontier: pending callbacks, queues, open parts, and loss
+  or lag exceptions (R2).  The two exclusion directions need different bounds (R3).
+- Framing correction: fully inventoried, closed and verified sessions need no recorder upgrade.
+Decision for the build (C3' replaces C3/C4's selection for now): the producer certifies a window only from closed,
+complete evidence.
+- Every session whose span reaches the context (S, and every second session) must be:
+  - closed with a clean final sink (final_sink_status: state closed, every stream's accounting closes with in == out,
+    no dropped, unwritten, rejected_after_close or failure, pending 0; the stop bound comes from clocks_at_stop);
+  - complete for every UTC day it covers: each day's seal of its namespace lists the session `complete`, the seal's
+    adjacency and end checks included, so its seal-listed chunks of the stream are all of its chunks;
+  - fully indexed: every such chunk's m-index record is `written` with an entry of status ok that verifies against
+    the seal identity (#171 R4).
+- Exclusion and selection then use each chunk's verified [min_m, max_m]; nothing is assumed about unseen data.
+- A window whose context reaches an open session, a session with a pending or incomplete day seal, or a chunk not
+  yet indexed is `unknown` with that reason ("session open", "seal pending", ...).  The producer recomputes it when
+  the input changes.
+- Cost: union windows of the running main session wait until its next planned restart; those of 10-17..10-22 (S1 =
+  1792238196_b6ad44f2, closed cleanly 10-22 06:34) can be produced once their backfill is indexed.  A recorder-side
+  frontier (B with R2-R3) stays a later option, not part of this build.
