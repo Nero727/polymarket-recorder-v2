@@ -363,7 +363,12 @@ class Inputs:
 
 
 class Mismatch(Exception):
-    """Demonstrated: the files do not give the sealed chunk (`invalid`)."""
+    """Demonstrated: the files do not give the sealed chunk (`invalid`).  paths: every file the failed read used (the
+    gz; or the reference manifest, its body and its witnesses), so their repair can be noticed (#173r1 R4b)."""
+
+    def __init__(self, msg: str, paths: list):
+        super().__init__(msg)
+        self.paths = paths
 
 
 class Unavailable(Exception):
@@ -397,7 +402,7 @@ class Reader:
             rm, why = CM.read_json(rmp)
             bad = CM.ref_schema(rm, c) if rm is not None else why
             if bad:
-                raise Mismatch(f"{CM.cid(c)}: the Drive reference manifest: {bad}")
+                raise Mismatch(f"{CM.cid(c)}: the Drive reference manifest: {bad}", [rmp])
             where = {}
             for w in rm["witnesses"]:
                 local = self.raw / w["namespace"] / w["session"] / w["gz"]
@@ -413,7 +418,7 @@ class Reader:
 def read_gz(gz: Path, c: dict, feed: Callable[[bytes], None]) -> None:
     n, sha = CM.sha256_file(gz)
     if n != c["gz_bytes"] or sha != c["gz_sha256"]:
-        raise Mismatch(f"{CM.cid(c)}: the gz is not the sealed chunk")
+        raise Mismatch(f"{CM.cid(c)}: the gz is not the sealed chunk", [gz])
     h, k = hashlib.sha256(), 0
     with gzip.open(gz, "rb") as fh:
         for line in fh:
@@ -421,32 +426,31 @@ def read_gz(gz: Path, c: dict, feed: Callable[[bytes], None]) -> None:
             k += 1
             feed(line)
     if h.hexdigest() != c["raw_sha256"] or k != c["raw_lines"]:
-        raise Mismatch(f"{CM.cid(c)}: the content is not the sealed chunk")
+        raise Mismatch(f"{CM.cid(c)}: the content is not the sealed chunk", [gz])
 
 
 def rebuild(rm_path: Path, c: dict, feed: Callable[[bytes], None], locate: Callable[[dict], Path]) -> None:
     try:
         rm = json.loads(rm_path.read_text(encoding="utf-8"))
     except ValueError:
-        raise Mismatch(f"{CM.cid(c)}: the reference manifest does not parse")
+        raise Mismatch(f"{CM.cid(c)}: the reference manifest does not parse", [rm_path])
     bad = CM.ref_schema(rm, c)
     if bad:
-        raise Mismatch(f"{CM.cid(c)}: the reference manifest: {bad}")
-    paths = []
-    for w in rm["witnesses"]:
-        p = locate(w)
-        if not p.is_file():
-            raise Unavailable(f"{CM.cid(c)}: witness {w['gz']} is not available")
-        n, sha = CM.sha256_file(p)
-        if n != w["gz_bytes"] or sha != w["gz_sha256"]:
-            raise Mismatch(f"{CM.cid(c)}: witness {w['gz']} differs from the reference manifest")
-        paths.append(p)
+        raise Mismatch(f"{CM.cid(c)}: the reference manifest: {bad}", [rm_path])
     body = rm_path.parent / rm["ref"]["name"]
+    paths = [locate(w) for w in rm["witnesses"]]
+    used = [rm_path, body] + paths                        # everything a mismatch below depends on (#173r1 R4b)
+    for w, q in zip(rm["witnesses"], paths):
+        if not q.is_file():
+            raise Unavailable(f"{CM.cid(c)}: witness {w['gz']} is not available")
+        n, sha = CM.sha256_file(q)
+        if n != w["gz_bytes"] or sha != w["gz_sha256"]:
+            raise Mismatch(f"{CM.cid(c)}: witness {w['gz']} differs from the reference manifest", used)
     if not body.is_file():
         raise Unavailable(f"{CM.cid(c)}: the reference body is not available")
     n, sha = CM.sha256_file(body)
     if n != rm["ref"]["bytes"] or sha != rm["ref"]["sha256"]:
-        raise Mismatch(f"{CM.cid(c)}: the reference body differs from its manifest")
+        raise Mismatch(f"{CM.cid(c)}: the reference body differs from its manifest", used)
     dec, _ = CM.pmb_ref()
     h, k = hashlib.sha256(), [0]
 
@@ -457,9 +461,9 @@ def rebuild(rm_path: Path, c: dict, feed: Callable[[bytes], None], locate: Calla
     try:
         dec.rebuild(body, rm["dictionary"], paths, on_line=on_line)
     except ValueError as e:
-        raise Mismatch(f"{CM.cid(c)}: the rebuild failed: {e}")
+        raise Mismatch(f"{CM.cid(c)}: the rebuild failed: {e}", used)
     if h.hexdigest() != c["raw_sha256"] or k[0] != c["raw_lines"]:
-        raise Mismatch(f"{CM.cid(c)}: the rebuild is not the sealed chunk")
+        raise Mismatch(f"{CM.cid(c)}: the rebuild is not the sealed chunk", used)
 
 
 class Occurrences:
@@ -582,8 +586,11 @@ class Hour:
                 via = self.reader.read(c, o.feed)
             except Mismatch as e:
                 self.reads[k] = {"error": f"mismatch: {e}", "gz_sha256": c["gz_sha256"]}
-                for q in box_paths(self.inp.raw, c):
-                    self.inp.raw_bytes(q)
+                for q in box_paths(self.inp.raw, c) + e.paths:
+                    if is_under(q, self.inp.raw):
+                        self.inp.raw_bytes(q)                 # a box file: its repair revalidates as changed
+                    else:                                     # a Drive copy: no local identity; retried on backoff
+                        self.inp.bound[f"retry:{k}"] = f"mismatch in a Drive copy: {e}"[:300]
                 raise
             except (Unavailable, CM.TransportError, CM.DiskDeferred) as e:
                 self.reads[k] = {"error": f"{type(e).__name__}: {e}", "gz_sha256": c["gz_sha256"]}
@@ -594,15 +601,8 @@ class Hour:
         return self._occ[k]
 
     def attributed_anchors(self, boot: str) -> list:
-        """Sorted anchor_mono_ns of the backup sessions attributed to S's boot (on S's clock)."""
         if self._anchors is None:
-            out = []
-            for sid in self.inp.sessions_listed("second"):
-                a, _ = self.inp.attributed(f"second/session_{sid}")
-                mf = self.inp.manifest("second", sid)
-                if a is not None and a["boot_id"] == boot and mf["span"] is not None:
-                    out.append((mf["span"][0], sid))
-            self._anchors = sorted(out)
+            self._anchors = attributed_anchors(self.inp, boot)
         return self._anchors
 
     def backups(self, lo: int, hi: int, boot: str, r: dict) -> tuple[list, list, dict]:
@@ -618,11 +618,7 @@ class Hour:
             if mf["span"] is None:
                 r["invalid" if mf["state"] == "invalid" else "unknown"].append(mf["reason"])
                 continue
-            sa, sb = mf["span"]
-            by = "stop"
-            if sb is None:                                # no final status: the next anchor of S's boot, if any
-                nxt = [(x, s2) for x, s2 in self.attributed_anchors(boot) if x > sa]
-                sb, by = (nxt[0][0], f"anchor of {nxt[0][1]}") if nxt else (None, None)
+            sa, sb, by = own_span(mf, self.attributed_anchors(boot))
             if sa > hi or (sb is not None and sb < lo):
                 aside[sid] = "after" if sa > hi else f"before ({by})"
                 continue
@@ -813,6 +809,35 @@ class Hour:
         return {"main_session": ev, "windows": wins, "reads": dict(sorted(self.reads.items()))}
 
 
+def attributed_anchors(inp: "Inputs", boot: str) -> list:
+    """Sorted (anchor_mono_ns, session) of the backup sessions attributed to S's boot (on S's clock)."""
+    out = []
+    for sid in inp.sessions_listed("second"):
+        a, _ = inp.attributed(f"second/session_{sid}")
+        mf = inp.manifest("second", sid)
+        if a is not None and a["boot_id"] == boot and mf["span"] is not None:
+            out.append((mf["span"][0], sid))
+    return sorted(out)
+
+
+def own_span(mf: dict, anchors: list) -> tuple:
+    """(anchor, bound or None, what bounds it) on the session's own clock: its stop, else the first anchor of S's boot
+    after its own (see the module text)."""
+    sa, sb = mf["span"]
+    if sb is not None:
+        return sa, sb, "stop"
+    nxt = [(x, s2) for x, s2 in anchors if x > sa]
+    return (sa, nxt[0][0], f"anchor of {nxt[0][1]}") if nxt else (sa, None, None)
+
+
+def is_under(q: Path, root: Path) -> bool:
+    try:
+        Path(q).resolve().relative_to(Path(root).resolve())
+        return True
+    except ValueError:
+        return False
+
+
 def conflicts_digest(attr: dict) -> str:
     return hashlib.sha256(json.dumps(attr["conflicts"], sort_keys=True).encode()).hexdigest()
 
@@ -901,9 +926,27 @@ def unavailable_chunk(k: str) -> dict:
     return {"namespace": ns, "session": sid, "stream": stream, "gz": f"{stream}_{sid}_{hour}_{part}.jsonl.gz"}
 
 
-def revalidate(bound: dict, inp: Inputs) -> Optional[str]:
-    """None when every bound input is still as bound (#173 R4), else the first key that differs.  The listing only
-    must not have lost a session (see Inputs.sessions_listed)."""
+def irrelevant(inp: Inputs, sid: str, boot: Optional[str], contexts: list) -> bool:
+    """A session newly in the listing provably holds nothing of S's boot in any of the result's contexts, by the
+    selection's own rules (#173r1 R4a): attributed to another boot, or its own-clock span misses every context."""
+    a, _ = inp.attributed(f"second/session_{sid}")
+    if a is not None and boot is not None and a["boot_id"] != boot:
+        return True
+    mf = inp.manifest("second", sid)
+    if boot is None or not contexts or mf["span"] is None:
+        return False
+    sa, sb, _ = own_span(mf, attributed_anchors(inp, boot))
+    return all(sa > hi or (sb is not None and sb < lo) for lo, hi in contexts)
+
+
+def revalidate(bound: dict, inp: Inputs, doc: Optional[dict] = None) -> Optional[str]:
+    """None when every bound input is still as bound (#173 R4), else the first key that differs.  A listing may have
+    gained a session only if that session is provably irrelevant to every context of doc (#173r1 R4a); it must not
+    have lost one.  retry: keys (a mismatch in a Drive copy) never count as changed: their result is retried on the
+    backoff (settled() refuses them)."""
+    doc = doc or {}
+    contexts = [L["context_ns"] for w in doc.get("windows") or [] for L in w.get("legs") or [] if L.get("context_ns")]
+    boot = (doc.get("main_session") or {}).get("boot_id")
     for k, v in bound.items():
         kind, _, rest = k.partition(":")
         if kind in ("file", "bytes"):
@@ -917,8 +960,11 @@ def revalidate(bound: dict, inp: Inputs) -> Optional[str]:
             a, _ = inp.attributed(rest)
             cur = None if a is None else {"boot_id": a["boot_id"], **a["evidence"]}
         elif kind == "listing":
-            if not set(v) <= set(inp.sessions_listed(rest)):
+            cur = set(inp.sessions_listed(rest))
+            if not set(v) <= cur or not all(irrelevant(inp, x, boot, contexts) for x in sorted(cur - set(v))):
                 return k
+            continue
+        elif kind == "retry":
             continue
         elif kind == "unavailable":
             cur = presence(inp.raw, unavailable_chunk(rest))
@@ -936,12 +982,14 @@ def decided(doc: dict) -> bool:
 
 
 def settled(p: Optional[Path], inp: Inputs) -> bool:
-    """A version of this tool, decided, whose bound inputs all revalidate: the runner skips it (#173 R4)."""
+    """A version of this tool, decided, with no Drive-copy mismatch to retry, whose bound inputs all revalidate: the
+    runner skips it (#173 R4, #173r1 R4a-b)."""
     if p is None:
         return False
     d = json.loads(p.read_text(encoding="utf-8"))
+    b = d.get("bound") or {}
     return d.get("tool_sha256") == CM.sha256_file(Path(__file__))[1] and decided(d) and \
-        revalidate(d.get("bound") or {}, inp) is None
+        not any(k.startswith("retry:") for k in b) and revalidate(b, inp, d) is None
 
 
 def results(seg: Path) -> list:
@@ -1010,8 +1058,8 @@ def cmd_run(seg: Path, out: Path, mk: Callable[[FileCache], tuple], max_n: int, 
             last = newest(out, sid, hour)
             if settled(last, mk(cache)[0]):
                 continue
-            changed = last is not None and revalidate(
-                json.loads(last.read_text(encoding="utf-8")).get("bound") or {}, mk(cache)[0]) is not None
+            prior = json.loads(last.read_text(encoding="utf-8")) if last is not None else None
+            changed = prior is not None and revalidate(prior.get("bound") or {}, mk(cache)[0], prior) is not None
         except Exception as e:  # noqa: BLE001
             changed = True
             print(f"union_windows: {p.name}: the prior output could not be checked ({type(e).__name__}: {e}); "

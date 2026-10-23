@@ -1457,3 +1457,23 @@ shows feasibility, not #172 compliance; the harness stubs systemd, so real cgrou
 Question (#173r1): Q1 Is R1's case-analysis exclusion (a span on the session's own clock that misses the context,
 attributed or not) acceptable?  With R1 read as "unknown unless attributed", the five second sessions that
 predate session_boot would make every window of every session `unknown`, permanently.
+**#173r1: REVISE** (Astra, header-verified, commit 325f71f).  R1, R2, R3, R5 closed; Q1 yes (the case analysis is
+sound; #173's attribution prerequisite was stronger than needed; it accepts the exclusion proof, not attribution).
+R4 open: (R4a) a session first seen in a later listing is not proof of a later creation -- a restored historical
+directory or a newly available seal can add an old candidate; (R4b) a failed rebuild bound only the gz and the
+reference manifest, not the reference body or the witnesses, so their repair left a stale `invalid` settled; a
+mismatch in a Drive copy has no local identity to revalidate.  My "a newly listed session was created later" was
+wrong.
+
+**H1 step 5 r2 (for QMS #173r2; answers R4a, R4b).**
+- R4a A listing that gained sessions revalidates only if every added session is provably irrelevant to every leg's
+  context in the result, by the selection's own rules: attributed to another boot, or its own-clock span (anchor to
+  stop, else to the first later anchor of S's boot) misses every context.  Anything else (no manifest, a span that
+  may reach, no context to test against) recomputes.  A lost session still recomputes.
+- R4b A Mismatch carries every file its read used: the gz; or the reference manifest, its body and every witness.
+  Each box file among them is bound by sha256 (bytes:), so its repair revalidates as changed.  A file outside the box
+  (a Drive copy in the scratch) binds retry:<chunk> instead: retry keys never count as changed, and a result with one
+  is never settled, so it is recomputed on the backoff (1 h after a changed result, then 6 h doubling, at most 7 d).
+- Tests 49 (new: a restored historical session that may reach the context, a newly available seal naming a session
+  without a manifest, a repaired reference body with the body and witness bound, a Drive-copy mismatch kept on the
+  retry path); 159 with the m-index and session_boot suites; harness U1-U7 ALL PASS on the box.

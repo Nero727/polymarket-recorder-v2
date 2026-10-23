@@ -690,3 +690,76 @@ def test_a_detected_mismatch_supersedes_a_covered_result(w):
     what, p2, doc = w.run()
     assert (what, p2.name, leg(doc)["state"]) == ("written", f"union_{w.S[1]}_{H}_v2.json", "invalid")
     assert doc["reads"][f"dev/session_{w.S[1]}/pm_{H}_001"]["error"].startswith("mismatch")
+
+
+# ------------------------------------------------------------------ #173r1 R4a: a session newly in the listing
+def test_a_restored_historical_session_that_may_reach_the_context_unsettles_a_result(w):
+    settled_once(w)
+    old = w.raw / "second" / f"session_{T0 - 50000}_cc"           # an old id, restored; its own span reaches W
+    old.mkdir()
+    (old / "session_manifest.json").write_text(json.dumps({"anchor_mono_ns": mono(-3000)}))
+    U.cmd_run(w.seg, w.out, mk_for(w), 4, INF)
+    doc = json.loads((w.out / f"session_{w.S[1]}" / versions(w)[-1]).read_text())
+    assert versions(w)[-1].endswith("_v2.json") and leg(doc)["state"] == "unknown"
+
+
+def test_a_newly_available_seal_naming_a_session_unsettles_a_result(w):
+    settled_once(w)
+    doc = json.loads((w.seals / "second" / "20261014.json").read_text())
+    doc["sessions"] = {f"{T0 - 60000}_dd": {"session": f"{T0 - 60000}_dd", "status": "complete", "chunks": []}}
+    (w.seals / "second" / "20261014.json").write_text(json.dumps(doc))
+    U.cmd_run(w.seg, w.out, mk_for(w), 4, INF)
+    d2 = json.loads((w.out / f"session_{w.S[1]}" / versions(w)[-1]).read_text())
+    assert versions(w)[-1].endswith("_v2.json") and leg(d2)["state"] == "unknown"
+    assert any("no session manifest" in r for r in leg(d2)["reasons"])
+
+
+# ------------------------------------------------------------------ #173r1 R4b: the files behind a failed rebuild
+def compacted(w, monkeypatch):
+    for i, dt in enumerate((1000, 1200)):
+        w.both(dt, f"0x{i}", lag=0.05)
+    w.build()
+    monkeypatch.setattr(P, "free_bytes", lambda p: 10 ** 13)
+    assert P.compact(str(w.raw), emit=lambda x: None)["done"] == 1
+    sd = w.raw / "second" / f"session_{w.B[1]}"
+    gz = sd / w.ss[w.B]["chunks"][0]["gz"]
+    gz.unlink()
+    Path(str(gz).replace(".jsonl.gz", ".manifest.json")).unlink()
+    return sd / gz.name.replace(".jsonl.gz", ".ref.gz")
+
+
+def test_a_repaired_reference_body_publishes_covered(w, monkeypatch):
+    body = compacted(w, monkeypatch)
+    keep = body.read_bytes()
+    body.write_bytes(keep[:-1] + bytes([keep[-1] ^ 1]))
+    U.cmd_run(w.seg, w.out, mk_for(w), 4, INF)
+    d1 = json.loads((w.out / f"session_{w.S[1]}" / versions(w)[-1]).read_text())
+    assert leg(d1)["state"] == "invalid" and d1["bound"][f"bytes:{body}"] is not None
+    wit = w.raw / "dev" / f"session_{w.S[1]}" / w.ss[w.S]["chunks"][0]["gz"]
+    assert f"bytes:{wit}" in d1["bound"]                            # the witness is bound too
+    body.write_bytes(keep)
+    U.cmd_run(w.seg, w.out, mk_for(w), 4, INF)
+    d2 = json.loads((w.out / f"session_{w.S[1]}" / versions(w)[-1]).read_text())
+    assert versions(w)[-1].endswith("_v2.json") and leg(d2)["state"] == "covered"
+
+
+def test_a_mismatch_in_a_drive_copy_is_retried_on_the_backoff_not_settled(w, monkeypatch):
+    w.both(1000, "0x1")
+    w.build()
+    sd = w.raw / "dev" / f"session_{w.S[1]}"
+    dst = w.drive / "dev" / sd.name
+    dst.mkdir(parents=True)
+    gz = sd / w.ss[w.S]["chunks"][0]["gz"]
+    (dst / gz.name).write_bytes(gzip.compress(gzip.decompress(gz.read_bytes()), mtime=1))
+    gz.unlink()
+    monkeypatch.setattr(X, "RESERVE_B", 0)
+
+    def mk(cache=None):
+        return (U.Inputs(w.raw, w.mindex, w.cov, w.boot, w.seals, today=TODAY, cache=cache),
+                U.Reader(w.raw, LocalDrive(w.drive), X.Scratch(w.out, "t1")))
+    U.cmd_run(w.seg, w.out, mk, 4, INF)
+    last = w.out / f"session_{w.S[1]}" / versions(w)[-1]
+    d1 = json.loads(last.read_text())
+    assert leg(d1)["state"] == "invalid" and f"retry:dev/session_{w.S[1]}/pm_{H}_001" in d1["bound"]
+    assert not U.settled(last, mk()[0])
+    assert attempt(w)["next_due"] > time.time() + U.ERROR_RETRY_S - 5   # read and changed: 1 h, then the backoff
