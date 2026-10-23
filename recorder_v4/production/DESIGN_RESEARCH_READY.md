@@ -1488,3 +1488,56 @@ e3be343b, and the cron line 27,57); harness test_install_union.sh A-I ALL PASS o
 cron 27,57; records /home/ubuntu/rv4prod_records/install_union; pushed 5bb7801.  First run 08:57: deferred (the
 heavy lock was held: the m-index batch of :47 runs up to 15 min while the Drive backfill keeps it busy).  Expected
 while the backfill lasts; afterwards the m-index batches are short.
+
+**Label format 4, the union reader and H2: implementation choices (for QMS #174, a design check before building; the
+plan is #165 r0 "H1 label and reader" and "H2 boundary_clock" with r1 R3-R5, as approved).**
+- L1 eligibility.py LABEL_FORMAT 4, USES + trades_tape_union; new evidence roots union (rv4_quality/union), health
+  (the chrony copies) and ntp.  Per (S, W) a record trades_tape_union = {inputs, statement, legs, boundary_clock}:
+  - inputs: segments_gate, coverage_dev of H and the dev seal of H's day exactly as trades_tape_main; union_record;
+    seal_second; chain_check_union;
+  - union_record: the newest union_<S>_<H>_v<k>.json.  Invalid when it does not parse, is not this tool's
+    (tool union_windows.py), names another S or H, or its bound segments result (file:<path>) is not the sha256 the
+    label read (stale evidence, as bin_windows); else per leg covered -> passed, not_eligible -> failed, unknown ->
+    missing, invalid -> invalid, with its reasons.  No union record: missing.  The label does not revalidate the
+    union's own bound inputs; the reader does (L5);
+  - legs: per L the union leg as recorded (state, reasons, counts, outputs_sha256, backup_sessions, context_ns).
+  - A new union version of the hour is a new relevant file, so the label is rebuilt (indexed like the segments
+    results; the stat cache as now).
+- L2 chain_check_union: pm_chain_<W>.json's outcome.union with trades_tape_main's validation (bound to W and its
+  tokens, a consistent day label); statements checked_no_certain_misses_union / checked_certain_misses_union (failed)
+  / not_checked; the scope recorded with it: the dev and second namespaces, the sampled core settlements of the
+  window's tokens over the check's receive interval, neither a completeness certificate nor proof that S and the
+  included backup sessions received every notification in W (H3).
+- L3 seal_second: for each day W touches, the second seal lists every backup session the union record included for
+  W as `complete`, and is on Drive (drive:Recorder v4 raw/second/seal) with the same md5; else failed / missing /
+  invalid as the dev seal.  (The producer already required complete seals on every day of each included session.)
+- L4 boundary_clock (H2), per boundary b in (W, W + 900):
+  - the chrony samples nearest before and after b within 60 s, from health/chrony_<D>.jsonl of b's day (and of the
+    neighbouring day when b is within 60 s of midnight); each sample bound by (file, byte offset, sha256 of the line);
+  - a sample's figure = |field 5| + field 11 / 2 + field 12 (seconds, chronyc -c tracking: system time offset, root
+    delay, root dispersion); the boundary figure is the larger of the two;
+  - `unknown` when a sample is missing or does not parse, field 14 is not Normal, or field 6 (last offset) differs
+    between the two samples by more than the figure; else `estimated` with the figure;
+  - F2: of ntp/ntp_<h>.json for b's hour and its neighbours, the run nearest b within 1 h: result.status, bound_s,
+    the assumptions, the file's sha256; none -> listed absent;
+  - absent inputs are listed; a later chrony or F2 file supersedes the label (the chrony file of D exists from about
+    00:20 on D+1).  Descriptive only: never part of any predicate; the wording of H2 is recorded with it.
+- L5 rv4_research.py use trades_tape_union:
+  - select(): as trades_tape_main, with the union record, seal_second and chain_check_union inputs and the per-leg
+    union state, precedence C3; freshness (current mode) re-hashes the union, health and ntp keys too;
+  - events(): IntegrityError unless the union record's tool_sha256 is the sha256 of the union_windows.py the reader
+    imports (its own directory); then it recomputes the leg through that module (union_windows.leg_tape: fresh Inputs
+    over the roots raw, mindex, cov, health, seals; the verified reads, rebuild included; the canonical matching), and
+    requires state, counts, outputs_sha256 and backup_sessions equal to the label's leg, else IntegrityError before
+    anything is yielded.  It yields per output, in first-receipt order: kind (pair, main_only, backup_only), m (the
+    first receipt), m_main and m_backup (None when absent), and the event (the parsed canonical JSON);
+  - an eligible item requires the leg `covered` and every other input passed; the statement as L2.
+- L6 union_windows.py: match() also returns, per output, the identity and both receipts (outputs_sha256 unchanged);
+  leg_tape() exposes them for the reader.  With it the #173r2 notes: the sessions_listed docstring states the
+  affirmative exclusion of added sessions; a witness-only repair test.  Any change of the file is a new tool_sha256,
+  so every union result is recomputed once; now that is cheap: S1's 197 chunks still await the backfill, so the
+  results computed so far are blocked before any read.
+- L7 Format 4 supersedes every label (every hour since 2026101600 is rebuilt, 12 per run, peak about 80 MiB as #161).
+Questions (#174): Q1 L1's union_record rules (the stale rule; no revalidation by the label)?  Q2 L3 scoped to W's
+touched days?  Q3 L4's parse and `unknown` rule?  Q4 L5 recomputation through the producer's own module with the
+tool_sha256 check?  Q5 L6 now?
