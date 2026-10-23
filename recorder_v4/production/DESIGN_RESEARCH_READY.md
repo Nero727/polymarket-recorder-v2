@@ -1653,3 +1653,19 @@ runner supersedes every format-3 label (12 per run).
   the union singles (an identity seen by one source within 60 s of the other's copy would show DELTA too small).
 - Known risk outside the plan: Drive has 13.2 GiB free and fills about 2026-10-26/27 (the operator's decision on
   freeing space or S3 storage is pending); without it the daily sync fails and S3 fails.
+**#176: B1-B3 APPROVE; the soak plan APPROVE WITH CHANGES** (Astra, header-verified, commit 6444602).
+- R1 sufficient verified backup capacity for the soak and its evidence finalization is a START CONDITION, recorded
+  with its remedy; never free space by deleting the only restorable copy; the daily sync and the manual restore stay.
+- R2 the exact seven-day interval with every expected hour and window enumerated independently of the outputs; at the
+  end the sessions are closed safely (the staggered restart's safeguards) or certification is explicitly deferred; the
+  final seals, index, union results and format-4 labels are awaited, unresolved hours and windows recorded, and no
+  passing report while required evidence is missing; the report and its denominators bound to the final evidence.
+- Notes: B1's recovered chunks have no recorded receive span in capture_span (descriptive); a warning-free
+  service_check is not evidence of fresh outputs; B3's claim_scope names Polymarket also for binance_trades exports
+  (to be scoped by use); S4's rev6e flag is accepted only with positive evidence that every producer stopped before
+  the sink closed and the final sink is clean; in S6 an equal identity within 60 s is a matching candidate, not proof
+  that DELTA is too small.
+**B1-B3 INSTALLED 2026-10-23 09:45 UTC** (install_b176.sh, harness A-H ALL PASS): pm_chain_check.py (d38b2bf6),
+service_check.py (b5181d1c), rv4_research.py (292772de).  Housekeeping: 201 transient scopes failed on 10-18..10-21
+reset (149 run-r*, 52 rv4-g10/rv4-seg; none later); a new service_check baseline (24 running, 81 enabled; the old one
+kept as service_baseline.20261018.json); service_check: ok=True.
