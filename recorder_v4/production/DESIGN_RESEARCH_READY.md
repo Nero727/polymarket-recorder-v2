@@ -1601,3 +1601,8 @@ tokenless, countless case is only the validation shortcut, and not_checked is ne
 **r2 (for QMS #175r2):** run() indexes only the newest union version per session and hour (by version number, so an
 unreadable newer one still counts and rebuilds without fallback).  Test: with v1 and v2 retained and a budget of one
 build, three runs reach every hour, three more rebuild nothing, an unreadable v3 rebuilds the hour as invalid.
+**#175r2: APPROVE, no required changes** (Astra, header-verified, commit b36c609; 175r1-R1 closed).  Non-blocking:
+the retained-version test puts v1/v2 in the last hour, not an early one ahead of pending hours (it still catches the
+defect).  Installer install_label4.sh (the install_labels_p3.sh pattern; four files; the label runner's AND the union
+runner's lock, since a union batch reads its own file for its tool_sha256); harness test_install_label4.sh A-H ALL
+PASS on the box.
