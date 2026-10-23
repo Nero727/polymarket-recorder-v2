@@ -815,10 +815,15 @@ def run(label_dir: Path, st: Store, now: Optional[float] = None, max_builds: int
             m = re.search(r"_(\d{10})(?:_v\d+)?\.json$", p.name)
             if m and not p.name.endswith(".g10.json"):
                 index.setdefault(m.group(1), set()).add(st.rel(p))
-    for p in st.union.glob("session_*/union_*.json"):              # a new union version is a relevant file (#174)
+    newest: dict = {}                       # the authoritative (newest) union version per session and hour only: a
+    for p in st.union.glob("session_*/union_*.json"):              # retained older one is no new evidence (#175r1)
         m = UNION_RE.match(p.name)
-        if m:
-            index.setdefault(m.group("hour"), set()).add(st.rel(p))
+        if m and p.parent.name == f"session_{m.group('sid')}":
+            key, k = (m.group("sid"), m.group("hour")), int(m.group("k"))
+            if key not in newest or k > newest[key][0]:
+                newest[key] = (k, p)
+    for (_, hour_), (_, p) in newest.items():
+        index.setdefault(hour_, set()).add(st.rel(p))
     while h <= last:
         hour = hname(h)
         h += 3600

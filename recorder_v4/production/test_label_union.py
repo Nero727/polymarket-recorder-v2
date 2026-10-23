@@ -473,3 +473,24 @@ def test_the_day_label_must_agree_with_an_unavailable_check(tmp_path, source, ki
     r = next(i for i in win["trades_tape_main"]["inputs"] if i["kind"] == "chain_check_main") if kind is None \
         else rec_of(doc, kind)
     assert r["state"] == state
+
+
+# ------------------------------------------------------------------ #175r1 R1: retained versions and the build budget
+def test_retained_union_versions_do_not_consume_the_build_budget_and_a_new_one_does(lw, monkeypatch):
+    f = lw.w.cov / f"coverage_second_{H}.json"
+    f.write_text(f.read_text().replace('"namespace"', '"note": "x", "namespace"'))
+    lw.w.run()                                                     # v2 beside v1
+    monkeypatch.setattr(E, "SINCE", U.hour_add(H, -2))
+    now = T0 + 3600 + E.DEADLINE_S + 60
+    acted = []
+    for _ in range(3):                                             # budget 1: every hour is reached
+        acted += [h for h, what in E.run(lw.labels, lw.store(), now=now, max_builds=1) if not what.startswith("def")]
+    assert acted == [U.hour_add(H, -2), U.hour_add(H, -1), H]
+    rec = rec_of(json.loads(sorted(lw.labels.glob(f"eligibility_{H}_v*.json"))[-1].read_text()), "union_record")
+    assert rec["file"].endswith("_v2.json")
+    for _ in range(3):                                             # unchanged: nothing is rebuilt, v1 retained
+        assert E.run(lw.labels, lw.store(), now=now, max_builds=1) == []
+    (lw.w.out / f"session_{lw.w.S[1]}" / f"union_{lw.w.S[1]}_{H}_v3.json").write_text("{broken")
+    assert [h for h, _ in E.run(lw.labels, lw.store(), now=now, max_builds=1)] == [H]
+    rec = rec_of(json.loads(sorted(lw.labels.glob(f"eligibility_{H}_v*.json"))[-1].read_text()), "union_record")
+    assert rec["file"].endswith("_v3.json") and rec["state"] == "invalid"     # no fallback to v2

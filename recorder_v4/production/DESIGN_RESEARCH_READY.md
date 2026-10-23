@@ -1593,3 +1593,11 @@ unknown), and a line without a readable time makes the boundary unknown; 175-R4 
 not_checked only without tokens and counts; with evidence its tokens and counts are validated as for the other
 outcomes, and verified certain misses fail it (checked_certain_misses_<source>), for main and union, the day label
 consistency kept.  Tests: label-union 48 (19 new: #175's validations); 251 with the other suites.
+**#175r1: REVISE** (Astra, header-verified, commit fcc769b).  175-R1, R3, R4 closed; 175-R2 reopened (175r1-R1): run()
+indexed every union version of an hour while the label binds only the newest, so a retained v1 always looked unseen
+and the hour was rebuilt every run, consuming the build budget.  Correction of my wording (non-blocking note): an
+INCONCLUSIVE report passes not_checked also when it carries valid tokens and counts with zero certain misses; the
+tokenless, countless case is only the validation shortcut, and not_checked is never completeness evidence.
+**r2 (for QMS #175r2):** run() indexes only the newest union version per session and hour (by version number, so an
+unreadable newer one still counts and rebuilds without fallback).  Test: with v1 and v2 retained and a budget of one
+build, three runs reach every hour, three more rebuild nothing, an unreadable v3 rebuilds the hour as invalid.
