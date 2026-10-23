@@ -346,7 +346,9 @@ def chain_record(st: Store, w: int, assets: dict, source: str = "main") -> dict:
         toks = (rep or {}).get("tokens") if isinstance(rep, dict) else None
         if not isinstance(main, dict) or rep.get("tool") != "pm_chain_check.py" or rep.get("window_ts") != w:
             rec.update(state="invalid", detail="the report is not bound to this window")
-        elif main.get("outcome") == "INCONCLUSIVE":            # format 4: the check could not run (no tokens/counts)
+        elif main.get("outcome") == "INCONCLUSIVE" and toks is None \
+                and not any(k in main for k in ("core_groups", "missing_certain_groups")):
+            # format 4: the check could not run (no tokens, no counts): not_checked (#175 R4); format 3 made it invalid
             if entry is not None and (entry.get("checked") is not True or ((entry.get("sources") or {}).get(source)
                                                                             or {}).get("outcome") != "INCONCLUSIVE"):
                 rec.update(state="invalid", detail="the day's chain coverage label contradicts the report")
@@ -358,12 +360,17 @@ def chain_record(st: Store, w: int, assets: dict, source: str = "main") -> dict:
             rec.update(state="invalid", detail="the report's tokens are not the window's")
         elif main.get("outcome") not in table or not count(main.get("missing_certain_groups")) \
                 or not count(main.get("core_groups")) \
-                or (main["outcome"] == "MISSING") != (main["missing_certain_groups"] > 0):
+                or (main["outcome"] != "INCONCLUSIVE"
+                    and (main["outcome"] == "MISSING") != (main["missing_certain_groups"] > 0)):
             rec.update(state="invalid", detail={"outcome": main.get("outcome"),
                                                 "missing_certain_groups": main.get("missing_certain_groups")})
         elif entry is not None and (entry.get("checked") is not True or
                                     ((entry.get("sources") or {}).get(source) or {}).get("outcome") != main["outcome"]):
             rec.update(state="invalid", detail="the day's chain coverage label contradicts the report")
+        elif main["outcome"] == "INCONCLUSIVE" and main["missing_certain_groups"] > 0:
+            # #175 R4: the check ran and verified certain misses, yet stays inconclusive on other buckets: never admitted
+            rec.update(state="failed", statement=f"checked_certain_misses_{source}",
+                       detail={k: main.get(k) for k in ("outcome", "core_groups", "missing_certain_groups", "reasons")})
         else:
             s, statement = table[main["outcome"]]
             rec.update(state=s, statement=statement,
@@ -517,9 +524,11 @@ def chrony_sample(line: bytes) -> tuple:
 
 
 def boundary(st: Store, b: int) -> dict:
-    """H2 for one boundary b (UTC seconds): descriptive only."""
+    """H2 for one boundary b (UTC seconds): descriptive only.  The nearest line on each side within H2_WINDOW_S is
+    chosen by its time first and only then validated, so a malformed nearest sample is `unknown`, never replaced by a
+    farther one; a line whose time cannot be read makes the boundary `unknown` (it could be the nearest; #175 R3)."""
     days = {time.strftime("%Y%m%d", time.gmtime(x)) for x in (b - H2_WINDOW_S, b, b + H2_WINDOW_S)}
-    before, after, bad = None, None, []
+    before, after, unlocatable = None, None, []
     for day in sorted(days):
         p = st.health / f"chrony_{day}.jsonl"
         data = st.snap(p)
@@ -530,37 +539,45 @@ def boundary(st: Store, b: int) -> dict:
             here, off = off, off + len(line)
             if not line.endswith(b"\n"):
                 break                                                  # a last line still being written
+            ref = {"file": st.rel(p), "offset": here, "sha256": hashlib.sha256(line).hexdigest()}
             try:
                 t = float(json.loads(line)["t"])
             except (ValueError, KeyError, TypeError):
                 t = None
-            if t is not None and math.isfinite(t) and abs(t - b) > H2_WINDOW_S:
+            if t is None or not math.isfinite(t):
+                unlocatable.append(ref)
                 continue
-            smp, why = chrony_sample(line)
-            ref = {"file": st.rel(p), "offset": here, "sha256": hashlib.sha256(line).hexdigest()}
-            if smp is None:
-                bad.append({**ref, "why": why})
+            if abs(t - b) > H2_WINDOW_S:
                 continue
-            if smp["t"] < b and (before is None or smp["t"] > before["t"]):
-                before = {**smp, **ref}
-            elif smp["t"] >= b and (after is None or smp["t"] < after["t"]):
-                after = {**smp, **ref}
-    rec = {"boundary": b, "before": before, "after": after, "rejected": bad, "figure_s": None,
+            if t < b and (before is None or t > before[0]):
+                before = (t, line, ref)
+            elif t >= b and (after is None or t < after[0]):
+                after = (t, line, ref)
+    rec = {"boundary": b, "before": None, "after": None, "unlocatable": unlocatable, "figure_s": None,
            "fields": "chronyc -c tracking: 5 system time offset, 6 last offset, 11 root delay, 12 root dispersion, "
                      "14 leap status; seconds"}
     why = []
-    if before is None or after is None:
-        why.append(f"no valid chrony sample within {H2_WINDOW_S} s on {'both sides' if before is None and after is None else ('the before side' if before is None else 'the after side')}")
-    else:
-        fig = max(before["figure_s"], after["figure_s"])
-        if before["leap_status"] != "Normal" or after["leap_status"] != "Normal":
+    for side, cand in (("before", before), ("after", after)):
+        if cand is None:
+            why.append(f"no chrony sample within {H2_WINDOW_S} s {side} the boundary")
+            continue
+        smp, bad = chrony_sample(cand[1])
+        if smp is None:
+            why.append(f"the nearest sample {side} the boundary is malformed: {bad}")
+            rec[side] = {**cand[2], "malformed": bad}
+        else:
+            rec[side] = {**smp, **cand[2]}
+    if unlocatable:
+        why.append(f"{len(unlocatable)} line(s) near the boundary's days have no readable time")
+    if not why:
+        bs, af = rec["before"], rec["after"]
+        fig = max(bs["figure_s"], af["figure_s"])
+        if bs["leap_status"] != "Normal" or af["leap_status"] != "Normal":
             why.append("leap status not Normal")
-        if abs(after["last_offset_s"] - before["last_offset_s"]) > fig:
+        if abs(af["last_offset_s"] - bs["last_offset_s"]) > fig:
             why.append("the last offset changed by more than the figure between the samples")
         if not why:
             rec["figure_s"] = fig
-    if bad and not why and (before is None or after is None):
-        why.append("a sample near the boundary is malformed")
     rec.update(state="unknown" if why else "estimated", reasons=why, f2=f2_near(st, b))
     return rec
 
@@ -742,7 +759,7 @@ def digest(gen: dict) -> dict:
 def changed(st: "Store", stats: dict) -> bool:
     """Best-effort trigger: a recorded file changed size or mtime, appeared or vanished."""
     for key, rec in stats.items():
-        if key.startswith("drive:"):
+        if key.startswith(("drive:", "drive2:")):                    # Drive listings: no root (#175 R2)
             continue
         try:
             stt = os.stat(st.path(key))

@@ -254,21 +254,29 @@ def union_inputs(roots: dict):
 
 
 def union_stale(doc: dict, roots: dict, hour: str) -> list:
-    """#174 R1: a union version of the hour the generation lacks; a union record whose dependency generation no longer
-    revalidates."""
-    out, gen = [], doc["evidence_generation"]
-    un = Path(roots["union"])
-    for p in un.glob(f"session_*/union_*_{hour}_v*.json"):
-        key = f"union:{p.relative_to(un).as_posix()}"
-        if key not in gen:
-            out.append(key)
-    files = sorted({x["file"] for w in doc["windows"] if isinstance(w.get("trades_tape_union"), dict)
-                    for x in w["trades_tape_union"].get("inputs") or []
-                    if x.get("kind") == "union_record" and x.get("sha256")})
-    for key in files:
-        why = union_dependency_problem(resolve(roots, key), roots)
+    """#174 R1, #175 R1: per session of the hour, the newest union version must be the one the label pinned (older,
+    superseded versions do not matter; a newer one, readable or not, makes the hour stale), and the pinned record's
+    dependency generation must revalidate."""
+    out, pinned = [], {}
+    for w in doc["windows"]:
+        sec = w.get("trades_tape_union")
+        if isinstance(sec, dict):
+            x = next((i for i in sec.get("inputs") or [] if i.get("kind") == "union_record"), None)
+            if x is not None:
+                pinned[w.get("session")] = x
+    for sess, x in sorted(pinned.items(), key=lambda kv: str(kv[0])):
+        newest = uw().newest(Path(roots["union"]), sess, hour)
+        if not x.get("sha256"):                                       # the label saw no union record
+            if newest is not None:
+                out.append(f"union:{newest.relative_to(Path(roots['union'])).as_posix()}")
+            continue
+        p = resolve(roots, x["file"])
+        if newest is None or newest.name != p.name:
+            out.append(f"{x['file']}#newest version {newest.name if newest else 'none'}")
+            continue
+        why = union_dependency_problem(p, roots)
         if why:
-            out.append(f"{key}#{why}")
+            out.append(f"{x['file']}#{why}")
     return out
 
 
@@ -508,7 +516,7 @@ def union_record_of(win: dict, roots: dict) -> tuple:
     p = resolve(roots, urec["file"])
     if not p.is_file() or sha256(p) != urec["sha256"]:
         raise IntegrityError("the union record is not the label's")
-    newest = uw().newest(Path(roots["union"]), win["session"], p.name.split("_")[-2])
+    newest = uw().newest(Path(roots["union"]), win["session"], p.name.split("_")[-2])   # union_<S>_<H>_v<k>
     if newest is None or newest.name != p.name:
         raise IntegrityError("a newer union version of the hour exists (the label is stale)")
     return p, json.loads(p.read_text(encoding="utf-8"))
@@ -546,8 +554,10 @@ def union_events(item: dict, win: dict, roots: dict, m0: int, m1: int) -> Iterat
     if t["leg"].get("state") != "covered" or t["outputs"] is None:
         raise IntegrityError("the recomputed union leg is not covered")
     why = union_dependency_problem(p, roots)                          # rechecked before the first output
-    if why or sha256(p) != (next(x for x in sec["inputs"] if x.get("kind") == "union_record"))["sha256"]:
-        raise IntegrityError(f"the union record or its evidence changed during the read: {why}")
+    newest = U.newest(Path(roots["union"]), win["session"], item["hour"])
+    if why or sha256(p) != (next(x for x in sec["inputs"] if x.get("kind") == "union_record"))["sha256"] \
+            or newest is None or newest.name != p.name:
+        raise IntegrityError(f"the union record, its authority or its evidence changed during the read: {why}")
     for o in t["outputs"]:
         yield {"kind": "data", "m": o["m"], "provenance": o["kind"], "m_main": o["m_main"], "m_backup": o["m_backup"],
                "identity_sha256": o["identity_sha256"], "event": o["event"]}

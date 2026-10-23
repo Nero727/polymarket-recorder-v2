@@ -339,3 +339,137 @@ def test_the_boundary_clock_is_in_no_predicate(tmp_path):
 
 def test_finite_helper():
     assert E.finite(1.0, 0.0) and not E.finite(math.nan) and not E.finite(-1.0, 0.0) and not E.finite(True)
+
+
+# ------------------------------------------------------------------ #175 R1: the authoritative newest version
+def test_a_fresh_v2_label_with_v1_retained_is_eligible_and_a_v3_makes_it_stale(lw):
+    f = lw.w.cov / f"coverage_second_{H}.json"
+    f.write_text(f.read_text().replace('"namespace"', '"note": "x", "namespace"'))
+    lw.w.run()                                                     # union v2; v1 is retained
+    lw.label()
+    assert lw.items()["UP"]["state"] == "eligible"
+    assert len(list(R.events(lw.items()["UP"], lw.roots))) == 3
+    f.write_text(f.read_text().replace('"note": "x"', '"note": "y"'))
+    lw.w.run()                                                     # v3
+    it = lw.items()["UP"]
+    assert it["state"] == "stale"
+    with pytest.raises(R.IntegrityError):
+        list(R.events(it, lw.roots, override=R.Override("test")))
+
+
+def test_a_version_published_during_the_recomputation_blocks_the_first_output(lw, monkeypatch):
+    lw.label()
+    real = U.leg_tape
+
+    def racing(*a, **k):
+        t = real(*a, **k)
+        d = lw.w.out / f"session_{lw.w.S[1]}"
+        src = d / f"union_{lw.w.S[1]}_{H}_v1.json"
+        (d / f"union_{lw.w.S[1]}_{H}_v2.json").write_bytes(src.read_bytes())
+        return t
+    monkeypatch.setattr(U, "leg_tape", racing)
+    with pytest.raises(R.IntegrityError, match="authority"):
+        next(R.events(lw.items()["UP"], lw.roots))
+
+
+def test_an_unreadable_newer_version_is_refused_without_fallback(lw):
+    lw.label()
+    (lw.w.out / f"session_{lw.w.S[1]}" / f"union_{lw.w.S[1]}_{H}_v2.json").write_text("{broken")
+    assert lw.items()["UP"]["state"] == "stale"
+
+
+# ------------------------------------------------------------------ #175 R2: drive2 metadata in the rebuild trigger
+def test_bounded_label_runs_advance_and_then_skip_with_drive2_entries(lw, monkeypatch):
+    monkeypatch.setattr(E, "SINCE", U.hour_add(H, -2))
+    now = T0 + 3600 + E.DEADLINE_S + 60
+    first = E.run(lw.labels, lw.store(), now=now, max_builds=2)
+    assert [h for h, _ in first] == [U.hour_add(H, -2), U.hour_add(H, -1), H] and first[-1][1].startswith("deferred")
+    doc = json.loads(sorted(lw.labels.glob(f"eligibility_{U.hour_add(H, -2)}_v*.json"))[-1].read_text())
+    second = E.run(lw.labels, lw.store(), now=now, max_builds=2)
+    assert [h for h, _ in second] == [H]                            # the built hours are skipped, the last is built
+    assert E.run(lw.labels, lw.store(), now=now, max_builds=2) == []
+    stats = json.loads((lw.labels / ".stats" / f"{H}.json").read_text())
+    assert any(k.startswith("drive2:") for k in stats) and not E.changed(lw.store(), stats)
+    assert doc["label_format"] == 4
+
+
+# ------------------------------------------------------------------ #175 R3: the nearest sample, then validation
+@pytest.mark.parametrize("bad", [dict(f12="nan"), dict(f11=-1e-4), dict(f12=-1e-4), dict(f11="inf")])
+def test_a_malformed_nearest_sample_is_unknown_even_with_farther_valid_ones(tmp_path, bad):
+    x = LW(tmp_path)
+    x.chrony = [csv(W - 50), csv(W - 10, **bad), csv(W + 30), csv(W + 900 - 20), csv(W + 900 + 50)]
+    x.build()
+    b0 = bc(x.label())
+    assert b0["state"] == "unknown" and "nearest sample before" in b0["reasons"][0]
+    x2 = LW(tmp_path / "after")
+    x2.chrony = [csv(W - 30), csv(W + 10, **bad), csv(W + 50), csv(W + 900 - 20), csv(W + 900 + 50)]
+    x2.build()
+    assert bc(x2.label())["state"] == "unknown"
+
+
+def test_a_line_without_a_readable_time_makes_the_boundary_unknown(tmp_path):
+    x = LW(tmp_path)
+    x.chrony = [csv(W - 50), '{"t": "soon", "chrony_tracking_csv": "x"}', csv(W + 30), csv(W + 900 - 20),
+                csv(W + 900 + 50)]
+    x.build()
+    b0 = bc(x.label())
+    assert b0["state"] == "unknown" and "no readable time" in b0["reasons"][-1]
+
+
+# ------------------------------------------------------------------ #175 R4: INCONCLUSIVE with and without evidence
+def chain_case(tmp_path, union_out, tokens=True):
+    x = LW(tmp_path)
+    if not tokens:
+        x.tokens = None
+    x.chain_outcome["union"] = union_out
+    x.build()
+    return x, x.label()
+
+
+def test_an_inconclusive_report_with_verified_certain_misses_is_never_admitted(tmp_path):
+    x, doc = chain_case(tmp_path, {"outcome": "INCONCLUSIVE", "core_groups": 10, "missing_certain_groups": 2,
+                                   "reasons": ["receipt_contradicts_settlement"]})
+    r = rec_of(doc, "chain_check_union")
+    assert (r["state"], r["statement"]) == ("failed", "checked_certain_misses_union")
+    assert x.items()["UP"]["state"] == "not_eligible"
+
+
+def test_an_inconclusive_report_with_counts_and_no_certain_miss_is_not_checked(tmp_path):
+    x, doc = chain_case(tmp_path, {"outcome": "INCONCLUSIVE", "core_groups": 10, "missing_certain_groups": 0,
+                                   "reasons": ["receipts_unresolved"]})
+    assert (rec_of(doc, "chain_check_union")["state"], tape_of(doc)["statement"]) == ("passed", "not_checked")
+
+
+@pytest.mark.parametrize("out", [{"outcome": "INCONCLUSIVE", "core_groups": -1, "missing_certain_groups": 0},
+                                 {"outcome": "INCONCLUSIVE", "core_groups": 10, "missing_certain_groups": "2"},
+                                 {"outcome": "INCONCLUSIVE", "core_groups": 10}])
+def test_an_inconclusive_report_with_malformed_counts_is_invalid(tmp_path, out):
+    _, doc = chain_case(tmp_path, out)
+    assert rec_of(doc, "chain_check_union")["state"] == "invalid"
+
+
+def test_an_inconclusive_report_with_the_wrong_tokens_is_invalid(tmp_path):
+    x = LW(tmp_path)
+    x.tokens = {"UP": "999", "DN": DN}
+    x.chain_outcome["union"] = {"outcome": "INCONCLUSIVE", "core_groups": 10, "missing_certain_groups": 0}
+    x.build()
+    assert rec_of(x.label(), "chain_check_union")["state"] == "invalid"
+
+
+@pytest.mark.parametrize("source,kind", [("main", None), ("union", "chain_check_union")])
+@pytest.mark.parametrize("label_outcome,state", [("INCONCLUSIVE", "passed"), ("NO_CERTAIN_MISS", "invalid")])
+def test_the_day_label_must_agree_with_an_unavailable_check(tmp_path, source, kind, label_outcome, state):
+    x = LW(tmp_path)
+    x.tokens = None
+    x.chain_outcome = {s: {"outcome": "INCONCLUSIVE", "reasons": ["inputs_expired"]} for s in ("main", "backup",
+                                                                                               "union")}
+    x.build()
+    srcs = {s: {"outcome": "INCONCLUSIVE"} for s in ("main", "backup", "union")}
+    srcs[source] = {"outcome": label_outcome}
+    (x.chain / f"pm_chain_coverage_{DAY}_v2.json").write_text(json.dumps(
+        {"windows": [{"window_ts": W, "checked": True, "sources": srcs}]}))
+    doc = x.label()
+    win = next(w for w in doc["windows"] if w["window_ts"] == W)
+    r = next(i for i in win["trades_tape_main"]["inputs"] if i["kind"] == "chain_check_main") if kind is None \
+        else rec_of(doc, kind)
+    assert r["state"] == state

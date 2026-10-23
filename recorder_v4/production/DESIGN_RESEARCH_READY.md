@@ -1577,3 +1577,19 @@ conditional, Q3 amended:
   installed): every union input passed and both legs covered in the 4 windows; the main chain record passed with
   not_checked; boundary figures 0.49-0.57 ms, one boundary unknown (no sample within 60 s after it); F2 consistent,
   bound 10.8 ms; 5.4 s, 62 MB.
+**#175: REVISE** (Astra, header-verified, commit 43abf95).  #174 R2 met; R1 and R3 not; and:
+- 175-R1 every unbound union version counted as new, so a fresh v2 label with v1 kept stayed stale; the last check
+  before yielding did not repeat the newest-version check.
+- 175-R2 changed() skipped drive: but not drive2: metadata (no root), so unchanged early hours were rebuilt every run
+  and consumed the 12-build budget.
+- 175-R3 a malformed nearer chrony sample was skipped in favour of a farther valid one (estimated instead of unknown).
+- 175-R4 my framing was false: pm_chain_check emits INCONCLUSIVE also after a check that ran, with tokens, counts and
+  even verified certain misses (receipts_unresolved, receipt_contradicts_settlement); only the unavailable case (no
+  tokens, no counts) may pass not_checked.
+**r1 (for QMS #175r1):** 175-R1 per session of the hour the newest union version must be the pinned one (older ones do
+not matter; a newer one, readable or not, is stale), repeated right before the first output; 175-R2 drive2: skipped
+like drive:; 175-R3 the nearest line on each side is chosen by its time, then validated (a malformed nearest sample is
+unknown), and a line without a readable time makes the boundary unknown; 175-R4 an INCONCLUSIVE report passes
+not_checked only without tokens and counts; with evidence its tokens and counts are validated as for the other
+outcomes, and verified certain misses fail it (checked_certain_misses_<source>), for main and union, the day label
+consistency kept.  Tests: label-union 48 (19 new: #175's validations); 251 with the other suites.
