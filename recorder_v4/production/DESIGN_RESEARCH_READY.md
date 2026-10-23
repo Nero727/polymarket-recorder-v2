@@ -1610,3 +1610,46 @@ PASS on the box.
 eligibility.py (8506da9d), rv4_research.py (17caaf59), rv4_summary.py (90e38291), union_windows.py (b4b10113: one new
 tool_sha256, so every union result is recomputed once); records /home/ubuntu/rv4prod_records/install_label4.  The label
 runner supersedes every format-3 label (12 per run).
+
+**Before the soak (for QMS #176: code review of B1-B3, design check of the soak plan S1-S6).**
+- B1 pm_chain_check.py (refines #123 R1, which made any recovery artefact `inputs_unavailable`): an abandoned spool
+  accounted for by its verified recovery is the recovered chunk.  Accounted means: the recovered manifest names the
+  spool and stream; the spool's bytes are the recorded original (sha256, size: no writer appended since); the
+  recovered gz verifies (size, sha256, raw sha256, lines); its content is exactly the spool's first prefix_bytes and
+  the rest holds no line end (a partial line was never a written reception).  Its receive span is the min and max t of
+  the recovered lines; it is included when that overlaps [lo, hi], else excluded; its .part and .recovered.* files
+  no longer block.  Anything else blocks as before.  Why: since 10-18 every sampled check was INCONCLUSIVE
+  (inputs_expired, "open chunk session_1792238195_ae2b052e/pmb_..._2026101814_003.jsonl.part").  On the box that
+  spool is accounted (recovered span 10-18 14:32:24-14:33:34) and a recent window's backup files resolve (6).
+  5 new tests (outside and inside the interval; a spool grown after its recovery; a recovery that is not the
+  prefix; a tail with a line end): 22 in all.
+- B2 service_check.py: the research pipeline, report only: m-index records needing attention, its last run failed,
+  the union runner's last run failed or errors, union results whose attempt record says error, and either runner's
+  last run older than 4 h.  Box housekeeping with it: reset-failed of the 201 transient run-*.scope units left failed
+  by the OOM episodes of 10-18..10-21 (none since); a new baseline with rv4-wslag.service (#157), the old one moved
+  aside (the tool's rule: a new baseline is a reviewed change).
+- B3 rv4_research.py export manifest: H3's claim text: the scope (only what Polymarket sent and our connections
+  received), the use's claim, the chain statements' meaning, the denominators' source.
+- Not changed, and why: the main recorder runs rev6e (/home/ubuntu/rv4, bc2d6058), whose feed stop timeout is 2 s; its
+  Binance-trade feed needs up to about 11 s (websocket-client 1.9.0 selects with ping_timeout 8 s, close waits up to
+  3 s), so every stop of the main reports `stop BIN_TRADE: false` and `clean: false` while the sink closes cleanly and
+  every producer has stopped before it.  Rev 7 (the aux) budgets 10 s.  Under K1 (#173 Q1) this does not affect the
+  union evidence; upgrading the main recorder is not part of this work.
+**Soak plan (QUESTION Q1).**
+- S1 Start when B1-B3 are installed; no recorder change; main S2 (rev6e, since 10-22 06:34) and the aux as running.
+- S2 Seven days.
+- S3 Daily criteria, from existing evidence: both recorders active with no unplanned restart (session_boot: the same
+  sessions apart from the planned restart); every day seal of both namespaces complete; every coverage hour ok for
+  every session; no sink loss (final sinks clean at stops; loss intervals none unexplained); m-index attention 0 and
+  every sealed chunk indexed within 24 h; union results for every hour of the closed sessions and format-4 labels for
+  every hour, none raised; the daily Drive sync and the monthly restore test pass (and one manual restore during the
+  soak); service_check without warnings beyond documented ones; disk margin >= 24 h; MemAvailable >= 300 MiB.
+- S4 Day 4: a planned, staggered restart (aux first; main once session_boot observes the new aux session and its first
+  coverage hour is ok).  Stop criteria: final sinks clean and every producer stopped before the sink closed (the
+  rev6e flag above accepted).  The restart gap is measured.  S2's windows become certifiable after its seals and index.
+- S5 A recorder or data fault (a lost hour, an unclean sink, a crash) restarts the seven days after its fix; a fault
+  of a quality tool is fixed and the soak continues when no data was lost or mislabelled.
+- S6 A soak report: the daily evidence, the union and label outputs with their denominators, and a DELTA re-probe on
+  the union singles (an identity seen by one source within 60 s of the other's copy would show DELTA too small).
+- Known risk outside the plan: Drive has 13.2 GiB free and fills about 2026-10-26/27 (the operator's decision on
+  freeing space or S3 storage is pending); without it the daily sync fails and S3 fails.

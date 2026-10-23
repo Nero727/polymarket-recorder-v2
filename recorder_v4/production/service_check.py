@@ -15,7 +15,10 @@ Every run appends one line to HEALTH/service_check.jsonl (rotated once at 5 MB) 
     check's own records, outside the 00:00-02:59 UTC delete window), and the hours until the aux disk guard (6 GB) and
     the main disk guard (1.5 GB) would trip if the nightly delete stopped (e.g. uploads failing).  Below
     MARGIN_WARN_H hours to the main guard is a warning;
-  - memory: MemAvailable and swap in use.
+  - memory: MemAvailable and swap in use;
+  - the research pipeline (2026-10-23), from its own status files under QUALITY: m-index records that need
+    attention, its last run failed, the union runner's last run failed or had results that raised, a union result
+    whose attempt record says error, and either runner's last run older than RUNNER_STALE_H (cron not running it).
 Usage: service_check.py [--baseline]        Exit 0 = no warning; 2 = warnings; 1 = error.
 """
 from __future__ import annotations
@@ -29,6 +32,8 @@ from pathlib import Path
 from typing import Callable, Optional
 
 HEALTH = Path("/home/ubuntu/rv4_quality/health")
+QUALITY = Path("/home/ubuntu/rv4_quality")
+RUNNER_STALE_H = 4.0                    # the runners run twice an hour, silent 00:00-02:59 UTC
 EXPECTED = ["recorder_v4.service", "recorder_v4_aux.service", "trades_sidecar.service", "rv4prod-watch.timer",
             "cron.service", "chrony.service", "ssh.service"]
 TRANSIENT_S = 600
@@ -100,9 +105,49 @@ def margin(history: list, t: float, free_b: int) -> dict:
     return out
 
 
+def load(p: Path):
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def utc_s(x) -> Optional[float]:
+    try:
+        return float(time.mktime(time.strptime(x, "%Y-%m-%dT%H:%M:%SZ")) - time.timezone)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def pipeline(t: float, q: Path = QUALITY) -> tuple:
+    """(fields, warnings) of the research pipeline's status files (report only)."""
+    led, mr, ur = load(q / "mindex/.status/ledger.json"), load(q / "mindex/.status/last_run.json"), \
+        load(q / "union/.status/last_run.json")
+    raised = sorted(f.stem for f in (q / "union/.attempts").glob("*.json") if (load(f) or {}).get("outcome") == "error")
+    rec = {"mindex_attention": None if not isinstance(led, dict) else len(led.get("needs_attention") or []),
+           "mindex_last_run": (mr or {}).get("outcome") if isinstance(mr, dict) else None,
+           "union_last_run": (ur or {}).get("outcome") if isinstance(ur, dict) else None,
+           "union_results_raised": raised[:20], "union_results_raised_n": len(raised)}
+    warns = []
+    if rec["mindex_attention"]:
+        warns.append(f"m-index: {rec['mindex_attention']} record(s) need attention")
+    for name, r in (("m-index", mr), ("union", ur)):
+        if not isinstance(r, dict):
+            warns.append(f"{name}: no last-run status")
+            continue
+        if r.get("outcome") in ("failed", "errors"):
+            warns.append(f"{name}: last run {r.get('outcome')}: {str(r.get('detail'))[:120]}")
+        at = utc_s(r.get("at_utc"))
+        if at is not None and (t - at) / 3600 > RUNNER_STALE_H:
+            warns.append(f"{name}: last run {round((t - at) / 3600, 1)} h ago")
+    if raised:
+        warns.append(f"union: {len(raised)} result(s) raised (attempt records)")
+    return rec, warns
+
+
 def check(run: Callable = subprocess.run, now: Callable = time.time, health: Path = HEALTH,
           free: Callable = lambda: os.statvfs("/").f_bavail * os.statvfs("/").f_frsize,
-          btime: Callable = boot_time, mem: Callable = meminfo) -> tuple:
+          btime: Callable = boot_time, mem: Callable = meminfo, quality: Path = QUALITY) -> tuple:
     t = now()
     base = json.loads((health / "service_baseline.json").read_text())
     s = state(run)
@@ -126,6 +171,9 @@ def check(run: Callable = subprocess.run, now: Callable = time.time, health: Pat
     if rec["hours_to_main_guard"] is not None and rec["hours_to_main_guard"] < MARGIN_WARN_H:
         warns.append(f"local margin {rec['hours_to_main_guard']} h to the main disk guard if the nightly delete "
                      f"stopped (< {MARGIN_WARN_H} h)")
+    prec, pwarns = pipeline(t, quality)
+    rec.update(prec)
+    warns += pwarns
     rec["warnings"] = warns
     health.mkdir(parents=True, exist_ok=True)
     if log.exists() and log.stat().st_size > LOG_MAX_B:

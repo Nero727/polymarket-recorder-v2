@@ -107,6 +107,28 @@ IRRELEVANT_ROOTS = {"book_m": ("chain", "bw") + UNION_ROOTS, "trades_tape_main":
                     "binance_trades": ("chain",) + UNION_ROOTS, "trades_tape_union": ("bw",)}
 UNION_LEG = {"covered": "eligible", "not_eligible": "not_eligible", "unknown": "unknown", "invalid": "invalid"}
 COORDINATES = "(m, source 0 main / 1 backup, session, hour, part, line, event index)"
+CLAIM_SCOPE = ("only messages Polymarket sent and our connections received can be recorded; venue-side "
+               "non-publication is outside every claim (H3)")
+CLAIMS = {                                                            # H3, per use
+    "book_m": "every book and price_change message of L's asset that the main connection received inside each "
+              "admitted segment, once, in received order, each block from an anchoring snapshot; book state never "
+              "crosses a gap; the hour was cross-checked against REST snapshots (G10 floors met); detected losses end "
+              "segments.  Not claimed: losses undetected between G10 samples; the book outside admitted segments",
+    "trades_tape_main": "the multiset of last_trade_price notifications of L's asset that the main connection "
+                        "received in [m0, m1), with an epoch open throughout and no detected loss; notifications, "
+                        "not uniquely identified trades",
+    "trades_tape_union": "H1's observed-notification multiset under the canonical matching: the main connection and "
+                         "the backup sessions of S's boot, covered where the main and the backup gaps never meet; an "
+                         "open backup epoch is availability, not proof of loss-free delivery; notifications, not "
+                         "uniquely identified trades",
+    "binance_trades": "no trade id between the received predecessor and successor is missing from S's capture; the "
+                      "tape is exactly the ids S received in [m0, m1); not trade-time completeness, no delay bound"}
+CHAIN_SEMANTICS = ("checked_no_certain_misses_main / _union mean only that the chain check of the window found no "
+                   "certain miss among the sampled core settlements of the window's tokens over its receive interval "
+                   "[W - 120 s, W + 2700 s], for the namespace(s) named; never proof that the sessions received every "
+                   "notification within W.  not_checked: no window-level statement")
+DENOMINATORS = ("the E1 daily summary (labels/summary_<D>.json), a one-time current-mode observation; eligibility is "
+                "never complete-window coverage across sessions and legs")
 
 
 class NotEligible(Exception):
@@ -694,6 +716,10 @@ def export(dest_dir, items: list, roots: dict, override: Optional[Override] = No
     manifest = {"tool": "rv4_research.py", "tool_sha256": sha256(Path(__file__)), "rule_version": RULE,
                 "use": items[0]["use"] if items else None, "time_domain": "D_m (session CLOCK_MONOTONIC ns)",
                 "status": "nonconforming" if override else "conforming",
+                "claim_scope": CLAIM_SCOPE, "claim": CLAIMS.get(items[0]["use"]) if items else None,
+                "chain_statement_semantics": CHAIN_SEMANTICS if items and items[0]["use"] in (
+                    "trades_tape_main", "trades_tape_union") else None,
+                "denominators": DENOMINATORS,
                 "override": override.reason if override else None,
                 "read_mode": sorted({it.get("mode") for it in items}),
                 "pinned_generations": {it["hour"]: it["label_sha256"] for it in items if it.get("label_sha256")},

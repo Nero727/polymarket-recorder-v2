@@ -228,16 +228,67 @@ def sessions(ns_dir: Path) -> list:
     return [ns_dir / n for n in sorted(os.listdir(ns_dir)) if n.startswith("session_") and (ns_dir / n).is_dir()]
 
 
+def recovered_spool(sd: Path, n: str, stream: str) -> Optional[tuple]:
+    """(the recovered gz, its receive span) when the abandoned spool sd/n is accounted for by its recovery (raw_capture
+    R7: a later writer, holding the namespace lock, copied the spool's complete-line prefix into
+    <stem>.recovered.jsonl.gz with its manifest): the recovered manifest names this spool and stream; the spool's
+    current bytes are the recorded original (sha256 and size: no writer has appended since, so none is alive); the
+    recovered gz is the manifest's (size, sha256) and decompresses to the manifest's raw sha256 and line count; that
+    content is exactly the spool's first prefix_bytes, and the rest of the spool (truncated_tail_bytes) holds no line
+    end (a partial line was never a written reception).  The span is the min and max receive time t over the recovered
+    lines.  None when any of this fails: the spool then still blocks (NotReady)."""
+    stem = n[:-len(".jsonl.part")]
+    try:
+        m = json.loads((sd / f"{stem}.recovered.manifest.json").read_text(encoding="utf-8"))
+        rec = m["recovery"]
+        if m.get("stream") != stream or rec.get("part") != f"{sd.name}/{n}":
+            return None
+        spool = (sd / n).read_bytes()
+        if len(spool) != rec["original_bytes"] or hashlib.sha256(spool).hexdigest() != rec["original_sha256"]:
+            return None
+        gz = sd / str(m["gz"])
+        data = gz.read_bytes()
+        if not gz.name == f"{stem}.recovered.jsonl.gz" or len(data) != m["gz_bytes"] \
+                or hashlib.sha256(data).hexdigest() != m["gz_sha256"]:
+            return None
+        raw = gzip.decompress(data)
+        k = int(rec["prefix_bytes"])
+        if hashlib.sha256(raw).hexdigest() != m["raw_sha256"] or raw.count(b"\n") != m["raw_lines"] \
+                or raw != spool[:k] or k + int(rec["truncated_tail_bytes"]) != len(spool) or b"\n" in spool[k:] \
+                or (raw and not raw.endswith(b"\n")):
+            return None
+        ts = [float(json.loads(ln)["t"]) for ln in raw.splitlines()]
+    except (OSError, ValueError, KeyError, TypeError, EOFError):
+        return None
+    if not ts or not all(math.isfinite(t) for t in ts):
+        return None
+    return gz, (min(ts), max(ts))
+
+
 def capture_files(ns_dir: Path, stream: str, lo: float, hi: float) -> list:
     """Final chunks of a stream overlapping [lo, hi]; NotReady while an open .part may hold receptions <= hi.
     Fail closed (QMS #123 R1): a manifest that cannot be read, a chunk without its manifest, or a failure/recovery
-    artefact of the stream makes the inputs unavailable (LookupError), because its receptions cannot be excluded."""
+    artefact of the stream makes the inputs unavailable (LookupError), because its receptions cannot be excluded.
+    Except (2026-10-23): an abandoned spool accounted for by its verified recovery (recovered_spool) is the recovered
+    chunk -- included when its receive span overlaps [lo, hi], else excluded -- and its recovery artefacts are part
+    of it, not unaccounted receptions."""
     out = []
     for sd in sessions(ns_dir):
         names = sorted(os.listdir(sd))
         mans = {n[:-len(".manifest.json")] for n in names if n.endswith(".manifest.json")}
+        accounted = {}
+        for n in names:
+            if n.startswith(stream + "_") and n.endswith(".jsonl.part") and ".recovered." not in n:
+                r = recovered_spool(sd, n, stream)
+                if r is not None:
+                    accounted[n[:-len(".jsonl.part")]] = r
+        for stem, (gz, span) in sorted(accounted.items()):
+            if span[0] <= hi and span[1] >= lo:
+                out.append(gz)
         for n in names:
             if not n.startswith(stream + "_"):
+                continue
+            if any(n == f"{s}.jsonl.part" or n.startswith(f"{s}.recovered.") for s in accounted):
                 continue
             if ".failed." in n or ".recovered." in n:
                 raise LookupError(f"inputs_unavailable: failure or recovery artefact {sd.name}/{n}")

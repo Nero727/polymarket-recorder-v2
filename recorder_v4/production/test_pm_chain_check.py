@@ -312,3 +312,84 @@ def test_capture_span_marks_a_capture_that_starts_late_or_pauses(tmp_path):
     gap = C.capture_span([ch(4, 900.0, 1500.0), ch(5, 1540.0, 4000.0)], 1000.0, 3000.0)
     assert gap["partial"] is True and gap["gaps"] == [[1500.0, 1540.0]]
     assert C.capture_span([], 1000.0, 3000.0)["partial"] is True
+
+
+# ------------------------------------------------------------------ an abandoned spool accounted for by its recovery
+def abandoned(root, rows, *, tail=b'{"v":"raw1","t":', sess="P", stem_hour="2026101515", ns="second",
+              stream="pmb"):
+    """An abandoned spool of session P (rows complete lines, then a partial line) and its recovery as raw_capture R7
+    writes it: <stem>.recovered.jsonl.gz (the complete-line prefix) and <stem>.recovered.manifest.json."""
+    import hashlib
+    sd = root / ns / f"session_{sess}"
+    sd.mkdir(parents=True, exist_ok=True)
+    lines = b"".join((json.dumps({"v": "raw1", "s": sess, "st": stream, "f": "PMB:x", "e": 1, "o": k, "t": t, "m": k,
+                                  "k": "msg", "pt": "text", "n": 1, "p": json.dumps(p)},
+                                 separators=(",", ":")) + "\n").encode() for k, (t, p) in enumerate(rows))
+    stem = f"{stream}_{sess}_{stem_hour}_003"
+    spool = lines + tail
+    (sd / f"{stem}.jsonl.part").write_bytes(spool)
+    gz = gzip.compress(lines)
+    (sd / f"{stem}.recovered.jsonl.gz").write_bytes(gz)
+    man = {"gz": f"{stem}.recovered.jsonl.gz", "gz_bytes": len(gz), "gz_sha256": hashlib.sha256(gz).hexdigest(),
+           "namespace": ns, "raw_bytes": len(lines), "raw_lines": lines.count(b"\n"),
+           "raw_sha256": hashlib.sha256(lines).hexdigest(), "recovered_by_session": "Q", "session": sess,
+           "status": "incomplete_tail", "stream": stream,
+           "recovery": {"original_bytes": len(spool), "original_kept": True,
+                        "original_sha256": hashlib.sha256(spool).hexdigest(), "part": f"session_{sess}/{stem}.jsonl.part",
+                        "prefix_bytes": len(lines), "truncated_tail_bytes": len(tail)}}
+    (sd / f"{stem}.recovered.manifest.json").write_text(json.dumps(man))
+    return sd, stem
+
+
+def test_an_accounted_abandoned_spool_outside_the_interval_no_longer_blocks(tmp_path):
+    logs = setup(tmp_path)
+    abandoned(tmp_path / "raw", [(WTS - 90000, {"x": 1}), (WTS - 86400, ltp("0xa", UP))])   # a day earlier
+    r = check(tmp_path, FakeChain(logs))
+    assert r["outcome"]["backup"]["outcome"] == "NO_CERTAIN_MISS" and r["outcome"]["union"]["outcome"] == \
+        "NO_CERTAIN_MISS"
+
+
+def test_an_accounted_abandoned_spool_inside_the_interval_is_read(tmp_path):
+    logs = setup(tmp_path, notified_backup=("0xa",))
+    abandoned(tmp_path / "raw", [(WTS + 301, ltp("0xb", UP))])        # 0xb only in the recovered copy
+    r = check(tmp_path, FakeChain(logs))
+    assert r["outcome"]["backup"]["outcome"] == "NO_CERTAIN_MISS"
+
+
+def test_a_spool_that_changed_after_its_recovery_still_blocks(tmp_path):
+    logs = setup(tmp_path)
+    sd, stem = abandoned(tmp_path / "raw", [(WTS - 90000, {"x": 1})])
+    with open(sd / f"{stem}.jsonl.part", "ab") as fh:
+        fh.write(b"more")
+    try:
+        check(tmp_path, FakeChain(logs))
+        raise AssertionError("a spool that grew after its recovery was accepted")
+    except C.NotReady as e:
+        assert "open chunk" in str(e)
+
+
+def test_a_recovery_that_is_not_the_spools_prefix_still_blocks(tmp_path):
+    logs = setup(tmp_path)
+    sd, stem = abandoned(tmp_path / "raw", [(WTS - 90000, {"x": 1}), (WTS - 89000, {"x": 2})])
+    import hashlib
+    man = json.loads((sd / f"{stem}.recovered.manifest.json").read_text())
+    other = gzip.compress(b'{"t": 1}\n')
+    (sd / f"{stem}.recovered.jsonl.gz").write_bytes(other)
+    man.update(gz_bytes=len(other), gz_sha256=hashlib.sha256(other).hexdigest(), raw_lines=1,
+               raw_sha256=hashlib.sha256(b'{"t": 1}\n').hexdigest())
+    (sd / f"{stem}.recovered.manifest.json").write_text(json.dumps(man))
+    try:
+        check(tmp_path, FakeChain(logs))
+        raise AssertionError("a recovery that is not the spool's prefix was accepted")
+    except C.NotReady:
+        pass
+
+
+def test_a_tail_with_a_line_end_is_not_a_partial_line(tmp_path):
+    logs = setup(tmp_path)
+    abandoned(tmp_path / "raw", [(WTS - 90000, {"x": 1})], tail=b'{"t": 2}\n{"v"')
+    try:
+        check(tmp_path, FakeChain(logs))
+        raise AssertionError("a tail holding a complete line was accepted")
+    except C.NotReady:
+        pass
