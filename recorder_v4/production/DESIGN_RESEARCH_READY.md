@@ -1280,3 +1280,44 @@ Questions (#171): Q1 per (W, L) with the leg's own loss brackets, as trades_tape
 3 hours; no open found -> `unknown`)?  Q3 the extension schedule up to 600 s?  Q4 spans from the local session
 manifests, a missing one `unknown`?  Q5 the seal check at admission only, `seal_pending` recorded by the producer?
 Q6 the runner as described?
+**#171: APPROVE WITH CHANGES** (Astra, header-verified).  Q1, Q2, Q4, Q5 approved; Q3 and Q6 with changes:
+- R1: closure needs the first/last occurrence in all of U with complete verified evidence; a span endpoint, an open
+  session's tail or inter-session absence never closes a segment.
+- R2: measure a segment's actual receipt span; reaching X = 600 s is not a demonstrated overlong segment, and
+  missing evidence stays `unknown`.
+- R3: bind and freshness-check every input consulted: the loss file, session manifests, index entries and record
+  states, discovery and input-presence sets.
+- R4: an index entry is used only with status ok and verified against its source identity; a written record can
+  carry an invalid entry; validate the whole extended context.
+
+**Open design question found while building (for QMS #172): chunks the producer has not seen.**  Selection by the
+m-index excludes a chunk only by its own verified [min_m, max_m].  An open main session S keeps writing chunks, and at
+any run some of its latest chunks are not indexed yet, and its open .part file is no chunk at all.  The recorder
+gives no recorded bound between an envelope's m and its write position:
+- put() stamps m just before taking the ordinal, but a receive callback passes its own m (recv_mono_ns, stamped at
+  frame receipt in the websocket thread; recorder_v4_proposed.py lines 552, 564, 388);
+- the sink's max_queue_age_s measures dequeue minus enqueue time, not age relative to m (raw_capture.py lines 237,
+  444).
+Taken strictly, any later or unindexed chunk could hold an occurrence inside a closed context, so no window of an
+open session could close (R1).  The data (box, 2026-10-23): over 1,004 consecutive-chunk boundaries of 12 sessions
+(2 dev, 10 second; all `ok` m-index entries), no chunk's min_m lies below the running maximum m of the chunks before
+it.  The smallest margin is +0.026 to +0.082 ms per session, so every chunk begins after its predecessor ended.
+Options:
+- (C) Chunk-order monotonicity as checked, versioned evidence: M1 every chunk entry's min_m >= the running max_m of
+  its session's earlier chunks - L, with L = 1 s.
+  - The m-index checks M1 for every chunk as it indexes it, and records the margin.
+  - The producer excludes a session's later chunks (indexed or not, the open .part included) once an indexed chunk
+    has max_m - L > ctx_hi, and its earlier chunks once an indexed chunk has min_m + L < ctx_lo.  Only the session's
+    chunks between those two are read, all of them indexed and verified.
+  - The record binds the M1 evidence (the margins of the chunks used) and states the assumption for the chunks not
+    yet indexed.
+  - A violation found later (a chunk with min_m < the running max - L) marks every record whose context the chunk
+    reaches stale and invalid, and the label and reader refuse them; the producer recomputes.
+  - This is detected continuously, not fail-safe: a study could read a window before a violating chunk is indexed
+    (the index lags hours).
+- (B) A recorder-side bound (rev 8): the sink records each chunk's enqueue monotonic range, and flags (in the
+  manifest, with ordinals) every envelope whose m is more than MAX_LAG before its enqueue time.  Non-flagged
+  envelopes then provably satisfy m >= enqueue - MAX_LAG.  This needs a reviewed recorder upgrade and a planned,
+  staggered restart of both recorders.
+Question (#172): is (C) acceptable under the stopping rule, with the monitoring and invalidation as described, or is
+(B) required before union windows are admitted?
