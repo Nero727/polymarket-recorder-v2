@@ -1541,3 +1541,14 @@ plan is #165 r0 "H1 label and reader" and "H2 boundary_clock" with r1 R3-R5, as 
 Questions (#174): Q1 L1's union_record rules (the stale rule; no revalidation by the label)?  Q2 L3 scoped to W's
 touched days?  Q3 L4's parse and `unknown` rule?  Q4 L5 recomputation through the producer's own module with the
 tool_sha256 check?  Q5 L6 now?
+**#174: APPROVE WITH CHANGES** (Astra, header-verified; design approval only, not implementation).  Q2, Q4, Q5 yes; Q1
+conditional, Q3 amended:
+- R1 the reader revalidates the union record's whole dependency generation (coverage, seals, m-index states, boot
+  evidence and conflicts, added inventory candidates under the approved exclusion rules), not only the union file's
+  hash or the outputs; a newer union version is detected with no fallback; the evaluated generation is bound in the
+  label and the export and rechecked before yielding; a historical read reproduces the pinned evidence or refuses.
+- R2 leg_tape keeps every gate of Hour.produce (main-session completeness, boot conflicts, the validated mapping) and
+  the exact binding S, H, W, m0, m1, slug/feed, asset/leg, the segments result's sha256, the matching version, DELTA
+  and the coordinate order, compared with the pinned record before any output.
+- R3 H2: finite values only, no negative delay or dispersion, abs(last offset after - before) > figure, malformed
+  evidence `unknown` with reasons; F2 status and bound checked for consistency; H2 never in a predicate.
