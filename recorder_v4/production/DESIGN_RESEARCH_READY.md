@@ -1606,3 +1606,7 @@ the retained-version test puts v1/v2 in the last hour, not an early one ahead of
 defect).  Installer install_label4.sh (the install_labels_p3.sh pattern; four files; the label runner's AND the union
 runner's lock, since a union batch reads its own file for its tool_sha256); harness test_install_label4.sh A-H ALL
 PASS on the box.
+**Label format 4 INSTALLED 2026-10-23 09:29 UTC** (#174 -> #175 -> #175r1 -> #175r2 APPROVE; b36c609's files):
+eligibility.py (8506da9d), rv4_research.py (17caaf59), rv4_summary.py (90e38291), union_windows.py (b4b10113: one new
+tool_sha256, so every union result is recomputed once); records /home/ubuntu/rv4prod_records/install_label4.  The label
+runner supersedes every format-3 label (12 per run).
