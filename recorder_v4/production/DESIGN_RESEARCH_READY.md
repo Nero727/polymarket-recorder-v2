@@ -1477,3 +1477,9 @@ wrong.
 - Tests 49 (new: a restored historical session that may reach the context, a newly available seal naming a session
   without a manifest, a repaired reference body with the body and witness bound, a Drive-copy mismatch kept on the
   retry path); 159 with the m-index and session_boot suites; harness U1-U7 ALL PASS on the box.
+**#173r2: APPROVE, no required changes** (Astra, header-verified, commit 4958d25; R4a and R4b closed).  Non-blocking
+notes, for the next reviewed change: the sessions_listed docstring still states the rejected creation-time argument;
+a dedicated witness-only repair test.  Framing: the harness stubs systemd (wrapper behaviour, not cgroup enforcement);
+the remote retry is a capped backoff, not a completion guarantee.  Installer: install_union.sh (the install_mindex.sh
+pattern; adds the session_boot.py link to the installed reviewed copy at /usr/local/lib/rv4prod, pinned
+e3be343b, and the cron line 27,57); harness test_install_union.sh A-I ALL PASS on the box.
