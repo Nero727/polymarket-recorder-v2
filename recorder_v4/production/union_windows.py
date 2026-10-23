@@ -17,13 +17,18 @@ the day of its end check, the end check's final_ordinal equal to the final sink'
 seal-listed chunk of its stream (pm of dev, pmb of second) has a `written` m-index record whose entry is ok and is the
 sealed chunk (#171 R4).  Chunks are selected by their verified [min_m, max_m].  Every read is verified against the
 seal's identity: the full gz on the box, else (pmb) the reference pair on the box rebuilt, else the same from Drive.
-Sessions: main = S only; backup = every second session whose span reaches the context: first by wall time (a session
-of another boot has another monotonic clock), then by its monotonic span; included when session_boot attributes it to
-S's boot, excluded when it attributes it to another boot; unattributed is `unknown`, a session_boot conflict `invalid`,
-two included backup sessions whose spans overlap `invalid`.  A session without a final status that has a later session
-in its namespace ended before that one began (raw_capture's exclusive namespace writer lock, held for the writer's
-lifetime; the later session records the recovery of its spools): its data lies before the later session's id time
-plus SUCCESSOR_MARGIN_S (the id is taken just before the lock); without a later session it is open.
+Sessions (#173 r1: no wall time anywhere): main = S only; backup = every listed second session P, in this order:
+  - attributed by session_boot to another boot: excluded;
+  - its span on its OWN monotonic clock: from its anchor_mono_ns (taken in run() after the constructor took the
+    namespace lock and before any feed starts, so before every pmb envelope's receipt m) to its stop (the earliest
+    clocks_at_stop reading, taken after the sink closed), else, without a final status, to the first anchor_mono_ns
+    after its own of a backup session attributed to S's boot (raw_capture's NamespaceLock gives the writers of one
+    namespace in one boot disjoint lifetimes, so a writer of S's boot that started before that session had ended
+    before it took the lock, which precedes its anchor), else unbounded;
+  - a span wholly before or after the context is set aside, attributed or not: if P is of S's boot its readings are
+    on S's clock and it holds nothing in the context; if it is not, it is no part of S's boot's union either way;
+  - otherwise P reaches the context: attributed to S's boot it must be complete (above) and is included;
+    unattributed it is `unknown`.  A session_boot conflict is `invalid`, as are included spans that overlap.
 Closure (#171 R1, R2): a relevant segment (one with an occurrence in [m0 - DELTA, m1 + DELTA]) needs, before its first
 and after its last occurrence, DELTA of verified absence inside the read context for BOTH sources: inside S's span and
 inside ONE included backup session's span (absence between sessions is unknown).  The context [m0 - DELTA - X,
@@ -35,8 +40,10 @@ it; a missing hour file, a session hour that is not `ok`, an epoch without its o
 invalid.  covered iff main gaps and backup gaps do not intersect.
 States, C3 precedence: invalid > unknown > not_eligible > covered, each with its reasons.
 Output: OUT/session_<S>/union_<S>_<H>_v<k>.json (temporary file, fsync, hard link) binding every input it consulted
-(#171 R3): files by sha256, m-index records by their state, session_boot by the evidence line of each session used;
-a new version only when that dependency digest (the tool included) changes.
+(#171 R3): files by sha256, m-index records by their state, session_boot by the evidence line of each session used,
+the session listing, and the box presence behind every read that failed.  A new version when the dependency digest
+(the tool included) or the result digest (the states, reasons, counts and read outcomes; #173 R5) changes.  The
+runner skips a result only after revalidating every bound input against the current files (#173 R4).
 Usage: union_windows.py one HOUR_RESULT OUT --raw RAW --mindex MINDEX --cov COV --boot BOOT --seals SEALS
                         [--drive REMOTE] [--lock HEAVY_LOCK]
        union_windows.py run SEGMENTS_DIR OUT ... [--max N] [--deadline EPOCH]   (the runner: oldest due first)
@@ -68,8 +75,6 @@ MATCHING = "h1-canonical-greedy-v1"
 X_STEPS_NS = tuple(s * 10 ** 9 for s in (60, 120, 240, 480, 640))   # at 640 s an open chain proves a span > 600 s
 SEG_MAX_NS = 600 * 10 ** 9
 LOOKBACK_H = 3
-WALL_SLACK_S = 1800                     # wall-time pre-filter margin around the largest context
-SUCCESSOR_MARGIN_S = 300                # a session's id time to its namespace lock (seconds in practice)
 CACHE_FILES = 64                        # parsed files kept across the results of one run
 PRECEDENCE = ("invalid", "unknown", "not_eligible")
 STREAMS = CM.STREAMS
@@ -133,45 +138,57 @@ def unclean(final) -> Optional[str]:
 
 
 class FileCache:
-    """Parsed files shared by the results of one run (the most recent CACHE_FILES), each keyed by its (size,
-    mtime_ns) so a file that changes during the run is read again; binding stays per result (Inputs)."""
+    """Files shared by the results of one run (the most recent CACHE_FILES), each keyed by its (size, mtime_ns) so a
+    file that changes during the run is read again: its sha256, its JSON or the parse error.  Binding stays per result
+    (Inputs)."""
 
     def __init__(self) -> None:
         self.files: OrderedDict = OrderedDict()
         self.attr: Optional[tuple] = None
 
-    def get(self, p: Path) -> tuple[Optional[str], object]:
-        """(sha256, parsed) or (None, None) when absent; a file that does not parse raises ValueError."""
+    def entry(self, p: Path, parse: bool = True) -> Optional[tuple]:
+        """(sha256, parsed or None, parse error or None), or None when absent."""
         try:
             st = p.stat()
         except FileNotFoundError:
-            return None, None
+            return None
         sig = (st.st_size, st.st_mtime_ns)
         hit = self.files.get(str(p))
-        if hit is None or hit[0] != sig:
+        if hit is None or hit[0] != sig or (parse and hit[2] is None and hit[3] is None):
             b = p.read_bytes()
-            try:
-                hit = (sig, hashlib.sha256(b).hexdigest(), json.loads(b), None)
-            except ValueError as e:
-                hit = (sig, hashlib.sha256(b).hexdigest(), None, e)
+            doc, err = None, None
+            if parse:
+                try:
+                    doc = json.loads(b)
+                except ValueError as e:
+                    err = e
+            hit = (sig, hashlib.sha256(b).hexdigest(), doc, err)
             self.files[str(p)] = hit
             while len(self.files) > CACHE_FILES:
                 self.files.popitem(last=False)
         self.files.move_to_end(str(p))
-        if hit[3] is not None:
-            raise ValueError(str(hit[3]))
-        return hit[1], hit[2]
+        return hit[1:]
+
+    def sha(self, p: Path) -> Optional[str]:
+        e = self.entry(p, parse=False)
+        return None if e is None else e[0]
 
     def attribution(self, boot: Path) -> dict:
         files = sorted(boot.glob("session_boot_*.jsonl"))
         sig = tuple((str(f), f.stat().st_size, f.stat().st_mtime_ns) for f in files)
         if self.attr is None or self.attr[0] != sig:
-            self.attr = (sig, SB.attribute([str(f) for f in files]))
+            try:
+                self.attr = (sig, SB.attribute([str(f) for f in files]))
+            except SB.EvidenceError as e:                   # the consumer fails closed (#151 R2): `invalid`
+                self.attr = (sig, {"sessions": {}, "conflicts": [{"evidence_error": str(e)}]})
         return self.attr[1]
 
 
 class Inputs:
-    """Every input the producer consults for one result, bound as it is consulted (#171 R3)."""
+    """Every input the producer consults for one result, bound as it is consulted (#171 R3).  Keys: file:<path> and
+    bytes:<path> (sha256), mindex_record:<chunk> (its state), session_boot:<session> (the evidence line) and
+    session_boot:conflicts (their digest), listing:<namespace> (the session ids), unavailable:<chunk> (the box
+    presence behind a failed read)."""
 
     def __init__(self, raw: Path, mindex: Path, cov: Path, boot: Path, seals: Path, today: Optional[str] = None,
                  cache: Optional[FileCache] = None):
@@ -184,64 +201,52 @@ class Inputs:
         self._attr: Optional[dict] = None
 
     def json(self, p: Path):
-        """The parsed file (bound by sha256), None when absent; a file that does not parse raises ValueError (bound
-        too)."""
+        """The parsed file, None when absent; a file that does not parse raises ValueError.  Bound by sha256."""
+        e = self.cache.entry(p)
+        self.bound[f"file:{p}"] = None if e is None else e[0]
+        if e is None:
+            return None
+        if e[2] is not None:
+            raise ValueError(str(e[2]))
+        return e[1]
+
+    def raw_bytes(self, p: Path) -> Optional[bytes]:
         try:
-            sha, doc = self.cache.get(p)
-        except ValueError:
-            self.bound[str(p)] = "does not parse"
-            raise
-        self.bound[str(p)] = sha
-        return doc
+            b = p.read_bytes()
+        except FileNotFoundError:
+            self.bound[f"bytes:{p}"] = None
+            return None
+        self.bound[f"bytes:{p}"] = hashlib.sha256(b).hexdigest()
+        return b
 
     def attributed(self, key: str) -> tuple[Optional[dict], bool]:
-        """(the session_boot attribution of "<ns>/session_<sid>" or None, whether any conflict exists); the evidence
-        line used is bound."""
+        """(the session_boot attribution of "<ns>/session_<sid>" or None, whether any conflict or malformed record
+        exists); the evidence line used is bound."""
         if self._attr is None:
-            try:
-                self._attr = self.cache.attribution(self.boot)
-            except SB.EvidenceError as e:                   # the consumer fails closed (#151 R2): `invalid`
-                self._attr = {"sessions": {}, "conflicts": [{"evidence_error": str(e)}]}
-            self.bound["session_boot:conflicts"] = hashlib.sha256(
-                json.dumps(self._attr["conflicts"], sort_keys=True).encode()).hexdigest()
+            self._attr = self.cache.attribution(self.boot)
+            self.bound["session_boot:conflicts"] = conflicts_digest(self._attr)
         a = self._attr["sessions"].get(key)
         self.bound[f"session_boot:{key}"] = None if a is None else {"boot_id": a["boot_id"], **a["evidence"]}
         return a, bool(self._attr["conflicts"])
 
-    def successor_bound(self, ns: str, sid: str) -> tuple[Optional[float], Optional[str]]:
-        """(the wall bound of a session's data, the later session that gives it) when a later session of the
-        namespace exists, else (None, None)."""
-        start = int(sid.split("_")[0])
-        later = sorted((int(s.split("_")[0]), s) for s in self.sessions_listed(ns) if int(s.split("_")[0]) > start)
-        return (later[0][0] + SUCCESSOR_MARGIN_S, later[0][1]) if later else (None, None)
-
     def manifest(self, ns: str, sid: str) -> dict:
-        """{state, reason, wall: (start, data bound|None), span: (anchor, stop)|None, final}: state closed, open,
-        ended (no final status, a later session exists), unclean, no_manifest or invalid."""
-        start = int(sid.split("_")[0])
-        bound, by = self.successor_bound(ns, sid)
+        """{state, reason, span: (anchor, stop or None) or None, final, manifest_clean}, the span on the session's
+        own monotonic clock: state closed, open (no final status: running, or ended without one), unclean,
+        no_manifest or invalid."""
         m = self.json(self.raw / ns / f"session_{sid}" / "session_manifest.json")
         if m is None:
-            return {"state": "no_manifest", "reason": f"{ns}/session_{sid}: no session manifest", "wall": (start, bound),
-                    "span": None}
+            return {"state": "no_manifest", "reason": f"{ns}/session_{sid}: no session manifest", "span": None}
         anchor, final, clocks = m.get("anchor_mono_ns"), m.get("final_sink_status"), m.get("clocks_at_stop")
         if not CM.nonneg_int(anchor):
-            return {"state": "invalid", "reason": f"{ns}/session_{sid}: anchor_mono_ns is not an integer",
-                    "wall": (start, bound), "span": None}
+            return {"state": "invalid", "reason": f"{ns}/session_{sid}: anchor_mono_ns is not an integer", "span": None}
         if final is None and clocks is None:
-            if by is not None:
-                return {"state": "ended", "reason": f"{ns}/session_{sid}: ended without a final status (its writer "
-                                                    f"was gone before session {by})", "wall": (start, bound),
-                        "span": (anchor, None)}
-            return {"state": "open", "reason": f"{ns}/session_{sid}: session open", "wall": (start, None),
+            return {"state": "open", "reason": f"{ns}/session_{sid}: no final status (open, or ended without one)",
                     "span": (anchor, None)}
         try:
             stop = min(int(p[1]) for p in clocks["pairs_wall_mono_ns_perf_ns"])
-            wstop = float(m["stopped_wall"])
         except (KeyError, TypeError, ValueError, IndexError):
-            return {"state": "invalid", "reason": f"{ns}/session_{sid}: clocks_at_stop or stopped_wall malformed",
-                    "wall": (start, None), "span": None}
-        r = {"wall": (start, wstop), "span": (anchor, stop), "final": final, "manifest_clean": m.get("clean")}
+            return {"state": "invalid", "reason": f"{ns}/session_{sid}: clocks_at_stop malformed", "span": None}
+        r = {"span": (anchor, stop), "final": final, "manifest_clean": m.get("clean")}
         if stop < anchor:
             return {**r, "state": "invalid", "reason": f"{ns}/session_{sid}: stop before anchor", "span": None}
         why = unclean(final)
@@ -334,9 +339,12 @@ class Inputs:
         return self.json(self.cov / f"coverage_{ns}_{hour}.json")
 
     def sessions_listed(self, ns: str) -> list:
-        """Every session id of a namespace on the box (the manifests stay when deletion removes chunks) or in a seal."""
+        """Every session id of a namespace on the box (the manifests stay when deletion removes chunks) or in a seal.
+        Bound as listed; revalidation needs only that none disappeared: a session created after this listing has its
+        anchor after it, and the listing happens only once S's end-day seal exists, after every context of S."""
         if ns not in self._listed:
             self._listed[ns] = self._list(ns)
+            self.bound[f"listing:{ns}"] = self._listed[ns]
         return self._listed[ns]
 
     def _list(self, ns: str) -> list:
@@ -561,36 +569,65 @@ class Hour:
                 for f in (f"PM:{w.get('slug')}", f"PMB:{w.get('slug')}"):
                     self.wanted.setdefault(f, set()).add(str(L.get("asset")))
         self._occ: dict = {}
+        self._anchors: Optional[list] = None
         self.reads: dict = {}
 
     def occurrences(self, c: dict) -> Occurrences:
+        """The chunk's parse, read once per result.  A failed read is recorded in reads and bound (#173 R5): the box
+        presence behind an unavailable chunk, the bytes behind a mismatch, so their repair is noticed."""
         k = CM.cid(c)
         if k not in self._occ:
             o = Occurrences(0 if c["namespace"] == "dev" else 1, c, self.wanted)
-            self.reads[k] = {"via": self.reader.read(c, o.feed), "gz_sha256": c["gz_sha256"]}
+            try:
+                via = self.reader.read(c, o.feed)
+            except Mismatch as e:
+                self.reads[k] = {"error": f"mismatch: {e}", "gz_sha256": c["gz_sha256"]}
+                for q in box_paths(self.inp.raw, c):
+                    self.inp.raw_bytes(q)
+                raise
+            except (Unavailable, CM.TransportError, CM.DiskDeferred) as e:
+                self.reads[k] = {"error": f"{type(e).__name__}: {e}", "gz_sha256": c["gz_sha256"]}
+                self.inp.bound[f"unavailable:{k}"] = presence(self.inp.raw, c)
+                raise
+            self.reads[k] = {"via": via, "gz_sha256": c["gz_sha256"]}
             self._occ[k] = o
         return self._occ[k]
 
-    def backups(self, wall: tuple, lo: int, hi: int, boot: str, r: dict) -> tuple[list, list]:
-        """(included [(sid, evidence)], excluded) for the context [lo, hi]; problems go to r."""
-        inc, exc = [], []
+    def attributed_anchors(self, boot: str) -> list:
+        """Sorted anchor_mono_ns of the backup sessions attributed to S's boot (on S's clock)."""
+        if self._anchors is None:
+            out = []
+            for sid in self.inp.sessions_listed("second"):
+                a, _ = self.inp.attributed(f"second/session_{sid}")
+                mf = self.inp.manifest("second", sid)
+                if a is not None and a["boot_id"] == boot and mf["span"] is not None:
+                    out.append((mf["span"][0], sid))
+            self._anchors = sorted(out)
+        return self._anchors
+
+    def backups(self, lo: int, hi: int, boot: str, r: dict) -> tuple[list, list, dict]:
+        """(included [(sid, evidence)], excluded by boot, set aside by span) for the context [lo, hi] (#173 r1, see the
+        module text); problems go to r."""
+        inc, exc, aside = [], [], {}
         for sid in self.inp.sessions_listed("second"):
-            mf = self.inp.manifest("second", sid)
-            ws, we = mf["wall"]
-            if ws > wall[1] or (we is not None and we < wall[0]):
-                continue                                    # by wall time it cannot hold the context
             a, _ = self.inp.attributed(f"second/session_{sid}")
             if a is not None and a["boot_id"] != boot:
                 exc.append({"session": sid, "boot_id": a["boot_id"]})
                 continue
+            mf = self.inp.manifest("second", sid)
             if mf["span"] is None:
                 r["invalid" if mf["state"] == "invalid" else "unknown"].append(mf["reason"])
                 continue
             sa, sb = mf["span"]
+            by = "stop"
+            if sb is None:                                # no final status: the next anchor of S's boot, if any
+                nxt = [(x, s2) for x, s2 in self.attributed_anchors(boot) if x > sa]
+                sb, by = (nxt[0][0], f"anchor of {nxt[0][1]}") if nxt else (None, None)
             if sa > hi or (sb is not None and sb < lo):
-                continue                                    # same clock, outside the context
+                aside[sid] = "after" if sa > hi else f"before ({by})"
+                continue
             if a is None:
-                r["unknown"].append(f"second/session_{sid} reaches the context and is not attributed to a boot")
+                r["unknown"].append(f"second/session_{sid} may reach the context and is not attributed to a boot")
                 continue
             B = self.inp.session("second", sid)
             if B["state"] != "complete":
@@ -601,7 +638,7 @@ class Hour:
         for (_, b1, s1), (a2, _, s2) in zip(spans, spans[1:]):
             if a2 <= b1:
                 r["invalid"].append(f"backup sessions {s1} and {s2} overlap")
-        return inc, exc
+        return inc, exc, aside
 
     def epochs(self, ns: str, sid: str, feed: str) -> tuple[list, list, list]:
         """(intervals, unknown reasons, invalid reasons) of a session's feed from the coverage files of H-3..H+1."""
@@ -645,13 +682,10 @@ class Hour:
     def loss_brackets(self, slug: str, asset: str) -> tuple[list, Optional[str]]:
         sf = self.res.get("segments_file") or {}
         p = self.rp.parent / str(sf.get("file"))
-        try:
-            b = p.read_bytes()
-        except FileNotFoundError:
-            self.inp.bound[str(p)] = None
+        b = self.inp.raw_bytes(p)
+        if b is None:
             return [], f"segments file {p.name} absent"
-        self.inp.bound[str(p)] = hashlib.sha256(b).hexdigest()
-        if self.inp.bound[str(p)] != sf.get("sha256"):
+        if hashlib.sha256(b).hexdigest() != sf.get("sha256"):
             return [], f"segments file {p.name} is not the result's"
         out = []
         for ln in gzip.decompress(b).decode("utf-8").splitlines():
@@ -664,16 +698,17 @@ class Hour:
         slug, asset = w["slug"], str(L.get("asset"))
         m0, m1 = w["mapped"]["m0"], w["mapped"]["m1"]
         r = {"leg": L.get("leg"), "asset": asset, "invalid": [], "unknown": [], "not_eligible": []}
-        reach = (X_STEPS_NS[-1] + DELTA_NS) // 10 ** 9 + WALL_SLACK_S
-        wall = (w["window_ts"] - reach, w["window_ts"] + (m1 - m0) // 10 ** 9 + reach)
         feeds = {0: f"PM:{slug}", 1: f"PMB:{slug}"}
         mt, inc, decided = None, [], False
         for x in X_STEPS_NS:
             lo, hi = m0 - DELTA_NS - x, m1 + DELTA_NS + x
             r["invalid"], r["unknown"], r["not_eligible"] = [], [], []
-            inc, exc = self.backups(wall, lo, hi, boot, r)
+            inc, exc, aside = self.backups(lo, hi, boot, r)
             r.update({"x_ns": x, "context_ns": [lo, hi], "backup_sessions": [s for s, _ in inc],
-                      "excluded_sessions": exc})
+                      "excluded_sessions": exc,
+                      "set_aside": {"after": sum(1 for v in aside.values() if v == "after"),
+                                    "before_stop": sum(1 for v in aside.values() if v == "before (stop)"),
+                                    "before_next_anchor": {k: v for k, v in aside.items() if "anchor of" in v}}})
             if r["invalid"] or r["unknown"]:
                 break
             occ = []
@@ -778,9 +813,29 @@ class Hour:
         return {"main_session": ev, "windows": wins, "reads": dict(sorted(self.reads.items()))}
 
 
+def conflicts_digest(attr: dict) -> str:
+    return hashlib.sha256(json.dumps(attr["conflicts"], sort_keys=True).encode()).hexdigest()
+
+
+def box_paths(raw: Path, c: dict) -> list:
+    """The box files a chunk's read may use: its full gz and, for pmb, its reference manifest."""
+    sd = raw / c["namespace"] / f"session_{c['session']}"
+    return [sd / c["gz"]] + ([sd / CM.ref_name(c)] if c["stream"] == "pmb" else [])
+
+
+def presence(raw: Path, c: dict) -> dict:
+    return {q.name: q.is_file() for q in box_paths(raw, c)}
+
+
 def dependency_digest(bound: dict, tool: str) -> str:
     return hashlib.sha256(json.dumps([tool, sorted(bound.items())], sort_keys=True, separators=(",", ":"))
                           .encode()).hexdigest()
+
+
+def result_digest(doc: dict) -> str:
+    """The certification itself (#173 R5): states, reasons, counts, gaps, sessions and read outcomes; not the time."""
+    keep = {k: doc[k] for k in ("session", "hour", "main_session", "windows", "reads")}
+    return hashlib.sha256(json.dumps(keep, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def newest(out: Path, S: str, H: str) -> Optional[Path]:
@@ -804,10 +859,16 @@ def write_once(final: Path, doc: dict) -> None:
 
 
 def publish(out: Path, S: str, H: str, doc: dict) -> tuple[str, Path]:
-    """Versioned: union_<S>_<H>_v<k>.json, k = 1 + the newest, unless the newest has the same digest."""
+    """Versioned: union_<S>_<H>_v<k>.json, k = 1 + the newest, unless the newest has the same dependency digest AND
+    the same result digest (#173 R5); a newest version that does not parse is superseded."""
     last = newest(out, S, H)
     if last is not None:
-        if json.loads(last.read_text(encoding="utf-8")).get("dependency_digest") == doc["dependency_digest"]:
+        try:
+            old = json.loads(last.read_text(encoding="utf-8"))
+        except ValueError:
+            old = {}
+        if isinstance(old, dict) and (old.get("dependency_digest"), old.get("result_digest")) == \
+                (doc["dependency_digest"], doc["result_digest"]):
             return "unchanged", last
         doc["supersedes"] = {"file": last.name, "sha256": CM.sha256_file(last)[1]}
     k = 1 + (int(last.stem.rsplit("_v", 1)[1]) if last is not None else 0)
@@ -820,23 +881,67 @@ def produce(result: Path, out: Path, inp: Inputs, reader: Reader) -> tuple[str, 
     tool = CM.sha256_file(Path(__file__))[1]
     h = Hour(inp, reader, result)
     body = h.produce()
-    doc = {"tool": "union_windows.py", "tool_sha256": tool, "design": "DESIGN_RESEARCH_READY.md H1 r0-r5, #171, #172",
-           "session": h.S, "hour": h.H, "segments_result": result.name, "delta_ns": DELTA_NS, "matching": MATCHING,
-           "x_steps_ns": list(X_STEPS_NS), "segment_max_ns": SEG_MAX_NS, "made_utc": CM.utc(), **body,
+    doc = {"tool": "union_windows.py", "tool_sha256": tool,
+           "design": "DESIGN_RESEARCH_READY.md H1 r0-r5, #171, #172, #173 r1", "session": h.S, "hour": h.H,
+           "segments_result": result.name, "delta_ns": DELTA_NS, "matching": MATCHING, "x_steps_ns": list(X_STEPS_NS),
+           "segment_max_ns": SEG_MAX_NS, "made_utc": CM.utc(), **body,
            "note": "the observed-notification multiset under the canonical matching; not uniquely identified trades"}
     doc["bound"] = dict(sorted(inp.bound.items()))
     doc["dependency_digest"] = dependency_digest(inp.bound, tool)
+    doc["result_digest"] = result_digest(doc)
     what, p = publish(out, h.S, h.H, doc)
     return what, p, doc
 
 
-def settled(p: Optional[Path]) -> bool:
-    """A version of this tool whose every leg is decided (none `unknown`): its inputs are final, the runner skips it."""
+def unavailable_chunk(k: str) -> dict:
+    """The identity fields presence() needs, from a chunk id "<ns>/session_<sid>/<stream>_<hour>_<part>"."""
+    ns, sess, name = k.split("/")
+    stream, hour, part = name.split("_")
+    sid = sess[len("session_"):]
+    return {"namespace": ns, "session": sid, "stream": stream, "gz": f"{stream}_{sid}_{hour}_{part}.jsonl.gz"}
+
+
+def revalidate(bound: dict, inp: Inputs) -> Optional[str]:
+    """None when every bound input is still as bound (#173 R4), else the first key that differs.  The listing only
+    must not have lost a session (see Inputs.sessions_listed)."""
+    for k, v in bound.items():
+        kind, _, rest = k.partition(":")
+        if kind in ("file", "bytes"):
+            cur = inp.cache.sha(Path(rest))
+        elif kind == "mindex_record":
+            cur = inp.record_state(rest)
+        elif kind == "session_boot" and rest == "conflicts":
+            inp.attributed("-")
+            cur = conflicts_digest(inp._attr)
+        elif kind == "session_boot":
+            a, _ = inp.attributed(rest)
+            cur = None if a is None else {"boot_id": a["boot_id"], **a["evidence"]}
+        elif kind == "listing":
+            if not set(v) <= set(inp.sessions_listed(rest)):
+                return k
+            continue
+        elif kind == "unavailable":
+            cur = presence(inp.raw, unavailable_chunk(rest))
+        else:
+            return k
+        if cur != v:
+            return k
+    return None
+
+
+def decided(doc: dict) -> bool:
+    """At least one leg, and none `unknown` (an empty result is never decided)."""
+    legs = [L for w in doc.get("windows") or [] for L in w.get("legs") or []]
+    return bool(legs) and all(L.get("state") != "unknown" for L in legs)
+
+
+def settled(p: Optional[Path], inp: Inputs) -> bool:
+    """A version of this tool, decided, whose bound inputs all revalidate: the runner skips it (#173 R4)."""
     if p is None:
         return False
     d = json.loads(p.read_text(encoding="utf-8"))
-    return d.get("tool_sha256") == CM.sha256_file(Path(__file__))[1] and \
-        all(L.get("state") != "unknown" for w in d.get("windows", []) for L in w.get("legs", []))
+    return d.get("tool_sha256") == CM.sha256_file(Path(__file__))[1] and decided(d) and \
+        revalidate(d.get("bound") or {}, inp) is None
 
 
 def results(seg: Path) -> list:
@@ -894,14 +999,25 @@ def record_attempt(out: Path, sid: str, hour: str, outcome: str, read: bool, det
 
 
 def cmd_run(seg: Path, out: Path, mk: Callable[[FileCache], tuple], max_n: int, deadline: float) -> int:
-    """Oldest due unsettled result first; at most max_n results that read chunks, and none started within
-    START_MIN_S of the deadline.  A result that raises is recorded and backs off; the others go on."""
+    """Oldest first: a settled result is skipped; one whose bound inputs changed is due at once; any other follows its
+    attempt record.  At most max_n results that read chunks, none started within START_MIN_S of the deadline.  A
+    result that raises is recorded and backs off; the others go on."""
     done, cache, errors = 0, FileCache(), 0
     for hour, sid, p in results(seg):
         if done >= max_n or time.time() >= deadline - START_MIN_S:
             break
-        if settled(newest(out, sid, hour)) or time.time() < next_due(out, sid, hour):
-            continue
+        try:                                              # #173 R4: a bad prior output never stops the run
+            last = newest(out, sid, hour)
+            if settled(last, mk(cache)[0]):
+                continue
+            changed = last is not None and revalidate(
+                json.loads(last.read_text(encoding="utf-8")).get("bound") or {}, mk(cache)[0]) is not None
+        except Exception as e:  # noqa: BLE001
+            changed = True
+            print(f"union_windows: {p.name}: the prior output could not be checked ({type(e).__name__}: {e}); "
+                  "recomputing", flush=True)
+        if not changed and time.time() < next_due(out, sid, hour):
+            continue                                      # inputs as bound: the backoff applies
         record_attempt(out, sid, hour, "started", False)
         try:
             what, q, doc = produce(p, out, *mk(cache))

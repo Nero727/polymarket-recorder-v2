@@ -1401,3 +1401,59 @@ complete evidence.
   until it completes; S2 windows are `unknown` (session open) until the next planned restart.
 Questions (#173): Q1 K1 (sink cleanliness, the flag recorded) acceptable, or must manifest `clean` be true?  Q2 K3's
 successor bound from the namespace lock?  Q3 K2's wall pre-filter and slack?  Q4 K8's runner in place of C6's ledger?
+**#173: REVISE** (Astra, header-verified, commit 3b50b93).  Q1 K1 accepted (#172 requires a clean final sink, not
+`clean: true`; S1 must not be called a clean shutdown -- its producers did not all stop in time).  Q2 K3's numerical
+bound rejected (R3: the lock serializes writers; it does not bound the time from a pre-lock id to the acquisition).
+Q3 the wall pre-filter rejected (R2: slack is not an evidenced clock-error bound).  R1: monotonic exclusion before
+attribution.  Q4 attempt records accepted, but R4: settled() skipped revalidating the dependencies; R5: publication
+compared only the dependency digest, so a changed read outcome could be discarded.  Framing: the relaxed-index probe
+shows feasibility, not #172 compliance; the harness stubs systemd, so real cgroup enforcement is not shown by it.
+
+**H1 step 5 r1 (for QMS #173r1; answers R1-R5).**  No wall time anywhere.
+- R2/R3 Each listed backup session P gets a span on its OWN monotonic clock:
+  - from its anchor_mono_ns: run() takes it after the constructor created the RawSink (which took the namespace
+    lock) and before any feed starts, and every pmb envelope's m is stamped at frame receipt by a started feed
+    (recorder_v4_proposed.py run() lines 1675-1676; RawSink in __init__ line 1619; rv4_aux.py lines 176-177);
+  - to its stop: the earliest clocks_at_stop reading, taken in _raw_shutdown after raw.close() returned, so after
+    every write;
+  - without a final status: to the first anchor_mono_ns, after its own, of a second session attributed by
+    session_boot to S's boot (R3's "upper bound taken after the successor's acquisition"; ordering by monotonic
+    readings, never by session ids).  Argument: if P is of S's boot, its writer and that session's writer hold one
+    namespace lock in one boot, so their lifetimes are disjoint; P's anchor is earlier, so P's writer had ended
+    before the other took the lock, which precedes its anchor.  Without such an anchor P is unbounded.
+- R1 (QUESTION Q1 below) A span wholly before or after the context sets P aside, attributed or not.  Case analysis:
+  if P is of S's boot, its readings are on S's clock and it holds nothing in the context; if it is not, it is no part
+  of S's boot's union (H1: U is S's boot's sessions only) and its data cannot enter or be missing from it.  Either way
+  no occurrence of U lies in P inside the context, without attribution and without comparing clocks of two boots.  A
+  session attributed to another boot is excluded; one whose span may reach the context needs attribution to S's
+  boot and complete evidence, else `unknown`.  The record lists per leg the counts set aside (after, before by stop)
+  and every session bounded by a later anchor, with that anchor's session.
+- On the box (14 second sessions): 1792079054 and 1792085939 (the 09-15 boot; anchors 2.59e15 and 2.60e15 ns, above
+  every reading of this boot so far) are after; 1792221447 (stop 1.66e13) is before for every context after this
+  boot's first 4.6 h; the 10-18 OOM-killed 1792238195 (no final status) is bounded by the anchor of 1792356012
+  (1.178e14, 10-18 20:41, the first second session session_boot attributes); 1792334019 (unattributed, closed,
+  stop 1.178e14) is before after that.  So S1's windows up to about 10-18 20:41 stay `unknown`; later ones can be
+  certified.  Probe (index relaxed, probe code only): hour 2026102205 as before, all 8 legs `covered`, with 4 sessions
+  after, 8 before by stop and 1792238195 before by the anchor of 1792356012 (+ the included 1792626724 = 14); hour
+  2026101812, all 8 legs `unknown` ("second/session_1792238195_ae2b052e may reach the context and is not attributed
+  to a boot"), 0.3 s, no read.
+- R4 A result is skipped only when this tool version decided it (at least one leg, none `unknown`) AND every bound
+  input revalidates: file:/bytes: by sha256 (the run's cache re-reads a file whose size or mtime changed),
+  mindex_record: by state, session_boot: by the evidence line and the conflicts digest, unavailable: by the box
+  presence, listing: by containment.  The listing may grow without invalidating: a session created after the
+  listing has its anchor after it, and the producer lists only after S's end-day seal exists, so after every context
+  of S (if the new session is of S's boot it holds nothing there; if not, it is no part of U).  A session that left
+  the listing invalidates.  A result whose inputs changed is due at once, whatever its backoff; an unreadable prior
+  output is reported, recomputed and superseded, and the run goes on.
+- R5 Publication: a new version when the dependency digest OR the result digest changes (sha256 of the session,
+  hour, main session evidence, windows with every state, reason, count and gap, and the read outcomes; not the time).
+  A failed read is recorded in reads with its error and bound: an unavailable chunk by the box presence of its gz and
+  reference manifest, a mismatch by the sha256 of the box files involved, so a repair revalidates as changed.
+- Tests: 45 (#173's validations as cases: spans before and after, an unattributed reaching span, a same-boot backup
+  whose wall times are far from W, the next-anchor bound, no later anchor, a later anchor with an older id, a late
+  anchor; coverage change, appended conflicting boot evidence, an empty then populated result, an unreadable prior
+  output with a second result, a new and a lost session; a restored chunk, a detected mismatch).  155 with the
+  m-index and session_boot suites; harness U1-U7 ALL PASS on the box.
+Question (#173r1): Q1 Is R1's case-analysis exclusion (a span on the session's own clock that misses the context,
+attributed or not) acceptable?  With R1 read as "unknown unless attributed", the five second sessions that
+predate session_boot would make every window of every session `unknown`, permanently.

@@ -330,7 +330,7 @@ def test_an_open_main_session_is_unknown(w):
     w.ss[w.S]["stop"] = None
     w.build()
     up = leg(w.run()[2])
-    assert up["state"] == "unknown" and "session open" in up["reasons"][0]
+    assert up["state"] == "unknown" and "no final status" in up["reasons"][0]
 
 
 def test_an_unclean_final_sink_is_unknown(w):
@@ -394,24 +394,65 @@ def test_an_unattributed_backup_is_unknown(w):
     assert up["state"] == "unknown" and "not attributed" in up["reasons"][0]
 
 
-def test_a_session_of_another_boot_is_set_aside_by_wall_time_whatever_its_clock(w):
+# #173 r1: spans on each session's own clock, no wall time (R1-R3)
+def test_an_unattributed_session_whose_own_span_misses_the_context_is_set_aside(w):
+    w.add("second", -90000, -86000, tag="dd", attributed=False)    # its span lies wholly before the context
+    w.add("second", -80000, -76000, tag="ee", attributed=False, mono_shift=86000 * 10 ** 9)   # wholly after it
+    w.both(1000, "0x1")
+    w.build()
+    up = leg(w.run()[2])
+    assert up["state"] == "covered" and up["set_aside"]["before_stop"] == 1 and up["set_aside"]["after"] == 1
+
+
+def test_an_unattributed_session_whose_own_span_reaches_the_context_is_unknown(w):
     w.add("second", -90000, -86000, tag="dd", attributed=False, mono_shift=90000 * 10 ** 9)   # its clock overlaps W's
     w.build()
-    assert leg(w.run()[2])["state"] == "covered"
+    up = leg(w.run()[2])
+    assert up["state"] == "unknown" and "may reach the context and is not attributed" in up["reasons"][0]
 
 
-def test_a_session_ended_without_a_final_status_is_bounded_by_its_successor(w):
-    w.add("second", -7000, None, tag="cc", attributed=False)       # crashed long before W; B is its successor
+def test_an_attributed_session_is_selected_by_its_monotonic_span_whatever_its_wall_time(w):
+    del w.ss[w.B]
+    w.B = w.add("second", -40000, -3000, mono_shift=10200 * 10 ** 9)   # wall stop long before W; mono through W
+    w.both(1000, "0x1")
     w.build()
-    assert leg(w.run()[2])["state"] == "covered"
+    up = leg(w.run()[2])
+    assert up["backup_sessions"] == [w.B[1]] and up["counts"]["pair"] == 1
 
 
-def test_a_crashed_session_that_may_reach_the_window_is_unknown(w):
-    w.ss[w.B]["stop"] = None                                       # crashed; its successor starts after W
+def test_a_session_without_a_final_status_is_bounded_by_the_next_anchor_of_s_boot(w):
+    w.add("second", -7000, None, tag="cc", attributed=False)       # crashed long before W; B's anchor is the next
+    w.build()
+    up = leg(w.run()[2])
+    assert up["state"] == "covered" and up["set_aside"]["before_next_anchor"] == {
+        f"{T0 - 7000}_cc": f"before (anchor of {w.B[1]})"}
+
+
+def test_without_a_later_anchor_of_s_boot_a_session_without_a_final_status_is_unknown(w):
+    w.add("second", -1000, None, tag="cc", attributed=False)       # B's anchor (-3599) is earlier: no bound
+    w.build()
+    up = leg(w.run()[2])
+    assert up["state"] == "unknown" and "may reach the context" in up["reasons"][0]
+
+
+def test_a_later_anchor_whose_session_id_is_older_still_bounds(w):
+    del w.ss[w.B]
+    w.B = w.add("second", 200, 7200)
+    w.add("second", -1000, None, tag="cc", attributed=False)       # crashed
+    w.add("second", -2000, -1400, tag="dd", mono_shift=1500 * 10 ** 9)   # older id, anchor at -500 (after cc's)
+    w.both(1000, "0x1")
+    w.build()
+    up = leg(w.run()[2])
+    assert up["state"] == "covered" and up["set_aside"]["before_next_anchor"] == {
+        f"{T0 - 1000}_cc": f"before (anchor of {T0 - 2000}_dd)"}
+
+
+def test_a_late_anchor_does_not_bound_a_session_that_may_reach_the_window(w):
+    w.ss[w.B]["stop"] = None                                       # crashed; the next anchor of S's boot is after W
     w.add("second", 3000, 7200, tag="cc")
     w.build()
     up = leg(w.run()[2])
-    assert up["state"] == "unknown" and "ended without a final status" in up["reasons"][0]
+    assert up["state"] == "unknown" and "no final status" in up["reasons"][0]
 
 
 # ------------------------------------------------------------------ reads, versions, the runner
@@ -468,7 +509,7 @@ def test_the_runner_skips_settled_results(w, capsys):
     assert U.cmd_run(w.seg, w.out, mk_for(w), 4, INF) == 0
     d = w.out / f"session_{w.S[1]}"
     assert [p.name for p in d.glob("union_*.json")] == [f"union_{w.S[1]}_{H}_v1.json"]
-    assert U.settled(d / f"union_{w.S[1]}_{H}_v1.json")
+    assert U.settled(d / f"union_{w.S[1]}_{H}_v1.json", mk_for(w)()[0])
     capsys.readouterr()
     assert U.cmd_run(w.seg, w.out, mk_for(w), 4, INF) == 0
     assert capsys.readouterr().out == "" and len(list(d.glob("union_*.json"))) == 1
@@ -550,3 +591,102 @@ def test_bound_inputs_cover_the_evidence(w):
     assert b[f"mindex_record:dev/session_{w.S[1]}/pm_{H}_001"] == "written"
     assert b[f"session_boot:dev/session_{w.S[1]}"]["boot_id"] == BOOT
     assert any("coverage_second_" in k for k in keys) and any(k.endswith(".segments.jsonl.gz") for k in keys)
+
+
+# ------------------------------------------------------------------ #173 R4: revalidation before a skip
+def versions(w):
+    return sorted(p.name for p in (w.out / f"session_{w.S[1]}").glob("union_*.json"))
+
+
+def settled_once(w):
+    w.both(1000, "0x1")
+    w.build()
+    U.cmd_run(w.seg, w.out, mk_for(w), 4, INF)
+    assert versions(w) == [f"union_{w.S[1]}_{H}_v1.json"]
+
+
+def test_a_changed_coverage_file_makes_a_settled_result_due(w):
+    settled_once(w)
+    f = w.cov / f"coverage_second_{H}.json"
+    f.write_text(f.read_text().replace('"namespace"', '"note": "rewritten", "namespace"'))
+    U.cmd_run(w.seg, w.out, mk_for(w), 4, INF)
+    assert versions(w)[-1] == f"union_{w.S[1]}_{H}_v2.json"
+
+
+def test_appended_conflicting_boot_evidence_makes_a_settled_result_invalid(w):
+    settled_once(w)
+    rec = {"format": 2, "generation": "0" * 32, "boot_id": OTHER, "t": float(T0), "m_ns": 2, "reason": "change",
+           "units": {"recorder_v4": {"status": "observed", "pid": 99, "start_ticks": 5,
+                                     "sessions": [f"dev/session_{w.S[1]}"]},
+                     "recorder_v4_aux": {"status": "inactive"}}}
+    with open(w.boot / "session_boot_20261015.jsonl", "a") as fh:
+        fh.write(json.dumps(rec, sort_keys=True) + "\n")
+    U.cmd_run(w.seg, w.out, mk_for(w), 4, INF)
+    doc = json.loads((w.out / f"session_{w.S[1]}" / versions(w)[-1]).read_text())
+    assert versions(w)[-1].endswith("_v2.json") and leg(doc)["state"] == "invalid"
+
+
+def test_an_empty_result_is_never_settled_and_its_population_is_picked_up(w):
+    w.both(1000, "0x1")
+    w.build()
+    res = json.loads(w.result.read_text())
+    w.result.write_text(json.dumps({**res, "windows": []}))
+    U.cmd_run(w.seg, w.out, mk_for(w), 4, INF)
+    assert not U.decided(json.loads((w.out / f"session_{w.S[1]}" / versions(w)[-1]).read_text()))
+    w.result.write_text(json.dumps(res))
+    U.cmd_run(w.seg, w.out, mk_for(w), 4, INF)
+    doc = json.loads((w.out / f"session_{w.S[1]}" / versions(w)[-1]).read_text())
+    assert versions(w)[-1].endswith("_v2.json") and leg(doc)["state"] == "covered"
+
+
+def test_an_unreadable_prior_output_is_superseded_and_the_run_goes_on(w):
+    settled_once(w)
+    (w.out / f"session_{w.S[1]}" / f"union_{w.S[1]}_{H}_v1.json").write_text("{broken")
+    other = w.seg / "session_1792000000_ee"
+    other.mkdir()
+    (other / f"segments_1792000000_ee_{U.hour_add(H, 30)}.json").write_text(
+        json.dumps({"session": "1792000000_ee", "hour": U.hour_add(H, 30), "windows": []}))
+    U.cmd_run(w.seg, w.out, mk_for(w), 4, INF)
+    assert versions(w)[-1].endswith("_v2.json")
+    assert json.loads(U.attempt_file(w.out, "1792000000_ee", U.hour_add(H, 30)).read_text())["outcome"] == "written"
+
+
+def test_a_new_session_does_not_unsettle_a_lost_one_does(w):
+    settled_once(w)
+    late = w.raw / "second" / f"session_{T0 + 90000}_ff"
+    late.mkdir()
+    (late / "session_manifest.json").write_text(json.dumps({"anchor_mono_ns": mono(90000)}))
+    assert U.settled(w.out / f"session_{w.S[1]}" / f"union_{w.S[1]}_{H}_v1.json", mk_for(w)()[0])
+    for f in (w.raw / "second" / f"session_{w.B[1]}").iterdir():
+        f.unlink()
+    (w.raw / "second" / f"session_{w.B[1]}").rmdir()
+    doc = json.loads((w.seals / "second" / "20261015.json").read_text())
+    doc["sessions"].pop(w.B[1])
+    (w.seals / "second" / "20261015.json").write_text(json.dumps(doc))
+    assert not U.settled(w.out / f"session_{w.S[1]}" / f"union_{w.S[1]}_{H}_v1.json", mk_for(w)()[0])
+
+
+# ------------------------------------------------------------------ #173 R5: a changed result is published
+def test_a_restored_chunk_publishes_a_superseding_covered_result(w):
+    w.both(1000, "0x1")
+    w.build()
+    gz = w.raw / "dev" / f"session_{w.S[1]}" / w.ss[w.S]["chunks"][0]["gz"]
+    keep = gz.read_bytes()
+    gz.unlink()
+    what, p1, doc = w.run()
+    assert leg(doc)["state"] == "unknown" and doc["bound"][f"unavailable:dev/session_{w.S[1]}/pm_{H}_001"] == {
+        gz.name: False}
+    gz.write_bytes(keep)
+    what, p2, doc = w.run()
+    assert (what, p2.name, leg(doc)["state"]) == ("written", f"union_{w.S[1]}_{H}_v2.json", "covered")
+
+
+def test_a_detected_mismatch_supersedes_a_covered_result(w):
+    w.both(1000, "0x1")
+    w.build()
+    assert leg(w.run()[2])["state"] == "covered"
+    gz = w.raw / "dev" / f"session_{w.S[1]}" / w.ss[w.S]["chunks"][0]["gz"]
+    gz.write_bytes(gzip.compress(gzip.decompress(gz.read_bytes()), mtime=1))
+    what, p2, doc = w.run()
+    assert (what, p2.name, leg(doc)["state"]) == ("written", f"union_{w.S[1]}_{H}_v2.json", "invalid")
+    assert doc["reads"][f"dev/session_{w.S[1]}/pm_{H}_001"]["error"].startswith("mismatch")
