@@ -1483,3 +1483,8 @@ a dedicated witness-only repair test.  Framing: the harness stubs systemd (wrapp
 the remote retry is a capped backoff, not a completion guarantee.  Installer: install_union.sh (the install_mindex.sh
 pattern; adds the session_boot.py link to the installed reviewed copy at /usr/local/lib/rv4prod, pinned
 e3be343b, and the cron line 27,57); harness test_install_union.sh A-I ALL PASS on the box.
+**H1 step 5 INSTALLED 2026-10-23 08:51 UTC** (#173 REVISE -> #173r1 REVISE -> #173r2 APPROVE; the files of 4958d25):
+/home/ubuntu/rv4_quality/union_windows.py (880c8272), union_windows_hourly.sh (31dd2f82), the session_boot.py link,
+cron 27,57; records /home/ubuntu/rv4prod_records/install_union; pushed 5bb7801.  First run 08:57: deferred (the
+heavy lock was held: the m-index batch of :47 runs up to 15 min while the Drive backfill keeps it busy).  Expected
+while the backfill lasts; afterwards the m-index batches are short.
