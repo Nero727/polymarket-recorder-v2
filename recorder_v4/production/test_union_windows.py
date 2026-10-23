@@ -1,0 +1,552 @@
+"""Tests for union_windows.py (H1 r0-r5, #171, #172).  The fixture writes a box tree (session manifests, chunks, day
+seals, coverage files, session_boot records, a segments result), indexes it with the real m-index, then runs the
+producer.  Run: python -m pytest -q test_union_windows.py"""
+import gzip
+import hashlib
+import json
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import chunk_mindex as X  # noqa: E402
+import pmb_ref as P  # noqa: E402
+import union_windows as U  # noqa: E402
+from test_chunk_mindex_backfill import LocalDrive  # noqa: E402
+
+INF = float("inf")
+T0, M0 = 1792072800, 2_590_000_000_000_000        # 2026-10-15 14:00 UTC and its monotonic reading
+H = "2026101514"
+W = T0 + 900                                      # the window 14:15-14:30 (dt 900..1800)
+SLUG = f"btc-updown-15m-{W}"
+UP, DN = "111", "222"
+BOOT, OTHER = "d2137d07-1323-485e-946a-e008e7f6927a", "0aaaaaaa-1323-485e-946a-e008e7f6927a"
+BT, TODAY = T0 - 100000, "20261016"
+
+
+def sha(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+def mono(dt: float) -> int:
+    return M0 + int(round(dt * 1e9))
+
+
+def trade(tx, asset=UP, price="0.5"):
+    return json.dumps({"market": "0xm", "asset_id": asset, "price": price, "size": "1", "fee_rate_bps": "0",
+                       "side": "BUY", "timestamp": "1", "event_type": "last_trade_price", "transaction_hash": tx})
+
+
+def envl(stream, feed, sid, o, dt, p, k="msg"):
+    e = {"v": "raw1", "b": "b" * 64, "s": sid, "st": stream, "f": feed, "e": 1, "o": o, "t": T0 + dt, "m": mono(dt),
+         "k": k, "pt": "text", "n": len(p), "p": p, "pf": 0}
+    return json.dumps(e, separators=(",", ":")) + "\n"
+
+
+def write_chunk(d, ns, stream, sid, hour, part, lines):
+    stem = f"{stream}_{sid}_{hour}_{part:03d}"
+    data = "".join(lines).encode()
+    gz = gzip.compress(data, mtime=0)
+    (d / (stem + ".jsonl.gz")).write_bytes(gz)
+    walls = [json.loads(x)["t"] for x in lines]
+    man = {"gz": stem + ".jsonl.gz", "gz_bytes": len(gz), "gz_sha256": sha(gz), "raw_sha256": sha(data),
+           "raw_lines": len(lines), "first_recv_wall": min(walls), "last_recv_wall": max(walls), "status": "complete",
+           "stream": stream, "part_kept": False, "namespace": ns, "session": sid, "hour": hour, "part": part,
+           "first_ordinal": 1, "last_ordinal": len(lines)}
+    (d / (stem + ".manifest.json")).write_text(json.dumps(man))
+    return man
+
+
+SEAL_KEYS = ("stream", "hour", "part", "gz", "gz_bytes", "gz_sha256", "raw_sha256", "raw_lines", "first_ordinal",
+             "last_ordinal")
+
+
+class World:
+    def __init__(self, tmp: Path):
+        for k in ("raw", "mindex", "cov", "boot", "seals", "seg", "out", "drive"):
+            setattr(self, k, tmp / k)
+        self.ss: dict = {}
+        self.loss: list = []
+        self.cov_status: dict = {}
+
+    def add(self, ns, start, stop=None, tag=None, boot=BOOT, attributed=True, final=None, mono_shift=0):
+        sid = f"{T0 + start}_{tag or ('aa' if ns == 'dev' else 'bb')}"
+        self.ss[(ns, sid)] = {"start": start, "stop": stop, "boot": boot, "attributed": attributed,
+                              "final": final or {}, "msgs": [], "epochs": None, "mono_shift": mono_shift}
+        return ns, sid
+
+    def msg(self, key, dt, p):
+        self.ss[key]["msgs"].append((dt, p))
+
+    def both(self, dt, tx, asset=UP, lag=0.2):
+        self.msg(self.S, dt, trade(tx, asset))
+        self.msg(self.B, dt + lag, trade(tx, asset))
+
+    # ------------------------------------------------------------------ writing the tree
+    def build(self, index=True):
+        for (ns, sid), s in self.ss.items():
+            d = self.raw / ns / f"session_{sid}"
+            d.mkdir(parents=True, exist_ok=True)
+            stream = X.STREAMS[ns]
+            feed = ("PM:" if ns == "dev" else "PMB:") + SLUG
+            lines = [envl(stream, feed, sid, o, dt, p) for o, (dt, p) in enumerate(sorted(s["msgs"]), 1)]
+            s["chunks"] = [write_chunk(d, ns, stream, sid, H, 1, lines)] if lines else []
+            n = s["n"] = max(1, len(lines))
+            man = {"anchor_mono_ns": mono(s["start"]) + s["mono_shift"], "anchor_wall": T0 + s["start"], "clean": True}
+            if s["stop"] is not None:
+                fin = {"state": "closed", "dropped": {}, "unwritten": {}, "rejected_after_close": {}, "failures": {},
+                       "pending": 0, "qsize": 0, "inflight": 0, "ordinal": n,
+                       "accounting": {stream: {"in": n, "out": n, "closes": True}}, **s["final"]}
+                man.update({"final_sink_status": fin, "stopped_wall": float(T0 + s["stop"]),
+                            "clocks_at_stop": {"pairs_wall_mono_ns_perf_ns": [
+                                [float(T0 + s["stop"]), mono(s["stop"]) + s["mono_shift"], 0]]}})
+            (d / "session_manifest.json").write_text(json.dumps(man))
+        self.write_seals()
+        self.write_cov()
+        self.write_boot()
+        self.write_segments()
+        if index:
+            assert X.cmd_ledger(self.raw, self.mindex, self.seals, BT, TODAY) == 0
+            X.cmd_run(self.raw, self.mindex, "a1", 100, 1200, INF)
+            if (self.mindex / ".ledger" / "attempts" / "a1.json").exists():
+                X.settle(self.mindex, "a1", 0, "success")
+
+    def write_seals(self, ordinal_delta=0):
+        for ns in ("dev", "second"):
+            (self.seals / ns).mkdir(parents=True, exist_ok=True)
+            ss = {}
+            for (n2, sid), s in self.ss.items():
+                if n2 != ns:
+                    continue
+                end = {"session_ends_in_day": True, "final_ordinal": s["n"] + ordinal_delta} \
+                    if s["stop"] is not None else {"checked_by_next_seal": True}
+                ss[sid] = {"session": sid, "status": "complete", "adjacency": {"ok": True, "session_starts_in_day": True},
+                           "end": end, "chunks": [{k: c[k] for k in SEAL_KEYS} for c in s["chunks"]]}
+            for day, sessions in (("20261014", {}), ("20261015", ss)):
+                doc = {"day": day, "namespace": ns, "status": "complete", "sessions": sessions}
+                (self.seals / ns / f"{day}.json").write_text(json.dumps(doc))
+
+    def write_cov(self):
+        self.cov.mkdir(parents=True, exist_ok=True)
+        for ns in ("dev", "second"):
+            for k in range(-U.LOOKBACK_H, 2):
+                h, lo, hi = U.hour_add(H, k), 3600 * k, 3600 * (k + 1)
+                sess = {}
+                for (n2, sid), s in self.ss.items():
+                    stop = s["stop"] if s["stop"] is not None else 7200
+                    if n2 != ns or stop <= lo or s["start"] >= hi:
+                        continue
+                    eps = s["epochs"] if s["epochs"] is not None else [(s["start"] + 1, stop - 1)]
+                    feed = {}
+                    for i, (a, b) in enumerate(eps, 1):
+                        if b < lo or a >= hi:
+                            continue
+                        feed[str(i)] = {"open_m": mono(a) if lo <= a < hi else None,
+                                        "term_m": mono(b) if lo <= b < hi else None,
+                                        "last_env_m": mono(min(b, hi - 1)), "m_missing": False}
+                    fname = ("PM:" if ns == "dev" else "PMB:") + SLUG
+                    sess[f"session_{sid}"] = {"status": self.cov_status.get((ns, sid, h), "ok"),
+                                              "feeds": {fname: {"epochs": feed}}}
+                (self.cov / f"coverage_{ns}_{h}.json").write_text(json.dumps({"namespace": ns, "hour": h,
+                                                                             "sessions": sess}))
+
+    def write_boot(self):
+        self.boot.mkdir(parents=True, exist_ok=True)
+        by: dict = {}
+        for (ns, sid), s in self.ss.items():
+            if s["attributed"]:
+                unit = "recorder_v4" if ns == "dev" else "recorder_v4_aux"
+                by.setdefault(s["boot"], {}).setdefault(unit, []).append(f"{ns}/session_{sid}")
+        recs = []
+        for i, (boot, units) in enumerate(sorted(by.items())):
+            u = {n: ({"status": "observed", "pid": 10 + i, "start_ticks": 5, "sessions": sorted(units[n])}
+                     if n in units else {"status": "inactive"}) for n in ("recorder_v4", "recorder_v4_aux")}
+            recs.append({"format": 2, "generation": "0" * 32, "boot_id": boot, "t": float(T0), "m_ns": 1,
+                         "reason": "change", "units": u})
+        (self.boot / "session_boot_20261015.jsonl").write_text(
+            "".join(json.dumps(r, sort_keys=True) + "\n" for r in recs))
+
+    def write_segments(self):
+        S = self.S[1]
+        d = self.seg / f"session_{S}"
+        d.mkdir(parents=True, exist_ok=True)
+        recs = [{"feed": "PM:" + SLUG, "epoch": 1, "asset": a, "start": {"o": 1, "i": 0, "m": mono(onset - 5)},
+                 "end": {"o": 2, "i": 0, "m": mono(end)}, "end_reason": "loss", "loss_onset_lower": {"o": 1,
+                                                                                                    "m": mono(onset)}}
+                for a, onset, end in self.loss]
+        data = gzip.compress("".join(json.dumps(r) + "\n" for r in recs).encode(), mtime=0)
+        sf = f"segments_{S}_{H}.segments.jsonl.gz"
+        (d / sf).write_bytes(data)
+        res = {"session": S, "hour": H, "status": "validated",
+               "windows": [{"window_ts": W, "status": "validated", "slug": SLUG,
+                            "mapped": {"m0": mono(900), "m1": mono(1800)},
+                            "legs": [{"leg": "UP", "asset": UP}, {"leg": "DN", "asset": DN}]}],
+               "segments_file": {"file": sf, "sha256": sha(data)}}
+        self.result = d / f"segments_{S}_{H}.json"
+        self.result.write_text(json.dumps(res))
+
+    def run(self, transport=None, scratch=None):
+        inp = U.Inputs(self.raw, self.mindex, self.cov, self.boot, self.seals, today=TODAY)
+        return U.produce(self.result, self.out, inp, U.Reader(self.raw, transport, scratch))
+
+
+def leg(doc, name="UP"):
+    return next(L for L in doc["windows"][0]["legs"] if L["leg"] == name)
+
+
+@pytest.fixture
+def w(tmp_path):
+    wd = World(tmp_path)
+    wd.S = wd.add("dev", -3600, 7200)
+    wd.B = wd.add("second", -3599, 7200)
+    return wd
+
+
+# ------------------------------------------------------------------ the matching
+def test_trades_seen_by_both_are_pairs_and_the_leg_is_covered(w):
+    for i, dt in enumerate((1000, 1200, 1500)):
+        w.both(dt, f"0x{i}")
+    w.both(1300, "0xd", asset=DN)
+    w.build()
+    what, p, doc = w.run()
+    up, dn = leg(doc, "UP"), leg(doc, "DN")
+    assert what == "written" and p.name == f"union_{w.S[1]}_{H}_v1.json"
+    assert (up["state"], up["counts"]) == ("covered", {"pair": 3, "main_only": 0, "backup_only": 0, "near_pairs": 0})
+    assert (dn["state"], dn["counts"]["pair"]) == ("covered", 1)
+    assert up["backup_sessions"] == [w.B[1]] and up["x_ns"] == 60 * 10 ** 9 and up["main_gaps"] == []
+    assert doc["main_session"]["state"] == "complete" and doc["main_session"]["boot_id"] == BOOT
+    assert {v["via"] for v in doc["reads"].values()} == {"box gz"}
+
+
+def test_singles_and_near_pairs(w):
+    w.msg(w.S, 1000, trade("0xa"))
+    w.msg(w.B, 1100, trade("0xb"))
+    w.both(1200, "0xc", lag=-3)                                    # the backup first
+    w.both(1300, "0xe", lag=6)                                     # paired, more than DELTA/2 apart
+    w.build()
+    up = leg(w.run()[2])
+    assert up["state"] == "covered"
+    assert up["counts"] == {"pair": 2, "main_only": 1, "backup_only": 1, "near_pairs": 1}
+
+
+def test_a_pair_belongs_to_the_window_of_its_first_receipt(w):
+    w.both(899.5, "0xe", lag=1)                                    # first receipt before m0: not W's
+    w.both(1799.5, "0xf", lag=1)                                   # first receipt before m1: W's
+    w.msg(w.B, 900, trade("0xg"))                                  # exactly m0: W's
+    w.build()
+    assert leg(w.run()[2])["counts"] == {"pair": 1, "main_only": 0, "backup_only": 1, "near_pairs": 0}
+
+
+def test_repeated_identities_follow_the_greedy(w):
+    w.msg(w.S, 1000, trade("0xr"))
+    w.msg(w.S, 1003, trade("0xr"))
+    w.msg(w.B, 1001, trade("0xr"))
+    w.build()
+    up = leg(w.run()[2])
+    assert up["counts"]["pair"] == 1 and up["counts"]["main_only"] == 1 and up["segments"] == 1
+
+
+def test_a_chain_past_the_first_context_grows_it(w):
+    for i in range(11):                                            # 1790 .. 1880, 9 s apart: open at X = 60 s
+        w.both(1790 + 9 * i, "0xc", lag=0.1)
+    w.build()
+    up = leg(w.run()[2])
+    assert (up["state"], up["x_ns"], up["counts"]["pair"]) == ("covered", 120 * 10 ** 9, 2)   # 1790 and 1799
+
+
+def test_a_chain_longer_than_600_s_is_not_eligible(w):
+    for i in range(71):
+        w.msg(w.S, 1000 + 9 * i, trade("0xl"))
+    w.build()
+    up = leg(w.run()[2])
+    assert up["state"] == "not_eligible" and "span more than 600 s" in up["reasons"][0]
+
+
+def test_closure_between_backup_sessions_is_unknown(w):
+    del w.ss[w.B]
+    w.B = w.add("second", -3599, 1795)
+    w.add("second", 1796, 7200, tag="cc")
+    w.both(1790, "0xz", lag=0.1)
+    w.build()
+    up = leg(w.run()[2])
+    assert up["state"] == "unknown" and "outside one backup session" in up["reasons"][0]
+
+
+# ------------------------------------------------------------------ coverage
+def test_the_backup_covers_a_main_gap(w):
+    w.ss[w.S]["epochs"] = [(-3599, 1100), (1110, 7199)]
+    w.build()
+    up = leg(w.run()[2])
+    assert up["state"] == "covered" and up["main_gaps"] == [[mono(1100), mono(1110)]] and up["residue"] == []
+
+
+def test_gaps_of_both_at_once_are_a_residue(w):
+    w.ss[w.S]["epochs"] = [(-3599, 1100), (1110, 7199)]
+    w.ss[w.B]["epochs"] = [(-3598, 1105), (1108, 7199)]
+    w.build()
+    up = leg(w.run()[2])
+    assert up["state"] == "not_eligible" and up["residue"] == [[mono(1105), mono(1108)]]
+
+
+def test_a_loss_bracket_of_the_leg_is_a_main_gap(w):
+    w.loss = [(UP, 1200, 1210)]
+    w.ss[w.B]["epochs"] = [(-3598, 1205), (1207, 7199)]
+    w.build()
+    doc = w.run()[2]
+    assert leg(doc, "UP")["state"] == "not_eligible" and leg(doc, "UP")["residue"] == [[mono(1205), mono(1207)]]
+    assert leg(doc, "DN")["state"] == "covered"
+
+
+def test_an_epoch_opened_before_the_lookback_is_unknown(w):
+    del w.ss[w.S]
+    w.S = w.add("dev", -5 * 3600, 7200)
+    w.build()
+    up = leg(w.run()[2])
+    assert up["state"] == "unknown" and any("no open record back to" in r for r in up["reasons"])
+
+
+def test_an_absent_coverage_file_is_unknown_and_a_new_version_follows(w):
+    w.build()
+    what, p1, doc = w.run()
+    assert leg(doc)["state"] == "covered"
+    assert w.run()[0] == "unchanged"
+    (w.cov / f"coverage_dev_{U.hour_add(H, 1)}.json").unlink()
+    what, p2, doc = w.run()
+    assert what == "written" and p2.name.endswith("_v2.json") and doc["supersedes"]["file"] == p1.name
+    assert leg(doc)["state"] == "unknown" and any("absent" in r for r in leg(doc)["reasons"])
+
+
+def test_a_session_hour_that_is_not_ok_is_unknown(w):
+    w.cov_status[("second", w.B[1], H)] = "partial"
+    w.build()
+    up = leg(w.run()[2])
+    assert up["state"] == "unknown" and any("is partial" in r for r in up["reasons"])
+
+
+# ------------------------------------------------------------------ the evidence of the sessions (#172)
+def test_an_open_main_session_is_unknown(w):
+    w.ss[w.S]["stop"] = None
+    w.build()
+    up = leg(w.run()[2])
+    assert up["state"] == "unknown" and "session open" in up["reasons"][0]
+
+
+def test_an_unclean_final_sink_is_unknown(w):
+    w.ss[w.S]["final"] = {"dropped": {"pm": 1}}
+    w.build()
+    up = leg(w.run()[2])
+    assert up["state"] == "unknown" and "dropped not empty" in up["reasons"][0]
+
+
+def test_an_end_ordinal_that_is_not_the_final_sinks_is_invalid(w):
+    w.build()
+    w.write_seals(ordinal_delta=5)
+    up = leg(w.run()[2])
+    assert up["state"] == "invalid" and "end ordinal" in up["reasons"][0]
+
+
+def test_unindexed_chunks_are_unknown(w):
+    w.both(1000, "0x1")
+    w.build(index=False)
+    up = leg(w.run()[2])
+    assert up["state"] == "unknown" and "not indexed yet" in up["reasons"][0]
+
+
+def test_a_gz_that_is_not_the_sealed_chunk_is_invalid(w):
+    w.both(1000, "0x1")
+    w.build()
+    gz = w.raw / "dev" / f"session_{w.S[1]}" / w.ss[w.S]["chunks"][0]["gz"]
+    gz.write_bytes(gzip.compress(gzip.decompress(gz.read_bytes()), mtime=1))
+    up = leg(w.run()[2])
+    assert up["state"] == "invalid" and "not the sealed chunk" in up["reasons"][0]
+
+
+def test_a_payload_that_does_not_parse_is_invalid_but_the_heartbeat_reply_is_not(w):
+    w.both(1000, "0x1")
+    w.msg(w.S, 1001, "PONG")
+    w.build()
+    assert leg(w.run()[2])["state"] == "covered"
+
+
+def test_a_malformed_payload_is_invalid(w):
+    w.both(1000, "0x1")
+    w.msg(w.S, 1001, "not json {")
+    w.build()
+    up = leg(w.run()[2])
+    assert up["state"] == "invalid" and "does not parse" in up["reasons"][0]
+
+
+def test_a_backup_of_another_boot_is_excluded_and_its_absence_closes_nothing(w):
+    w.ss[w.B]["boot"] = OTHER
+    w.both(1000, "0x1")
+    w.build()
+    up = leg(w.run()[2])
+    assert up["excluded_sessions"] == [{"session": w.B[1], "boot_id": OTHER}] and up["backup_sessions"] == []
+    assert up["state"] == "unknown" and "outside one backup session" in up["reasons"][0]   # #171 R1
+
+
+def test_an_unattributed_backup_is_unknown(w):
+    w.ss[w.B]["attributed"] = False
+    w.build()
+    up = leg(w.run()[2])
+    assert up["state"] == "unknown" and "not attributed" in up["reasons"][0]
+
+
+def test_a_session_of_another_boot_is_set_aside_by_wall_time_whatever_its_clock(w):
+    w.add("second", -90000, -86000, tag="dd", attributed=False, mono_shift=90000 * 10 ** 9)   # its clock overlaps W's
+    w.build()
+    assert leg(w.run()[2])["state"] == "covered"
+
+
+def test_a_session_ended_without_a_final_status_is_bounded_by_its_successor(w):
+    w.add("second", -7000, None, tag="cc", attributed=False)       # crashed long before W; B is its successor
+    w.build()
+    assert leg(w.run()[2])["state"] == "covered"
+
+
+def test_a_crashed_session_that_may_reach_the_window_is_unknown(w):
+    w.ss[w.B]["stop"] = None                                       # crashed; its successor starts after W
+    w.add("second", 3000, 7200, tag="cc")
+    w.build()
+    up = leg(w.run()[2])
+    assert up["state"] == "unknown" and "ended without a final status" in up["reasons"][0]
+
+
+# ------------------------------------------------------------------ reads, versions, the runner
+def test_a_compacted_backup_chunk_is_read_by_its_verified_rebuild(w, monkeypatch):
+    for i, dt in enumerate((1000, 1200)):
+        w.both(dt, f"0x{i}", lag=0.05)
+    w.build()
+    monkeypatch.setattr(P, "free_bytes", lambda p: 10 ** 13)
+    assert P.compact(str(w.raw), emit=lambda x: None)["done"] == 1
+    sd = w.raw / "second" / f"session_{w.B[1]}"
+    gz = sd / w.ss[w.B]["chunks"][0]["gz"]
+    gz.unlink()
+    Path(str(gz).replace(".jsonl.gz", ".manifest.json")).unlink()
+    doc = w.run()[2]
+    assert leg(doc)["counts"]["pair"] == 2
+    assert doc["reads"][f"second/session_{w.B[1]}/pmb_{H}_001"]["via"] == "box rebuild"
+
+
+def test_a_main_chunk_that_left_the_box_is_read_from_drive(w, monkeypatch):
+    w.both(1000, "0x1")
+    w.build()
+    sd = w.raw / "dev" / f"session_{w.S[1]}"
+    dst = w.drive / "dev" / sd.name
+    dst.mkdir(parents=True)
+    gz = sd / w.ss[w.S]["chunks"][0]["gz"]
+    gz.replace(dst / gz.name)
+    monkeypatch.setattr(X, "RESERVE_B", 0)
+    doc = w.run(LocalDrive(w.drive), X.Scratch(w.out, "t1"))[2]
+    assert leg(doc)["state"] == "covered" and leg(doc)["counts"]["pair"] == 1
+    assert doc["reads"][f"dev/session_{w.S[1]}/pm_{H}_001"]["via"] == "drive gz"
+
+
+def test_a_chunk_on_neither_the_box_nor_drive_is_unknown(w):
+    w.both(1000, "0x1")
+    w.build()
+    (w.raw / "dev" / f"session_{w.S[1]}" / w.ss[w.S]["chunks"][0]["gz"]).unlink()
+    up = leg(w.run()[2])
+    assert up["state"] == "unknown" and "could not be read" in up["reasons"][0]
+
+
+def mk_for(w):
+    def mk(cache=None):
+        return (U.Inputs(w.raw, w.mindex, w.cov, w.boot, w.seals, today=TODAY, cache=cache), U.Reader(w.raw))
+    return mk
+
+
+def attempt(w):
+    return json.loads(U.attempt_file(w.out, w.S[1], H).read_text())
+
+
+def test_the_runner_skips_settled_results(w, capsys):
+    w.both(1000, "0x1")
+    w.build()
+    assert U.cmd_run(w.seg, w.out, mk_for(w), 4, INF) == 0
+    d = w.out / f"session_{w.S[1]}"
+    assert [p.name for p in d.glob("union_*.json")] == [f"union_{w.S[1]}_{H}_v1.json"]
+    assert U.settled(d / f"union_{w.S[1]}_{H}_v1.json")
+    capsys.readouterr()
+    assert U.cmd_run(w.seg, w.out, mk_for(w), 4, INF) == 0
+    assert capsys.readouterr().out == "" and len(list(d.glob("union_*.json"))) == 1
+
+
+def test_an_unchanged_result_that_read_chunks_backs_off_one_blocked_before_reading_does_not(w, monkeypatch):
+    w.ss[w.B]["attributed"] = False                                # unknown before any chunk is read
+    w.both(1000, "0x1")
+    w.build()
+    U.cmd_run(w.seg, w.out, mk_for(w), 4, INF)
+    a = attempt(w)
+    assert (a["outcome"], a["read_chunks"], a["streak"]) == ("written", False, 0) and a["next_due"] <= time.time()
+    U.cmd_run(w.seg, w.out, mk_for(w), 4, INF)
+    a = attempt(w)
+    assert (a["outcome"], a["streak"], a["attempts"]) == ("unchanged", 0, 2)          # due again at the next run
+    w.ss[w.B]["attributed"] = True
+    w.ss[w.B]["epochs"] = [(-3598, 1105)]                          # read, then unknown: an epoch without its end hour
+    w.cov_status[("second", w.B[1], U.hour_add(H, 1))] = "partial"
+    w.write_boot()
+    w.write_cov()
+    U.cmd_run(w.seg, w.out, mk_for(w), 4, INF)
+    U.cmd_run(w.seg, w.out, mk_for(w), 4, INF)                     # not due: nothing new
+    a = attempt(w)
+    assert (a["outcome"], a["read_chunks"], a["attempts"]) == ("written", True, 3)
+    monkeypatch.setattr(U.time, "time", lambda: a["next_due"] + 1)
+    U.cmd_run(w.seg, w.out, mk_for(w), 4, INF)
+    a2 = attempt(w)
+    assert (a2["outcome"], a2["streak"]) == ("unchanged", 1)
+    assert a2["next_due"] == pytest.approx(a["next_due"] + 1 + U.RETRY_S, abs=1)
+
+
+
+def test_a_result_that_raises_is_recorded_and_the_others_still_run(w):
+    w.both(1000, "0x1")
+    w.build()
+    bad = w.seg / "session_1792000000_ee"
+    bad.mkdir()
+    (bad / f"segments_1792000000_ee_{U.hour_add(H, -30)}.json").write_text("{not json")
+    assert U.cmd_run(w.seg, w.out, mk_for(w), 4, INF) == 2
+    e = json.loads(U.attempt_file(w.out, "1792000000_ee", U.hour_add(H, -30)).read_text())
+    assert e["outcome"] == "error" and e["next_due"] > time.time() + U.ERROR_RETRY_S - 5
+    assert (w.out / f"session_{w.S[1]}" / f"union_{w.S[1]}_{H}_v1.json").exists()
+
+
+def test_a_run_killed_inside_a_result_leaves_a_backed_off_marker(w, monkeypatch):
+    w.both(1000, "0x1")
+    w.build()
+
+    def killed(*a, **k):
+        raise KeyboardInterrupt                                    # not caught by the runner: like SIGKILL
+    monkeypatch.setattr(U, "produce", killed)
+    with pytest.raises(KeyboardInterrupt):
+        U.cmd_run(w.seg, w.out, mk_for(w), 4, INF)
+    a = attempt(w)
+    assert (a["outcome"], a["streak"]) == ("started", 1) and a["next_due"] > time.time() + U.ERROR_RETRY_S - 5
+    monkeypatch.undo()
+    U.cmd_run(w.seg, w.out, mk_for(w), 4, INF)                     # not due: the others would run first
+    assert attempt(w)["outcome"] == "started"
+    monkeypatch.setattr(U.time, "time", lambda: a["next_due"] + 1)
+    U.cmd_run(w.seg, w.out, mk_for(w), 4, INF)
+    b = attempt(w)
+    assert (b["outcome"], b["streak"], b["attempts"]) == ("written", 0, 2)
+
+
+def test_malformed_session_boot_evidence_is_invalid(w):
+    w.build()
+    with open(w.boot / "session_boot_20261015.jsonl", "a") as fh:
+        fh.write('{"format": 2}\n')
+    up = leg(w.run()[2])
+    assert up["state"] == "invalid" and "session_boot" in up["reasons"][0]
+
+
+def test_bound_inputs_cover_the_evidence(w):
+    w.both(1000, "0x1")
+    w.build()
+    b = w.run()[2]["bound"]
+    keys = list(b)
+    assert any(k.endswith("20261015.json") for k in keys) and any(k.endswith("session_manifest.json") for k in keys)
+    assert b[f"mindex_record:dev/session_{w.S[1]}/pm_{H}_001"] == "written"
+    assert b[f"session_boot:dev/session_{w.S[1]}"]["boot_id"] == BOOT
+    assert any("coverage_second_" in k for k in keys) and any(k.endswith(".segments.jsonl.gz") for k in keys)

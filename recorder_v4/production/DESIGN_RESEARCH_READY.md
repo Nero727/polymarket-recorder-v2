@@ -1344,3 +1344,60 @@ complete evidence.
 - Cost: union windows of the running main session wait until its next planned restart; those of 10-17..10-22 (S1 =
   1792238196_b6ad44f2, closed cleanly 10-22 06:34) can be produced once their backfill is indexed.  A recorder-side
   frontier (B with R2-R3) stays a later option, not part of this build.
+  Correction (found while building): S1's final SINK is clean, but its manifest says `clean: false`: at the stop
+  (the needrestart restart, 10-22 06:34:12) the Binance-trade producer did not stop within the shutdown budget
+  ("producers_stopped": {"stop BIN_TRADE": false}, journal), so the recorder exited 3.  The sink accounting closes
+  for every stream (pm 153,545,897 in = out), nothing dropped, unwritten or rejected after close.
+
+**H1 step 5 build (union_windows.py, union_windows_hourly.sh; for QMS #173 code review).**  Built to C1-C6 with
+#171 R1-R4 and the #172 decision.  Choices made against the box's real files while building:
+- K1 Final sink, not the manifest's `clean` flag (#172's wording): a session is closed when final_sink_status is
+  state closed with every stream's accounting closing (in == out), nothing dropped, unwritten, rejected after close
+  or failed, pending/qsize/inflight 0 and an integer ordinal; its stop is the earliest monotonic reading of
+  clocks_at_stop.  The flag is recorded beside it (main_session.manifest_clean).  It also covers producer stops, which
+  say nothing about the PM sink's completeness.  QUESTION Q1 below.
+- K2 Wall time first.  A session's monotonic span is comparable only within its boot, and a pre-reboot session's
+  span overlaps today's numbers (second/session_1792221447: mono 9.9e9..1.66e13, inside S1's span).  Backup
+  candidates are first set aside when their wall time [id time, stopped_wall or bound] is disjoint from the window's
+  [window_ts - 2,450 s, window end + 2,450 s] (the largest context, 650 s, plus 1,800 s slack); only the rest are
+  compared by monotonic span and attribution.
+- K3 Sessions that ended without a final status.  The boot-time aux session 1792238195_ae2b052e was OOM-killed
+  10-18 14:33 (the known aux OOM, fixed since); it has no final status and predates session_boot, so under C3 it
+  "reaches" every later window and blocks all of them as unattributed.  Bound used: raw_capture's NamespaceLock is an
+  exclusive flock held for the writer's lifetime ("one live writer per namespace", B2), and a session directory is
+  created only after taking it; so a session without a final status that has a later session in its namespace had
+  lost its writer before that session began (here 1792334019_a7051447, whose manifest records recovering the dead
+  session's spools).  Its data lies before the later session's id time + 300 s (the id is taken just before the
+  lock).  Such a session is `ended`: irrelevant when outside the window's wall range, else `unknown`.  With no later
+  session it is open.
+- K4 The text "PONG" message: the venue's reply to the recorder's text heartbeat PING arrives as an ordinary text
+  message (make_v4.py, analyse_capture.py); it is skipped.  Every other payload of a wanted feed must parse (else
+  `invalid`).  On hour 2026102205, 189 PONGs in one chunk and no other non-JSON payload.
+- K5 No included backup session: closure needs backup absence inside one included backup session (#171 R1), so a
+  window with a trade and no backup of S's boot is `unknown`, never main-only covered.
+- K6 Binding (#171 R3): files by sha256 (segments result and file, seals, session manifests, coverage files of
+  H-3..H+1 of every session used, m-index entries); m-index records by their state (they are rewritten as attempts
+  accrue); session_boot by the evidence line (file, offset, sha256, boot) of each session consulted plus a digest of
+  the conflicts list (the day files grow by heartbeats).  The dependency digest covers these and the tool's sha256;
+  publication is union_<S>_<H>_v<k>.json, a new version only on a changed digest.
+- K7 Context steps 60, 120, 240, 480, 640 s; a segment whose READ occurrences span more than 600 s is not_eligible
+  (#171 R2); one still open at 640 s is `unknown`.
+- K8 Runner (C6 simplified): no separate per-hour ledger; each result has an attempt record.  A result whose every
+  leg is decided (no `unknown`) by this tool version is settled and skipped.  Due rules: blocked before any chunk
+  read (open session, pending seal or index): every run; read and unchanged: 6 h, doubling, at most 7 days; read and
+  changed: 1 h; raised: 1 h doubling; a `started` marker written before each result backs off a run killed inside it
+  (so a result that always gets killed cannot starve the others).  At most 3 results that read chunks per run; none
+  started within 450 s of the deadline (one hour measured 241-346 s).  Scope as C6: 300 MiB, half a core, RuntimeMaxSec 900, cutoff 23:58, cron
+  27,57, the heavy lock held by the Python process (busy: exit 75, deferred); a killed run's scratch is removed under
+  the lock.
+- Real data (probe with the index requirement relaxed to the chunks indexed so far, probe code only): hour
+  2026102205 of S1 with backup 1792626724_cfd5bc45, 5 main chunks (box gz) and 5 backup chunks (box rebuild), 241 s
+  at half a core: all 8 legs `covered`, every trade a pair (98 to 560 per leg), no single.  Window 1792645200 shows
+  the union's use: main has 7 gaps of about 0.15 s (1.16 s in all; the main tape alone is not covered there), the
+  backup covers each.  Hour 2026102204 (same sessions), 346 s, peak RSS 74 MiB under the 300 MiB cap: all 8 legs
+  `covered`; window 1792643400 has 2 backup-only notifications (UP) and 1 main-only (DN) beside 120 and 231 pairs,
+  with a 0.68 s main gap and a 0.39 s backup gap that do not meet.
+- Status: S1 has 197 pm chunks `gone` awaiting the Drive backfill, so all S1 windows are `unknown` (index pending)
+  until it completes; S2 windows are `unknown` (session open) until the next planned restart.
+Questions (#173): Q1 K1 (sink cleanliness, the flag recorded) acceptable, or must manifest `clean` be true?  Q2 K3's
+successor bound from the namespace lock?  Q3 K2's wall pre-filter and slack?  Q4 K8's runner in place of C6's ledger?
