@@ -59,6 +59,21 @@ read; a mismatch, a missing chunk, a view without pm chunks, or (book_m) an anch
 asset raises IntegrityError.  A non-eligible item raises NotEligible unless override=Override(reason) is given.
 export(dest_dir, items, roots, override=None) writes events.jsonl.gz and manifest.json (E4).  An export with an
 override is `status: nonconforming`, and its file names end in .nonconforming.
+trades_tape_union (label format 4; H1, #174 L5 with R1-R2): roots also union (the producer's output), health, ntp,
+seals2, and for the recomputation union_raw (the raw base: dev and second), union_mindex and union_seals (the seal
+base).  select(): the inputs segments_gate, coverage_dev, seal, union_record, seal_second (every day W touches) and
+chain_check_union, and per leg the union record's state (covered -> eligible); freshness also re-hashes the union,
+health, ntp and seals2 keys, refuses a newer union version of the hour, and revalidates each union record's whole
+dependency generation through union_windows.revalidate (coverage, seals, m-index states, boot evidence, added
+sessions).  events(): IntegrityError unless the union record is the label's (sha256), the newest of its hour, made
+by the union_windows.py the reader imports (tool_sha256), and its dependencies revalidate; then the leg is recomputed
+through union_windows.leg_tape (every producer gate, the verified reads, the canonical matching) and its binding (S,
+H, W, m0, m1, slug, asset, the segments result's sha256, matching, DELTA, the context steps, the coordinate order) and
+its leg (state, reasons, counts, outputs_sha256, backup_sessions) must equal the pinned record and the label; the
+dependencies are revalidated once more before the first output.  Each output: m (its first receipt), provenance
+(pair, main_only, backup_only), m_main, m_backup, identity_sha256 and the event.  The recomputation reads the chunks
+on the box only (an older hour needs its chunks restored).  A historical read is held to the same checks: it
+reproduces the pinned evidence or refuses.
 """
 from __future__ import annotations
 
@@ -76,8 +91,8 @@ from pathlib import Path
 from typing import Iterator, Optional
 
 RULE = "r2"
-USES = ("book_m", "trades_tape_main", "binance_trades")
-REFUSED = {"trades_tape_backup": "not supported: the union tape of H1 (not built yet) replaces it"}
+USES = ("book_m", "trades_tape_main", "binance_trades", "trades_tape_union")
+REFUSED = {"trades_tape_backup": "not supported: the union tape of H1 (trades_tape_union) replaces it"}
 LEGLESS = ("binance_trades",)
 WINDOW_S, PRE_S = 900, 120
 LABEL_RE = re.compile(r"^eligibility_(?P<hour>\d{10})_v(?P<k>[1-9]\d*)\.json$")
@@ -85,7 +100,13 @@ SHA_RE = re.compile(r"[0-9a-f]{64}")
 STATE_OF_INPUT = {"invalid": "invalid", "missing": "unknown", "failed": "not_eligible", "passed": "eligible"}
 PRECEDENCE = ("invalid", "unknown", "stale", "not_eligible", "eligible")
 STATEMENTS = {"passed": ("checked_no_certain_misses_main", "not_checked"), "failed": ("checked_certain_misses_main",)}
-IRRELEVANT_ROOTS = {"book_m": ("chain", "bw"), "trades_tape_main": ("bw",), "binance_trades": ("chain",)}
+STATEMENTS_UNION = {"passed": ("checked_no_certain_misses_union", "not_checked"),
+                    "failed": ("checked_certain_misses_union",)}
+UNION_ROOTS = ("union", "health", "ntp", "seals2")
+IRRELEVANT_ROOTS = {"book_m": ("chain", "bw") + UNION_ROOTS, "trades_tape_main": ("bw",) + UNION_ROOTS,
+                    "binance_trades": ("chain",) + UNION_ROOTS, "trades_tape_union": ("bw",)}
+UNION_LEG = {"covered": "eligible", "not_eligible": "not_eligible", "unknown": "unknown", "invalid": "invalid"}
+COORDINATES = "(m, source 0 main / 1 backup, session, hour, part, line, event index)"
 
 
 class NotEligible(Exception):
@@ -186,7 +207,7 @@ def stale_keys(doc: dict, roots: dict, hour: str, use: str = "book_m") -> list:
     out = []
     gen = doc["evidence_generation"]
     for key, rec in gen.items():
-        if key.startswith("drive:") or key.partition(":")[0] in IRRELEVANT_ROOTS[use]:
+        if key.startswith(("drive:", "drive2:")) or key.partition(":")[0] in IRRELEVANT_ROOTS[use]:
             continue
         p = resolve(roots, key)
         cur = sha256(p) if p.exists() else None
@@ -199,7 +220,65 @@ def stale_keys(doc: dict, roots: dict, hour: str, use: str = "book_m") -> list:
         key = f"seg:{p.relative_to(seg).as_posix()}"
         if key not in gen:
             out.append(key)
+    if use == "trades_tape_union":
+        out += union_stale(doc, roots, hour)
     return out
+
+
+def union_roots(roots: dict) -> dict:
+    """The union use's roots; one not given is taken from the producer's layout (eligibility.py's defaults): union,
+    health, ntp and mindex beside seg, seals2 and the seal base beside seals, the raw base above raw."""
+    r = dict(roots)
+    seg, seals, raw = Path(r["seg"]), Path(r["seals"]), Path(r["raw"])
+    for k, v in (("union", seg.parent / "union"), ("health", seg.parent / "health"), ("ntp", seg.parent / "ntp"),
+                 ("seals2", seals.parent / "second"), ("union_raw", raw.parent),
+                 ("union_mindex", seg.parent / "mindex"), ("union_seals", seals.parent)):
+        r.setdefault(k, str(v))
+    return r
+
+
+def uw():
+    """The union producer module beside this reader (the reviewed union_windows.py)."""
+    import sys as _sys
+    here = str(Path(__file__).resolve().parent)
+    if here not in _sys.path:
+        _sys.path.insert(0, here)
+    import union_windows
+    return union_windows
+
+
+def union_inputs(roots: dict):
+    U = uw()
+    return U.Inputs(Path(roots["union_raw"]), Path(roots["union_mindex"]), Path(roots["cov"]), Path(roots["health"]),
+                    Path(roots["union_seals"]))
+
+
+def union_stale(doc: dict, roots: dict, hour: str) -> list:
+    """#174 R1: a union version of the hour the generation lacks; a union record whose dependency generation no longer
+    revalidates."""
+    out, gen = [], doc["evidence_generation"]
+    un = Path(roots["union"])
+    for p in un.glob(f"session_*/union_*_{hour}_v*.json"):
+        key = f"union:{p.relative_to(un).as_posix()}"
+        if key not in gen:
+            out.append(key)
+    files = sorted({x["file"] for w in doc["windows"] if isinstance(w.get("trades_tape_union"), dict)
+                    for x in w["trades_tape_union"].get("inputs") or []
+                    if x.get("kind") == "union_record" and x.get("sha256")})
+    for key in files:
+        why = union_dependency_problem(resolve(roots, key), roots)
+        if why:
+            out.append(f"{key}#{why}")
+    return out
+
+
+def union_dependency_problem(p: Path, roots: dict) -> Optional[str]:
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "unreadable"
+    why = uw().revalidate(d.get("bound") or {}, union_inputs(roots), d)
+    return None if why is None else f"dependency {why}"
 
 
 def worst(states: list) -> str:
@@ -214,12 +293,16 @@ def required(use: str, w: int) -> set:
         return {("segments_result", None)} | {("coverage_dev", h) for h in hs} | {("seal", h[:8]) for h in hs}
     if use == "binance_trades":
         return {("segments_gate", None), ("coverage_dev", hour), ("seal", hour[:8]), ("bin_windows", None)}
+    if use == "trades_tape_union":
+        days = {hour_of(w - PRE_S)[:8], hour_of(w + WINDOW_S - 1)[:8]}
+        return {("segments_gate", None), ("coverage_dev", hour), ("seal", hour[:8]), ("union_record", None),
+                ("chain_check_union", None)} | {("seal_second", d) for d in days}
     return {("segments_gate", None), ("coverage_dev", hour), ("seal", hour[:8]), ("chain_check_main", None)}
 
 
 def key_of(x: dict) -> tuple:
     k = x.get("kind")
-    return k, (x.get("hour") if k == "coverage_dev" else x.get("day") if k == "seal" else None)
+    return k, (x.get("hour") if k == "coverage_dev" else x.get("day") if k in ("seal", "seal_second") else None)
 
 
 def evaluate(win: dict, leg: Optional[str], use: str = "book_m") -> tuple:
@@ -251,6 +334,21 @@ def evaluate(win: dict, leg: Optional[str], use: str = "book_m") -> tuple:
         part = "admitted"
     elif use in LEGLESS:                                              # no derived per-leg part: the inputs decide
         return worst(states), reasons
+    elif use == "trades_tape_union":
+        chain = next((x for x in inputs if x.get("kind") == "chain_check_union"), None)
+        if chain is not None and chain.get("state") in STATEMENTS_UNION \
+                and (chain.get("statement") not in STATEMENTS_UNION[chain["state"]]
+                     or chain["statement"] != sec.get("statement")):
+            states.append("invalid")
+            reasons.append({"input": "chain_check_union", "state": "its statement does not match its state"})
+        if up.get("segments_gate") == "passed" and up.get("union_record") == "passed":
+            lg = (sec.get("legs") or {}).get(leg)
+            s = "invalid" if lg is None else UNION_LEG.get(lg.get("state"), "invalid")
+            states.append(s)
+            if s != "eligible":
+                reasons.append({"input": "union", "state": (lg or {}).get("state", f"leg {leg} absent"),
+                                "detail": (lg or {}).get("reasons")})
+        return worst(states), reasons
     else:
         chain = next((x for x in inputs if x.get("kind") == "chain_check_main"), None)
         if chain is not None and chain.get("state") in STATEMENTS \
@@ -276,6 +374,8 @@ def select(label_dir, roots: dict, start_ts: float, end_ts: float, use: str = "b
         raise ValueError(f"use {use!r} is {REFUSED[use]}")
     if use not in USES:
         raise ValueError(f"use {use!r} is not supported in rule {RULE} (supported: {', '.join(USES)})")
+    if use == "trades_tape_union":
+        roots = union_roots(roots)
     historical = as_of is not None                                    # one mode decision (R1)
     if historical and not isinstance(as_of, dict):
         raise ValueError("as_of must be a dict {hour: label sha256}")
@@ -317,7 +417,7 @@ def select(label_dir, roots: dict, start_ts: float, end_ts: float, use: str = "b
                     reasons = reasons + fresh_reason
                 it = {**base, "session": win.get("session"), "leg": leg, "state": state, "reasons": reasons,
                       "_win": win, "_doc": doc}
-                if use == "trades_tape_main":
+                if use in ("trades_tape_main", "trades_tape_union"):
                     it["statement"] = win[use].get("statement") if isinstance(win.get(use), dict) else None
                 items.append(it)
     return items
@@ -390,10 +490,67 @@ def events(item: dict, roots: dict, override: Optional[Override] = None) -> Iter
     if use == "binance_trades":
         yield from binance_events(win, raw_session, m0, m1)
         return
+    if use == "trades_tape_union":
+        yield from union_events(item, win, union_roots(roots), m0, m1)
+        return
     asset = win[use]["legs"][item["leg"]]["asset"]
     for env, idx, ev in feed_events(win.get("view_chunks") or [], raw_session, f"PM:{win['slug']}", "pm_"):
         if m0 <= env["m"] < m1 and str(ev.get("event_type")) == "last_trade_price" and str(ev.get("asset_id")) == asset:
             yield {"kind": "data", "o": env["o"], "i": idx, "t": env["t"], "m": env["m"], "event": ev}
+
+
+def union_record_of(win: dict, roots: dict) -> tuple:
+    """(path, doc) of the label's union record, checked: the label's sha256, the newest version of its hour."""
+    sec = win["trades_tape_union"]
+    urec = next((x for x in sec.get("inputs") or [] if x.get("kind") == "union_record"), None)
+    if not urec or not urec.get("sha256"):
+        raise IntegrityError("the label has no union record")
+    p = resolve(roots, urec["file"])
+    if not p.is_file() or sha256(p) != urec["sha256"]:
+        raise IntegrityError("the union record is not the label's")
+    newest = uw().newest(Path(roots["union"]), win["session"], p.name.split("_")[-2])
+    if newest is None or newest.name != p.name:
+        raise IntegrityError("a newer union version of the hour exists (the label is stale)")
+    return p, json.loads(p.read_text(encoding="utf-8"))
+
+
+def union_events(item: dict, win: dict, roots: dict, m0: int, m1: int) -> Iterator[dict]:
+    """trades_tape_union: recomputed and compared before anything is yielded (#174 R1-R2)."""
+    U = uw()
+    sec, leg = win["trades_tape_union"], item["leg"]
+    p, doc = union_record_of(win, roots)
+    if doc.get("tool_sha256") != sha256(Path(U.__file__)):
+        raise IntegrityError("the union record was made by another union_windows.py than the one this reader imports")
+    why = union_dependency_problem(p, roots)
+    if why:
+        raise IntegrityError(f"the union record's evidence changed: {why}")
+    gate = next((x for x in sec.get("inputs") or [] if x.get("kind") == "segments_gate"), {})
+    rp = resolve(roots, gate.get("file") or "seg:")
+    t = U.leg_tape(rp, union_inputs(roots), U.Reader(Path(roots["union_raw"])), item["window_ts"], leg)
+    rec_win = next((x for x in doc.get("windows") or [] if x.get("window_ts") == item["window_ts"]), {})
+    rec_leg = next((x for x in rec_win.get("legs") or [] if x.get("leg") == leg), {})
+    lab_leg = (sec.get("legs") or {}).get(leg) or {}
+    b = t["binding"]
+    want = {"session": item["session"], "hour": item["hour"], "window_ts": item["window_ts"], "m0": m0, "m1": m1,
+            "slug": win.get("slug"), "leg": leg, "asset": lab_leg.get("asset"),
+            "segments_result_sha256": gate.get("sha256")}
+    bad = [k for k, v in want.items() if b.get(k) != v]
+    bad += [k for k in ("matching", "delta_ns", "x_steps_ns", "segment_max_ns") if t[k] != doc.get(k)]
+    if t["coordinates"] != COORDINATES:
+        bad.append("coordinates")
+    for k in ("state", "reasons", "counts", "outputs_sha256", "backup_sessions"):
+        if not (t["leg"].get(k) == rec_leg.get(k) == lab_leg.get(k)):
+            bad.append(f"leg.{k}")
+    if bad:
+        raise IntegrityError(f"the recomputed union leg differs from the pinned record: {', '.join(bad)}")
+    if t["leg"].get("state") != "covered" or t["outputs"] is None:
+        raise IntegrityError("the recomputed union leg is not covered")
+    why = union_dependency_problem(p, roots)                          # rechecked before the first output
+    if why or sha256(p) != (next(x for x in sec["inputs"] if x.get("kind") == "union_record"))["sha256"]:
+        raise IntegrityError(f"the union record or its evidence changed during the read: {why}")
+    for o in t["outputs"]:
+        yield {"kind": "data", "m": o["m"], "provenance": o["kind"], "m_main": o["m_main"], "m_backup": o["m_backup"],
+               "identity_sha256": o["identity_sha256"], "event": o["event"]}
 
 
 def binance_events(win: dict, raw_session: Path, m0: int, m1: int) -> Iterator[dict]:
@@ -489,6 +646,16 @@ def details(it: dict) -> dict:
                 "claim": "no trade id between the received predecessor and successor is missing from S's capture; "
                          "the tape is exactly the ids S received in [m0, m1); not trade-time completeness, no delay "
                          "bound", "mapped": win.get("mapped")}
+    if use == "trades_tape_union":
+        sec = win[use]
+        chain = next((x for x in sec["inputs"] if x.get("kind") == "chain_check_union"), {})
+        urec = next((x for x in sec["inputs"] if x.get("kind") == "union_record"), {})
+        return {"statement": it.get("statement"), "statement_scope": chain.get("scope"),
+                "union_leg": (sec.get("legs") or {}).get(it["leg"]), "boundary_clock": sec.get("boundary_clock"),
+                "union_record": {k: urec.get(k) for k in ("file", "sha256", "tool_sha256", "dependency_digest",
+                                                          "result_digest")},
+                "claim": "the observed-notification multiset under H1's canonical matching (main + the backup "
+                         "sessions of S's boot); not uniquely identified trades", "mapped": win.get("mapped")}
     chain = next((x for x in win[use]["inputs"] if x.get("kind") == "chain_check_main"), {})
     return {"statement": it.get("statement"), "statement_scope": chain.get("scope"),
             "epochs": win[use]["legs"][it["leg"]].get("epochs"), "mapped": win.get("mapped")}

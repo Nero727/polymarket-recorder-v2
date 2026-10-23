@@ -63,6 +63,24 @@ T is carried, never used (this supersedes #143's trade-time containment for this
                    file always takes precedence over a disposition.
 No per-leg part: the tape is the symbol's, not a token's.  The record keeps the window's ids (first, last, count) for the
 reader's own check.  Not built: trades_tape(backup) -- the union tape of H1 replaces it.
+`trades_tape_union` (format 4; H1, #174 L1-L4 with R1-R3): the observed-notification multiset of the leg's asset that
+S (PM:<slug>) and the backup sessions of S's boot (PMB:<slug>) received, under H1's canonical matching.  Inputs:
+  segments_gate, coverage_dev (H), seal (H's day) as for trades_tape_main;
+  union_record     the newest union/session_<S>/union_<S>_<H>_v<k>.json of union_windows.py: invalid when it does not
+                   parse, is not that tool's, names another S or H, or binds another sha256 for this hour's segments
+                   result than the one read here (stale evidence); missing when absent; per leg covered -> passed,
+                   not_eligible -> failed, unknown -> missing, invalid -> invalid, with its reasons (the leg record is
+                   copied for the reader, which recomputes and revalidates it: #174 R1-R2);
+  seal_second      for each day W touches, the second-namespace day seal lists every backup session the union record
+                   included for W as `complete`, and is on Drive with the same md5;
+  chain_check_union  the chain report's outcome.union (dev and second namespaces), with trades_tape_main's validation:
+                   checked_no_certain_misses_union, checked_certain_misses_union (failed) or not_checked.
+boundary_clock (H2, descriptive, in no predicate; #174 R3): per boundary b in (W, W + 900) the chrony samples nearest
+before and after b within 60 s (health/chrony_<D>.jsonl; each bound by file, byte offset and the sha256 of its line),
+each figure |system time offset (field 5)| + root delay (11) / 2 + root dispersion (12) in seconds, the boundary's
+the larger; `unknown` when a sample is missing or malformed (non-finite, a negative delay or dispersion), the leap
+status (14) is not Normal, or |last offset (6) after - before| exceeds the figure; and the F2 run (ntp/ntp_<h>.json)
+nearest b within 1 h with its status, bound and assumptions (a consistent run needs a finite non-negative bound).
 Evidence generation G: every evidence path consulted, with sha256, size and mtime (None when absent), and the Drive
 seal md5 values used.
 
@@ -76,6 +94,7 @@ import gzip
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import subprocess
@@ -85,8 +104,8 @@ from pathlib import Path
 from typing import Optional
 
 RULE = "r2"
-LABEL_FORMAT = 3
-USES = ["book_m", "trades_tape_main", "binance_trades"]
+LABEL_FORMAT = 4
+USES = ["book_m", "trades_tape_main", "binance_trades", "trades_tape_union"]
 SINCE = "2026101600"                      # the first labelled hour (hourly validation started 20261016)
 DEADLINE_S = 22 * 3600                    # after the end of H (20 h validation window + sweep)
 MAX_BUILDS = 12
@@ -100,6 +119,17 @@ CHAIN_SCOPE = ("dev namespace (every session), sampled core settlements of the w
                "receive interval; not a completeness certificate, not proof that this session was notified of every "
                "trade in W")
 DRIVE_SEALS = "drive:Recorder v4 raw/dev/seal"
+DRIVE_SEALS_SECOND = "drive:Recorder v4 raw/second/seal"
+CHAIN_UNION = {"NO_CERTAIN_MISS": ("passed", "checked_no_certain_misses_union"),
+               "MISSING": ("failed", "checked_certain_misses_union"), "INCONCLUSIVE": ("passed", "not_checked")}
+CHAIN_SCOPE_UNION = ("dev and second namespaces (every session), sampled core settlements of the window's tokens over the "
+                     "check's receive interval; not a completeness certificate, not proof that S and the included "
+                     "backup sessions were notified of every trade in W")
+UNION_STATES = {"covered": "passed", "not_eligible": "failed", "unknown": "missing", "invalid": "invalid"}
+H2_WORDING = ("conditional estimates of the wall-clock error near the boundary (chrony's own model; F2's conditional "
+              "consistency).  Not a certified tolerance, and not a validation of the UTC-to-m mapping.")
+H2_WINDOW_S, H2_F2_S = 60, 3600
+UNION_RE = re.compile(r"^union_(?P<sid>\d+_[0-9a-f]+)_(?P<hour>\d{10})_v(?P<k>[1-9]\d*)\.json$")
 
 
 def sha256(p: Path) -> str:
@@ -123,13 +153,21 @@ class Store:
     by root and relative path ("seg:session_x/segments_x_H.json"), so a reader elsewhere maps the roots to its copies."""
 
     def __init__(self, seg: Path, cov: Path, raw: Path, seals: Path, drive_md5, chain: Path,
-                 bw: Optional[Path] = None) -> None:
-        """drive_md5: the Drive seal listing {name: md5}, None (unavailable), or a callable that lists it on first
-        use (one Drive call per run, and only when a label is built).  bw: the bin_windows evidence directory."""
+                 bw: Optional[Path] = None, union: Optional[Path] = None, health: Optional[Path] = None,
+                 ntp: Optional[Path] = None, seals2: Optional[Path] = None, drive2_md5=None) -> None:
+        """drive_md5 / drive2_md5: the Drive seal listings of dev / second {name: md5}, None (unavailable), or a
+        callable that lists it on first use (one Drive call each per run, and only when a label is built).  bw, union,
+        health, ntp: the evidence directories beside seg; seals2: the second-namespace seals beside seals."""
         self.seg, self.cov, self.raw, self.seals, self.chain = seg, cov, raw, seals, chain
         self.bw = bw if bw is not None else seg.parent / "bin_windows"
+        self.union = union if union is not None else seg.parent / "union"
+        self.health = health if health is not None else seg.parent / "health"
+        self.ntp = ntp if ntp is not None else seg.parent / "ntp"
+        self.seals2 = seals2 if seals2 is not None else seals.parent / "second"
         self._drive, self._drive_loaded = drive_md5, not callable(drive_md5)
-        self.roots = {"seg": seg, "cov": cov, "raw": raw, "seals": seals, "chain": chain, "bw": self.bw}
+        self._drive2, self._drive2_loaded = drive2_md5, not callable(drive2_md5)
+        self.roots = {"seg": seg, "cov": cov, "raw": raw, "seals": seals, "chain": chain, "bw": self.bw,
+                      "union": self.union, "health": self.health, "ntp": self.ntp, "seals2": self.seals2}
         self.g: dict = {}
         self.snaps: dict = {}
         self.sess: dict = {}
@@ -160,6 +198,12 @@ class Store:
         if not self._drive_loaded:
             self._drive, self._drive_loaded = self._drive(), True
         return self._drive
+
+    @property
+    def drive2_md5(self) -> Optional[dict]:
+        if not self._drive2_loaded:
+            self._drive2, self._drive2_loaded = self._drive2(), True
+        return self._drive2
 
     def rel(self, p: Path) -> str:
         for name, root in self.roots.items():
@@ -271,17 +315,19 @@ def count(x) -> bool:
     return isinstance(x, int) and not isinstance(x, bool) and x >= 0
 
 
-def chain_record(st: Store, w: int, assets: dict) -> dict:
-    """chain_check_main of W: the report when there is one, else the sampling rule and the day's chain coverage
-    label."""
+def chain_record(st: Store, w: int, assets: dict, source: str = "main") -> dict:
+    """chain_check_main (or, source "union", chain_check_union) of W: the report when there is one, else the sampling
+    rule and the day's chain coverage label."""
+    table, scope = (CHAIN, CHAIN_SCOPE) if source == "main" else (CHAIN_UNION, CHAIN_SCOPE_UNION)
     p = st.chain / f"pm_chain_{w}.json"
     state, rep, h = st.load(p)
     day = hname(w)[:8]
     labs = [(q, *st.load(q)) for q in (st.chain / f"pm_chain_coverage_{day}_v2.json",
                                        st.chain / f"pm_chain_coverage_{day}.json")]
     lp, ls, ldoc, lh = next((x for x in labs if x[1] != "missing"), labs[-1])
-    rec = {"kind": "chain_check_main", "file": st.rel(p), "sha256": h, "day_label": st.rel(lp), "day_label_sha256": lh,
-           "sampled": sampled(w), "state": state, "statement": None, "detail": None, "scope": CHAIN_SCOPE}
+    rec = {"kind": f"chain_check_{source}", "file": st.rel(p), "sha256": h, "day_label": st.rel(lp),
+           "day_label_sha256": lh, "sampled": sampled(w), "state": state, "statement": None, "detail": None,
+           "scope": scope}
     entry = None
     if ls == "invalid":
         rec.update(state="invalid", detail="the day's chain coverage label is unreadable")
@@ -296,23 +342,30 @@ def chain_record(st: Store, w: int, assets: dict) -> dict:
         rec["detail"] = "the report is unreadable"
         return rec
     if state == "passed":
-        main = ((rep or {}).get("outcome") or {}).get("main") if isinstance(rep, dict) else None
+        main = ((rep or {}).get("outcome") or {}).get(source) if isinstance(rep, dict) else None
         toks = (rep or {}).get("tokens") if isinstance(rep, dict) else None
         if not isinstance(main, dict) or rep.get("tool") != "pm_chain_check.py" or rep.get("window_ts") != w:
             rec.update(state="invalid", detail="the report is not bound to this window")
+        elif main.get("outcome") == "INCONCLUSIVE":            # format 4: the check could not run (no tokens/counts)
+            if entry is not None and (entry.get("checked") is not True or ((entry.get("sources") or {}).get(source)
+                                                                            or {}).get("outcome") != "INCONCLUSIVE"):
+                rec.update(state="invalid", detail="the day's chain coverage label contradicts the report")
+            else:
+                rec.update(state="passed", statement="not_checked",
+                           detail={"outcome": "INCONCLUSIVE", "reasons": main.get("reasons")})
         elif assets and (not isinstance(toks, dict)
                          or {str(toks.get(k)) for k in ("UP", "DN")} != set(assets.values())):
             rec.update(state="invalid", detail="the report's tokens are not the window's")
-        elif main.get("outcome") not in CHAIN or not count(main.get("missing_certain_groups")) \
+        elif main.get("outcome") not in table or not count(main.get("missing_certain_groups")) \
                 or not count(main.get("core_groups")) \
                 or (main["outcome"] == "MISSING") != (main["missing_certain_groups"] > 0):
             rec.update(state="invalid", detail={"outcome": main.get("outcome"),
                                                 "missing_certain_groups": main.get("missing_certain_groups")})
         elif entry is not None and (entry.get("checked") is not True or
-                                    ((entry.get("sources") or {}).get("main") or {}).get("outcome") != main["outcome"]):
+                                    ((entry.get("sources") or {}).get(source) or {}).get("outcome") != main["outcome"]):
             rec.update(state="invalid", detail="the day's chain coverage label contradicts the report")
         else:
-            s, statement = CHAIN[main["outcome"]]
+            s, statement = table[main["outcome"]]
             rec.update(state=s, statement=statement,
                        detail={k: main.get(k) for k in ("outcome", "core_groups", "missing_certain_groups", "reasons")})
         return rec
@@ -364,6 +417,185 @@ def bin_record(st: Store, sid: str, hour: str, w: int, seg_sha: Optional[str]) -
     ids = {k: entry.get(k) for k in ("m0", "m1", "first", "last", "count", "unique", "predecessor", "successor")}
     ids["chunks"] = [{"file": c.get("file"), "gz_sha256": c.get("gz_sha256")} for c in chunks]
     return rec, ids
+
+
+def union_newest(st: Store, sid: str, hour: str) -> Optional[Path]:
+    best = None
+    for q in (st.union / f"session_{sid}").glob(f"union_{sid}_{hour}_v*.json"):
+        m = UNION_RE.match(q.name)
+        if m and m.group("sid") == sid and m.group("hour") == hour and (best is None or int(m.group("k")) > best[0]):
+            best = (int(m.group("k")), q)
+    return None if best is None else best[1]
+
+
+def union_record(st: Store, sid: str, hour: str, w: int, rp: Path, res_sha: Optional[str]) -> tuple:
+    """(the union_record input, {leg: the union leg record} or {}) of (S, W): #174 L1."""
+    q = union_newest(st, sid, hour)
+    if q is None:
+        p0 = st.union / f"session_{sid}" / f"union_{sid}_{hour}_v1.json"
+        st.see(p0)                                                     # its absence is in the generation
+        return {"kind": "union_record", "file": st.rel(p0), "sha256": None, "state": "missing",
+                "detail": "no union record yet"}, {}
+    state, doc, h = st.load(q)
+    rec = {"kind": "union_record", "file": st.rel(q), "sha256": h, "state": state, "detail": None}
+    if state != "passed":
+        rec["detail"] = "the union record is unreadable"
+        return rec, {}
+    if not isinstance(doc, dict) or doc.get("tool") != "union_windows.py" or doc.get("session") != sid \
+            or doc.get("hour") != hour:
+        rec.update(state="invalid", detail="not a union record of this session and hour")
+        return rec, {}
+    seg = [v for k, v in (doc.get("bound") or {}).items() if k.startswith("file:") and Path(k[5:]).name == rp.name]
+    if res_sha is None or seg != [res_sha]:
+        rec.update(state="invalid", detail="bound to another segments result (stale evidence)")
+        return rec, {}
+    win = next((x for x in doc.get("windows") or [] if isinstance(x, dict) and x.get("window_ts") == w), None)
+    if win is None:
+        rec.update(state="invalid", detail="the window is not in the union record")
+        return rec, {}
+    legs = {}
+    for L in win.get("legs") or []:
+        if isinstance(L, dict) and L.get("state") in UNION_STATES:
+            legs[L.get("leg")] = {k: L.get(k) for k in ("state", "reasons", "asset", "counts", "outputs_sha256",
+                                                        "backup_sessions", "context_ns", "x_ns", "segments")}
+    if len(legs) != len(win.get("legs") or []):
+        rec.update(state="invalid", detail="a leg of the union record has no known state")
+        return rec, {}
+    rec["tool_sha256"] = doc.get("tool_sha256")
+    rec["dependency_digest"], rec["result_digest"] = doc.get("dependency_digest"), doc.get("result_digest")
+    return rec, legs
+
+
+def seal_second(st: Store, w: int, included: list) -> list:
+    """seal_second inputs: for each day W touches, every included backup session `complete`, the seal on Drive."""
+    out = []
+    for day in sorted({hh[:8] for hh in touched_hours(w)}):
+        p = st.seals2 / f"{day}.json"
+        state, seal, h = st.load(p)
+        rec = {"kind": "seal_second", "day": day, "file": st.rel(p), "sha256": h, "state": state, "detail": None,
+               "sessions": sorted(included)}
+        if state == "passed":
+            ss = (seal or {}).get("sessions") if isinstance(seal, dict) else None
+            md5 = hashlib.md5(st.snap(p)).hexdigest()
+            bad = [x for x in included if not isinstance((ss or {}).get(x), dict)
+                   or (ss or {}).get(x, {}).get("status") != "complete"]
+            if not isinstance(ss, dict):
+                rec.update(state="invalid", detail="the seal lists no sessions")
+            elif bad:
+                rec.update(state="failed", detail={"not complete in the seal": bad})
+            elif st.drive2_md5 is None:
+                rec.update(state="missing", detail="the Drive seal listing is unavailable")
+            elif st.drive2_md5.get(f"{day}.json") is None:
+                rec.update(state="missing", detail="the seal is not on Drive")
+            elif st.drive2_md5[f"{day}.json"] != md5:
+                rec.update(state="invalid", detail="the Drive seal's md5 differs")
+            rec["md5"] = md5
+            st.g[f"drive2:{day}.json"] = (st.drive2_md5 or {}).get(f"{day}.json")
+        out.append(rec)
+    return out
+
+
+def finite(x, lo: Optional[float] = None) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) and (lo is None or x >= lo)
+
+
+def chrony_sample(line: bytes) -> tuple:
+    """(sample, None) or (None, why): t, the figure and the fields used (#174 R3)."""
+    try:
+        d = json.loads(line)
+        f = d["chrony_tracking_csv"].split(",")
+        t, f5, f6, f11, f12, f14 = float(d["t"]), float(f[4]), float(f[5]), float(f[10]), float(f[11]), f[13].strip()
+    except (ValueError, KeyError, TypeError, IndexError, AttributeError):
+        return None, "malformed sample"
+    if not all(finite(x) for x in (t, f5, f6)) or not finite(f11, 0.0) or not finite(f12, 0.0):
+        return None, "non-finite value or a negative root delay or dispersion"
+    fig = abs(f5) + f11 / 2 + f12
+    if not finite(fig, 0.0):
+        return None, "non-finite figure"
+    return {"t": t, "system_time_offset_s": f5, "last_offset_s": f6, "root_delay_s": f11, "root_dispersion_s": f12,
+            "leap_status": f14, "figure_s": fig}, None
+
+
+def boundary(st: Store, b: int) -> dict:
+    """H2 for one boundary b (UTC seconds): descriptive only."""
+    days = {time.strftime("%Y%m%d", time.gmtime(x)) for x in (b - H2_WINDOW_S, b, b + H2_WINDOW_S)}
+    before, after, bad = None, None, []
+    for day in sorted(days):
+        p = st.health / f"chrony_{day}.jsonl"
+        data = st.snap(p)
+        if data is None:
+            continue
+        off = 0
+        for line in data.splitlines(keepends=True):
+            here, off = off, off + len(line)
+            if not line.endswith(b"\n"):
+                break                                                  # a last line still being written
+            try:
+                t = float(json.loads(line)["t"])
+            except (ValueError, KeyError, TypeError):
+                t = None
+            if t is not None and math.isfinite(t) and abs(t - b) > H2_WINDOW_S:
+                continue
+            smp, why = chrony_sample(line)
+            ref = {"file": st.rel(p), "offset": here, "sha256": hashlib.sha256(line).hexdigest()}
+            if smp is None:
+                bad.append({**ref, "why": why})
+                continue
+            if smp["t"] < b and (before is None or smp["t"] > before["t"]):
+                before = {**smp, **ref}
+            elif smp["t"] >= b and (after is None or smp["t"] < after["t"]):
+                after = {**smp, **ref}
+    rec = {"boundary": b, "before": before, "after": after, "rejected": bad, "figure_s": None,
+           "fields": "chronyc -c tracking: 5 system time offset, 6 last offset, 11 root delay, 12 root dispersion, "
+                     "14 leap status; seconds"}
+    why = []
+    if before is None or after is None:
+        why.append(f"no valid chrony sample within {H2_WINDOW_S} s on {'both sides' if before is None and after is None else ('the before side' if before is None else 'the after side')}")
+    else:
+        fig = max(before["figure_s"], after["figure_s"])
+        if before["leap_status"] != "Normal" or after["leap_status"] != "Normal":
+            why.append("leap status not Normal")
+        if abs(after["last_offset_s"] - before["last_offset_s"]) > fig:
+            why.append("the last offset changed by more than the figure between the samples")
+        if not why:
+            rec["figure_s"] = fig
+    if bad and not why and (before is None or after is None):
+        why.append("a sample near the boundary is malformed")
+    rec.update(state="unknown" if why else "estimated", reasons=why, f2=f2_near(st, b))
+    return rec
+
+
+def f2_near(st: Store, b: int) -> dict:
+    """The F2 run (ntp/ntp_<h>.json) nearest b within H2_F2_S, by its run.t_start; status and bound checked."""
+    best = None
+    for k in (-1, 0, 1):
+        p = st.ntp / f"ntp_{hname(b + 3600 * k)}.json"
+        state, doc, h = st.load(p)
+        if state != "passed" or not isinstance(doc, dict):
+            continue
+        t = (doc.get("run") or {}).get("t_start") if isinstance(doc.get("run"), dict) else None
+        if not finite(t) or abs(t - b) > H2_F2_S:
+            continue
+        if best is None or abs(t - b) < abs(best[0] - b):
+            best = (t, p, doc, h)
+    if best is None:
+        return {"state": "absent", "detail": f"no F2 run within {H2_F2_S} s"}
+    t, p, doc, h = best
+    res = doc.get("result") if isinstance(doc.get("result"), dict) else {}
+    status, bound = res.get("status"), res.get("bound_s")
+    out = {"file": st.rel(p), "sha256": h, "t_start": t, "status": status, "bound_s": bound,
+           "assumptions": doc.get("assumptions"), "wording": doc.get("wording")}
+    if status == "consistent" and not finite(bound, 0.0):
+        out.update(state="malformed", detail="consistent without a finite non-negative bound")
+    elif status not in ("consistent", "inconsistent", "inconclusive", "failed"):
+        out.update(state="malformed", detail="unknown status")
+    else:
+        out["state"] = status
+    return out
+
+
+def boundary_clock(st: Store, w: int) -> dict:
+    return {"wording": H2_WORDING, "boundaries": [boundary(st, w), boundary(st, w + WINDOW_S)]}
 
 
 def window_record(st: Store, sid: str, hour: str, w: int) -> dict:
@@ -458,12 +690,19 @@ def window_record(st: Store, sid: str, hour: str, w: int) -> dict:
                       "admitted": {"state": a_state, "segments": segs}}
     chain = chain_record(st, w, assets)
     brec, bids = bin_record(st, sid, hour, w, res_sha)
+    urec, ulegs = union_record(st, sid, hour, w, rp, res_sha)
+    included = sorted({x for L in ulegs.values() for x in (L.get("backup_sessions") or [])})
+    chain_u = chain_record(st, w, assets, source="union")
     return {"window_ts": w, "session": sid, "slug": (win or {}).get("slug"), "cid": (win or {}).get("cid"),
             "mapped": (win or {}).get("mapped"), "view_chunks": (res or {}).get("inputs") if win is not None else None,
             "inputs": inputs, "legs": legs,
             "trades_tape_main": {"inputs": [dict(gate), dict(cov[hour]), dict(seals[hour[:8]]), chain],
                                  "statement": chain["statement"], "legs": tlegs},
-            "binance_trades": {"inputs": [dict(gate), dict(cov[hour]), dict(seals[hour[:8]]), brec], "ids": bids}}
+            "binance_trades": {"inputs": [dict(gate), dict(cov[hour]), dict(seals[hour[:8]]), brec], "ids": bids},
+            "trades_tape_union": {"inputs": [dict(gate), dict(cov[hour]), dict(seals[hour[:8]]), urec,
+                                             *seal_second(st, w, included), chain_u],
+                                  "statement": chain_u["statement"], "legs": ulegs,
+                                  "boundary_clock": boundary_clock(st, w)}}
 
 
 def build(st: Store, hour: str, prev: Optional[tuple], now: float) -> dict:
@@ -478,7 +717,7 @@ def build(st: Store, hour: str, prev: Optional[tuple], now: float) -> dict:
         if not recs:
             nc.append(w)
     return {"tool": "eligibility.py", "tool_sha256": sha256(Path(__file__)), "rule_version": RULE,
-            "label_format": LABEL_FORMAT, "design": "DESIGN_RESEARCH_READY.md C1-C5, E1-E3 (QMS #139r2)",
+            "label_format": LABEL_FORMAT, "design": "DESIGN_RESEARCH_READY.md C1-C5, E1-E3 (QMS #139r2); H1-H3, #174",
             "uses_supported": USES, "hour": hour, "version": (prev[0] + 1) if prev else 1,
             "supersedes": {"file": prev[1].name, "sha256": sha256(prev[1])} if prev else None,
             "made_at": now, "deadline": h0 + 3600 + DEADLINE_S, "sessions": sids,
@@ -559,6 +798,10 @@ def run(label_dir: Path, st: Store, now: Optional[float] = None, max_builds: int
             m = re.search(r"_(\d{10})(?:_v\d+)?\.json$", p.name)
             if m and not p.name.endswith(".g10.json"):
                 index.setdefault(m.group(1), set()).add(st.rel(p))
+    for p in st.union.glob("session_*/union_*.json"):              # a new union version is a relevant file (#174)
+        m = UNION_RE.match(p.name)
+        if m:
+            index.setdefault(m.group("hour"), set()).add(st.rel(p))
     while h <= last:
         hour = hname(h)
         h += 3600
@@ -607,10 +850,11 @@ if __name__ == "__main__":
     ap.add_argument("--seals", required=True)
     ap.add_argument("--chain", required=True)
     ap.add_argument("--drive-seals", default=DRIVE_SEALS)
+    ap.add_argument("--drive-seals-second", default=DRIVE_SEALS_SECOND)
     a = ap.parse_args()
     try:
         store = Store(Path(a.seg), Path(a.cov), Path(a.raw), Path(a.seals), lambda: drive_listing(a.drive_seals),
-                      Path(a.chain))
+                      Path(a.chain), drive2_md5=lambda: drive_listing(a.drive_seals_second))
         for hour, what in run(Path(a.label_dir), store):
             print(f"eligibility {hour}: {what}", flush=True)
     except Exception as e:  # noqa: BLE001

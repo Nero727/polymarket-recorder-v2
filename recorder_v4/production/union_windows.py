@@ -340,8 +340,9 @@ class Inputs:
 
     def sessions_listed(self, ns: str) -> list:
         """Every session id of a namespace on the box (the manifests stay when deletion removes chunks) or in a seal.
-        Bound as listed; revalidation needs only that none disappeared: a session created after this listing has its
-        anchor after it, and the listing happens only once S's end-day seal exists, after every context of S."""
+        Bound as listed; revalidation requires that none disappeared and that every added one is provably irrelevant
+        to every context of the result by the selection's own rules (#173r1 R4a): first appearing in a listing is no
+        proof of a later creation (a restored directory, a newly available seal)."""
         if ns not in self._listed:
             self._listed[ns] = self._list(ns)
             self.bound[f"listing:{ns}"] = self._listed[ns]
@@ -511,7 +512,8 @@ class Occurrences:
 
 def match(occ: list, m0: int, m1: int) -> dict:
     """The canonical matching over the occurrences read [(coord, identity)] of both sources: the relevant segments
-    and the outputs [(first m, kind, main m - backup m or None, identity sha256)] assigned to [m0, m1)."""
+    and the outputs [(first m, kind, main m - backup m or None, identity sha256, identity, main m or None, backup m
+    or None)] assigned to [m0, m1).  outputs_sha256 and the counts use the first four fields only."""
     by: dict = {}
     for coord, ident in occ:
         by.setdefault(ident, []).append(coord)
@@ -536,14 +538,14 @@ def match(occ: list, m0: int, m1: int) -> dict:
             i = j = 0
             while i < len(a) or j < len(b):
                 if i < len(a) and j < len(b) and abs(a[i][0] - b[j][0]) <= DELTA_NS:
-                    o = (min(a[i][0], b[j][0]), "pair", a[i][0] - b[j][0])
+                    o = (min(a[i][0], b[j][0]), "pair", a[i][0] - b[j][0], a[i][0], b[j][0])
                     i, j = i + 1, j + 1
                 elif j >= len(b) or (i < len(a) and a[i] < b[j]):
-                    o, i = (a[i][0], "main_only", None), i + 1
+                    o, i = (a[i][0], "main_only", None, a[i][0], None), i + 1
                 else:
-                    o, j = (b[j][0], "backup_only", None), j + 1
+                    o, j = (b[j][0], "backup_only", None, None, b[j][0]), j + 1
                 if m0 <= o[0] < m1:
-                    outputs.append((*o, isha))
+                    outputs.append((o[0], o[1], o[2], isha, ident, o[3], o[4]))
     outputs.sort(key=lambda o: (o[0], o[1], o[3]))
     return {"outputs": outputs, "segments": segs}
 
@@ -575,6 +577,7 @@ class Hour:
         self._occ: dict = {}
         self._anchors: Optional[list] = None
         self.reads: dict = {}
+        self.tapes: dict = {}                             # (window_ts, leg) -> the matched outputs (leg_tape)
 
     def occurrences(self, c: dict) -> Occurrences:
         """The chunk's parse, read once per result.  A failed read is recorded in reads and bound (#173 R5): the box
@@ -750,6 +753,7 @@ class Hour:
         if r["invalid"] or r["unknown"] or mt is None:
             return finish(r)
         out = mt["outputs"]
+        self.tapes[(w["window_ts"], L.get("leg"))] = out
         r["counts"] = {k: sum(1 for o in out if o[1] == k) for k in ("pair", "main_only", "backup_only")}
         r["counts"]["near_pairs"] = sum(1 for o in out if o[1] == "pair" and abs(o[2]) > DELTA_NS // 2)
         r["segments"] = len(mt["segments"])
@@ -774,7 +778,8 @@ class Hour:
             r["not_eligible"].append(f"union coverage residue {sum(b - a for a, b in residue) / 1e9:.3f} s")
         return finish(r)
 
-    def produce(self) -> dict:
+    def produce(self, only: Optional[tuple] = None) -> dict:
+        """Every window and leg of the result, or with only=(window_ts, leg) just that one, through the same gates."""
         a, conflict = self.inp.attributed(f"dev/session_{self.S}")
         S = self.inp.session("dev", self.S)
         gate = None
@@ -786,11 +791,15 @@ class Hour:
             gate = ("invalid" if S["state"] == "invalid" else "unknown", S["reason"])
         wins = []
         for w in self.res.get("windows") or []:
+            if only is not None and not (isinstance(w, dict) and w.get("window_ts") == only[0]):
+                continue
             ok = isinstance(w, dict)
             base = {"window_ts": w.get("window_ts"), "slug": w.get("slug"), "segments_status": w.get("status")} \
                 if ok else {}
             mp = w.get("mapped") if ok else None
             legs = (w.get("legs") or []) if ok else []
+            if only is not None:
+                legs = [L for L in legs if isinstance(L, dict) and L.get("leg") == only[1]]
             if not ok or w.get("status") != "validated" or not CM.nonneg_int(w.get("window_ts")) \
                     or not isinstance(w.get("slug"), str) \
                     or not (isinstance(mp, dict) and CM.nonneg_int(mp.get("m0")) and CM.nonneg_int(mp.get("m1"))
@@ -916,6 +925,35 @@ def produce(result: Path, out: Path, inp: Inputs, reader: Reader) -> tuple[str, 
     doc["result_digest"] = result_digest(doc)
     what, p = publish(out, h.S, h.H, doc)
     return what, p, doc
+
+
+COORDINATES = "(m, source 0 main / 1 backup, session, hour, part, line, event index)"
+
+
+def leg_tape(result: Path, inp: Inputs, reader: Reader, window_ts: int, leg: str) -> dict:
+    """One (W, L) recomputed through every gate of Hour.produce (the main session's completeness, boot conflicts, the
+    validated mapping, the leg's coverage, verified reads and closure; #174 R2), for the reader: the leg record as
+    union_<S>_<H> records it, the matched outputs (first m, kind, identity, both receipts) when the matching ran, and
+    the exact binding to compare with the pinned record before any output."""
+    h = Hour(inp, reader, result)
+    body = h.produce(only=(window_ts, leg))
+    wins = body["windows"]
+    if len(wins) != 1 or len(wins[0]["legs"]) != 1:
+        raise ValueError(f"{result.name}: window {window_ts} leg {leg} is not in the segments result")
+    w = wins[0]
+    L = w["legs"][0]
+    outs = h.tapes.get((window_ts, leg))
+    return {"tool_sha256": CM.sha256_file(Path(__file__))[1], "matching": MATCHING, "delta_ns": DELTA_NS,
+            "x_steps_ns": list(X_STEPS_NS), "segment_max_ns": SEG_MAX_NS, "coordinates": COORDINATES,
+            "binding": {"session": h.S, "hour": h.H, "window_ts": w.get("window_ts"), "m0": w.get("m0"),
+                        "m1": w.get("m1"), "slug": w.get("slug"), "feeds": [f"PM:{w.get('slug')}",
+                                                                            f"PMB:{w.get('slug')}"],
+                        "leg": L.get("leg"), "asset": L.get("asset"),
+                        "segments_result_sha256": inp.bound.get(f"file:{result}")},
+            "main_session": body["main_session"], "leg": L, "reads": body["reads"],
+            "outputs": None if outs is None else [
+                {"m": o[0], "kind": o[1], "identity_sha256": o[3], "event": json.loads(o[4]), "m_main": o[5],
+                 "m_backup": o[6]} for o in outs]}
 
 
 def unavailable_chunk(k: str) -> dict:

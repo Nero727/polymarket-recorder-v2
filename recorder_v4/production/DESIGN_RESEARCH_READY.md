@@ -1552,3 +1552,28 @@ conditional, Q3 amended:
   and the coordinate order, compared with the pinned record before any output.
 - R3 H2: finite values only, no negative delay or dispersion, abs(last offset after - before) > figure, malformed
   evidence `unknown` with reasons; F2 status and bound checked for consistency; H2 never in a predicate.
+
+**Label format 4, the union reader and H2: build (for QMS #175 code review; design #174 with R1-R3).**
+- union_windows.py (L6): match() keeps per output the identity and both receipts (outputs_sha256 and counts
+  unchanged); Hour.produce(only=(W, L)) runs one leg through the same gates; leg_tape() returns the leg record, the
+  outputs and the binding (S, H, W, m0, m1, slug, feeds, leg, asset, the segments result's sha256) with matching,
+  DELTA, the steps and the coordinate order.  #173r2 notes: the sessions_listed docstring; a witness-only repair test.
+- eligibility.py format 4 (L1-L4, L7) and rv4_research.py trades_tape_union (L5 with R1-R2), rv4_summary.py counting
+  its statements.  The reader derives the union roots from the producer layout when not given.
+- Found while building, fixed in format 4 (a mislabel in format 3): chain reports with outcome INCONCLUSIVE carry no
+  tokens and no group counts (the check could not run), so format 3 labelled every sampled window with such a report
+  `invalid` ("the report's tokens are not the window's") where the rule says passed with not_checked.  Format 4 accepts
+  an INCONCLUSIVE report bound to W (tool, window_ts; the day label consistent) as passed, not_checked, for main and
+  union.  On the box 95 reports are INCONCLUSIVE (47 MISSING, 22 NO_CERTAIN_MISS).
+- Found, NOT fixed here (pm_chain_check.py, a separate change): since 10-18 every sampled check is INCONCLUSIVE with
+  "open chunk session_1792238195_ae2b052e/pmb_..._2026101814_003.jsonl.part" -- the abandoned spool of the 10-18
+  OOM-killed aux session, recovered at 14:33 by 1792334019, is taken for a chunk still being written.
+- Tests: union 53 (4 new), test_label_union.py 29 (#174 validations: valid new coverage with the same counts stale,
+  an old relevant session added, a newer union version, a historical pin with changed evidence, conflicting main boot
+  evidence, a different m0 or asset, another producer version; H2: NaN, inf, negative delay and dispersion, a
+  malformed time, an abnormal leap status, a last-offset jump of either sign, a sample beyond 60 s, F2 consistent
+  without a bound; the INCONCLUSIVE fix); 232 with the label, m-index, session_boot and summary suites.
+- Box probe (format 4 for hour 2026102205 into a probe directory, the union root the probe union records; nothing
+  installed): every union input passed and both legs covered in the 4 windows; the main chain record passed with
+  not_checked; boundary figures 0.49-0.57 ms, one boundary unknown (no sample within 60 s after it); F2 consistent,
+  bound 10.8 ms; 5.4 s, 62 MB.

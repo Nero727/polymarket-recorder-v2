@@ -763,3 +763,75 @@ def test_a_mismatch_in_a_drive_copy_is_retried_on_the_backoff_not_settled(w, mon
     assert leg(d1)["state"] == "invalid" and f"retry:dev/session_{w.S[1]}/pm_{H}_001" in d1["bound"]
     assert not U.settled(last, mk()[0])
     assert attempt(w)["next_due"] > time.time() + U.ERROR_RETRY_S - 5   # read and changed: 1 h, then the backoff
+
+
+# ------------------------------------------------------------------ #174 L6: leg_tape for the reader
+def tape(w, leg_name="UP"):
+    inp = U.Inputs(w.raw, w.mindex, w.cov, w.boot, w.seals, today=TODAY)
+    return U.leg_tape(w.result, inp, U.Reader(w.raw), W, leg_name)
+
+
+def test_leg_tape_reproduces_the_record_and_gives_each_output_with_both_receipts(w):
+    w.both(1000, "0xa", lag=0.5)
+    w.both(1200, "0xb", lag=-2)
+    w.msg(w.S, 1300, trade("0xc"))
+    w.build()
+    doc = w.run()[2]
+    t = tape(w)
+    assert t["leg"] == leg(doc) and t["tool_sha256"] == doc["tool_sha256"]
+    assert t["binding"] == {"session": w.S[1], "hour": H, "window_ts": W, "m0": mono(900), "m1": mono(1800),
+                            "slug": SLUG, "feeds": [f"PM:{SLUG}", f"PMB:{SLUG}"], "leg": "UP", "asset": UP,
+                            "segments_result_sha256": doc["bound"][f"file:{w.result}"]}
+    o = t["outputs"]
+    assert [(x["kind"], x["event"]["transaction_hash"]) for x in o] == [("pair", "0xa"), ("pair", "0xb"),
+                                                                        ("main_only", "0xc")]
+    assert (o[0]["m"], o[0]["m_main"], o[0]["m_backup"]) == (mono(1000), mono(1000), mono(1000.5))
+    assert (o[1]["m"], o[1]["m_main"], o[1]["m_backup"]) == (mono(1198), mono(1200), mono(1198))
+    assert (o[2]["m_main"], o[2]["m_backup"]) == (mono(1300), None)
+    ref = [(x["m"], x["kind"], x["identity_sha256"]) for x in o]
+    assert hashlib.sha256("".join(f"{a} {b} {c}\n" for a, b, c in ref).encode()).hexdigest() == \
+        leg(doc)["outputs_sha256"]
+
+
+def test_leg_tape_keeps_the_main_session_gate(w):
+    w.ss[w.S]["stop"] = None
+    w.both(1000, "0xa")
+    w.build()
+    t = tape(w)
+    assert t["leg"]["state"] == "unknown" and t["outputs"] is None
+
+
+def test_leg_tape_refuses_a_window_or_leg_the_result_lacks(w):
+    w.build()
+    inp = U.Inputs(w.raw, w.mindex, w.cov, w.boot, w.seals, today=TODAY)
+    with pytest.raises(ValueError):
+        U.leg_tape(w.result, inp, U.Reader(w.raw), W + 900, "UP")
+    with pytest.raises(ValueError):
+        U.leg_tape(w.result, inp, U.Reader(w.raw), W, "XX")
+
+
+# ------------------------------------------------------------------ #173r2 note: a witness-only repair
+def test_a_repaired_witness_that_only_the_rebuild_reads_publishes_covered(w, monkeypatch):
+    s0 = w.add("dev", -3500, 7000, tag="a0")                       # another main session: a witness, never read
+    w.msg(s0, 1100, trade("0xw"))
+    for i, dt in enumerate((1000, 1200)):
+        w.both(dt, f"0x{i}", lag=0.05)
+    w.build()
+    monkeypatch.setattr(P, "free_bytes", lambda p: 10 ** 13)
+    assert P.compact(str(w.raw), emit=lambda x: None)["done"] == 1
+    sd = w.raw / "second" / f"session_{w.B[1]}"
+    gz = sd / w.ss[w.B]["chunks"][0]["gz"]
+    rm = json.loads((sd / gz.name.replace(".jsonl.gz", ".ref.manifest.json")).read_text())
+    assert {x["session"] for x in rm["witnesses"]} == {f"session_{w.S[1]}", f"session_{s0[1]}"}
+    gz.unlink()
+    Path(str(gz).replace(".jsonl.gz", ".manifest.json")).unlink()
+    wit = w.raw / "dev" / f"session_{s0[1]}" / w.ss[s0]["chunks"][0]["gz"]
+    keep = wit.read_bytes()
+    wit.write_bytes(gzip.compress(gzip.decompress(keep), mtime=1))
+    U.cmd_run(w.seg, w.out, mk_for(w), 4, INF)
+    d1 = json.loads((w.out / f"session_{w.S[1]}" / versions(w)[-1]).read_text())
+    assert leg(d1)["state"] == "invalid" and "witness" in leg(d1)["reasons"][0] and f"bytes:{wit}" in d1["bound"]
+    wit.write_bytes(keep)
+    U.cmd_run(w.seg, w.out, mk_for(w), 4, INF)
+    d2 = json.loads((w.out / f"session_{w.S[1]}" / versions(w)[-1]).read_text())
+    assert versions(w)[-1].endswith("_v2.json") and leg(d2)["state"] == "covered"

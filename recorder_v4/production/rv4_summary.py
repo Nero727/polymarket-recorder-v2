@@ -9,7 +9,8 @@ research read):
   - windows: the 96 expected windows by the best state of their items (`windows_by_best_state`: a window with ANY
     eligible item -- one session, one leg -- counts as eligible; this is not complete-window coverage across
     sessions and legs), and the number with no item of a session;
-  - trades_tape_main: the chain-check statements of the eligible items (checked_no_certain_misses_main / not_checked);
+  - trades_tape_main and trades_tape_union: the chain-check statements of the eligible items
+    (checked_no_certain_misses_main / _union, or not_checked);
   - the observed state of every item (`observed_items`: window, session, leg, state) and the hours whose items were
     `stale` at this read;
   - the label (file, version, sha256) of each hour read.
@@ -71,7 +72,7 @@ def summarize(label_dir: Path, roots: dict, day: str, now: float) -> dict:
              "windows": len(by_window), "windows_by_best_state": {s: best.get(s, 0) for s in STATES},
              "windows_without_session_items": sum(1 for its in by_window.values()
                                                   if all(x.get("session") is None for x in its))}
-        if use == "trades_tape_main":
+        if use in ("trades_tape_main", "trades_tape_union"):
             u["eligible_statements"] = dict(Counter(x.get("statement") for x in items if x["state"] == "eligible"))
         u["stale_hours"] = sorted({x["hour"] for x in items if x["state"] == "stale"})
         u["observed_items"] = [{"w": x["window_ts"], "s": x.get("session"), "l": x.get("leg"), "st": x["state"]}
