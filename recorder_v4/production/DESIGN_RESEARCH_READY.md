@@ -1299,7 +1299,7 @@ gives no recorded bound between an envelope's m and its write position:
 - the sink's max_queue_age_s measures dequeue minus enqueue time, not age relative to m (raw_capture.py lines 237,
   444).
 Taken strictly, any later or unindexed chunk could hold an occurrence inside a closed context, so no window of an
-open session could close (R1).  The data (box, 2026-10-23): over 1,004 consecutive-chunk boundaries of 12 sessions
+open session could close (R1).  The data (box, 2026-10-23): over 982 consecutive-chunk boundaries (994 chunks) of 12 sessions
 (2 dev, 10 second; all `ok` m-index entries), no chunk's min_m lies below the running maximum m of the chunks before
 it.  The smallest margin is +0.026 to +0.082 ms per session, so every chunk begins after its predecessor ended.
 Options:
