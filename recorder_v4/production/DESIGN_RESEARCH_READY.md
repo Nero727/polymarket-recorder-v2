@@ -1669,3 +1669,26 @@ runner supersedes every format-3 label (12 per run).
 service_check.py (b5181d1c), rv4_research.py (292772de).  Housekeeping: 201 transient scopes failed on 10-18..10-21
 reset (149 run-r*, 52 rv4-g10/rv4-seg; none later); a new service_check baseline (24 running, 81 enabled; the old one
 kept as service_baseline.20261018.json); service_check: ok=True.
+**#177: readiness assessment of the run 10-22..10-29 -- NO research-readiness certificate** (Astra, header-verified;
+on a read-only extract of the box, qms177_review/README.md c9446741..., opinion.json).
+- Q1 Main 7-day endurance is supporting evidence, not complete reception.  Verified eligible subsets support
+  explicitly conditional book-segment, main received-notification and Binance receive-time studies.  There is no
+  current-run union use.
+- Q2 The split retrospective counting rule is REJECTED: it started before B1-B3 and had no day-4 restart.  After R1 and
+  S3 margins hold: one common seven-day interval declared in advance, S4 on day 4, safe closure, R2 finalization.
+- Blocking:
+  - F1 union republication: a reviewed dependency scoping, or proof of bounded post-S2 throughput.  Removing
+    set_aside.after alone is insufficient.
+  - F3 validation throughput, with a machine-readable tool-unassessed vs data-failed category in exports and
+    denominators.
+  - F4 every export binds a quality report: sampling design, sampled/conclusive/inconclusive/unchecked counts,
+    pre-selection miss rates.
+  - F5 >= 24 h local margin and remote capacity through soak and finalization.
+- Not blocking: F2 main memory (a headroom trigger and planned restarts).
+- Corrections to my framing:
+  - the label lag is mostly the designed 22 h deadline;
+  - not all 30 unvalidated windows are proven pipeline failures;
+  - not all 584 republications are the counter;
+  - the stopping-rule text was not in the prompt.
+- Astra on the 10-27 Drive deletions: removing the sole copies of v4 sessions 2d18ab6e and b24e1484 violates R1's
+  no-sole-copy principle.  They are recorded as irrecoverable and archive claims exclude them.
