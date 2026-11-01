@@ -255,3 +255,18 @@ identical).**
   - PC: 223 passed, 11 Linux-only skipped.
   - Box, as root: test_legacy_prune 10 and the inherited-lock test 1 passed.
   - Box harness, real flock: A-N and O (read, partial, verify), 23 checks, ALL PASS.
+
+**#178r3: APPROVE** (Astra, header-verified, commit fdb5a66).  178r2-1 and 178r2-2 are closed, with no new blockers.
+- Non-blocking corrections:
+  - install_disk178.sh lines 17-18 overstate one guarantee.  A failed crontab READ leaves the crontab unchanged.  A
+    failed READ-BACK does not undo a write that already succeeded; it only withholds restored.ok and rolled_back.ok.
+    The installer is left as reviewed; this record is the correction.
+  - Crontab equality is compared after the shell strips trailing newlines, not byte for byte.
+**D1-D3 INSTALLED 2026-11-01 10:12 UTC** (install_disk178.sh, exit 0; records in rv4prod_records/install_disk178).
+- Every file matches its pin: eligibility.py 2822a05d, rv4_research.py b13eef2d, eligibility_run.sh c1c0a170,
+  convert_labels.py ab587e0f, prune_rpc.py 657fff42, prune_rpc.sh 6485db4a, /usr/local/lib/rv4prod/legacy_prune.py
+  d3ba2efc.
+- /etc/cron.d/rv4-legacy-prune is in place.  The ubuntu crontab equals the old one plus the prune_rpc line.
+- The eligibility runs since then exited 0.  The installed reader reads the newest real labels (2026103111 v1;
+  2026101821 v27 with its chain).
+- The bulk conversion is the separate next step.
