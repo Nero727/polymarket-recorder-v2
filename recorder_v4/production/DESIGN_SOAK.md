@@ -1,9 +1,15 @@
-# The main recorder on rev 7, the stop gate, the resize, and the prospective seven-day soak (design for QMS #180)
+# Main recorder on rev 7, stop evidence, resize, and the declared seven-day soak (design revision 1, QMS #180r1)
 
-Your rulings: #176 R1/R2; #177 Q2 (one common interval, declared in advance; S4 on day 4; safe closure; R2
-finalization) and Q4 (the S6 contents); #179r1 (the resize gate, 179r1-R1, and its consequence: the main recorder
-moves to rev 7 first).  #179 is installed (DESIGN_READINESS.md, 2026-11-01T19:41:48Z).  The recorder code itself does
-not change: the main gets the rev 7 bytes the aux has run since its stage 2.
+Revision 1 answers #180 (REVISE, 180-R1..R7).  Your rulings: #176 R1/R2; #177 Q2 (one common interval, declared in
+advance; S4 on day 4; safe closure; R2 finalization) and Q4 (the S6 contents); #179r1 (the resize gate, 179r1-R1,
+and the main's move to rev 7 first).  #179 is installed (DESIGN_READINESS.md, 2026-11-01T19:41:48Z).  The recorder
+code does not change: the main gets the rev 7 bytes the aux runs.
+**Corrections to my #180 framing:**
+- rev 7's shutdown deadlines are budgeted waits, not a hard end-to-end 170 s bound: not every synchronous cleanup step
+  is deadline-bounded.  The stop evidence (G) decides.
+- The 21 clean aux stops support the transition; they do not guarantee the next main stop.
+- "rev6e cannot pass the gate" was too strong: 3 of its 5 stopped main sessions are clean.  The upgrade follows the
+  accepted prerequisite.
 
 ## E0. The main recorder to rev 7 (first)
 **Why.**  rev6e's feed stop waits 2 s, so a stop can end with a feed not confirmed stopped.  Of the main's 5 stopped
@@ -11,12 +17,12 @@ rev6e sessions, 3 are clean.  The other 2 (10-15 b24e1484, 10-22 S1) have the sa
 - producers_stopped has only "stop BIN_TRADE" false, and "producers" true (every producer thread verified ended);
 - errors {} and cleanup_errors {};
 - the sink fully closed: accounting closes on every stream, and nothing dropped, unwritten or rejected after close.
-rev 7 gives each feed up to STOP_FEED_S 10 s inside SHUTDOWN_TOTAL_S 170 s, with SINK_RESERVE_S 60 s kept for the
-sink; the unit's TimeoutStopSec is 180.  All 21 stopped aux sessions ended clean: true, 17 of them on this
+rev 7 budgets each feed up to STOP_FEED_S 10 s inside SHUTDOWN_TOTAL_S 170 s, with SINK_RESERVE_S 60 s for the sink;
+the unit's TimeoutStopSec is 180.  All 21 stopped aux sessions ended clean: true, 17 of them on this
 recorder_v4_proposed.py (dd6d8726) and 4 on the earlier rev 7 build (b3b33482).
 **What changes.**  Only /home/ubuntu/rv4, the main recorder's runtime.  The readers use /home/ubuntu/rv4_7b
-(segments_hourly.sh:29, checked against its manifest), and /home/ubuntu/rv4 is only the main's code and the shared
-venv.
+(segments_hourly.sh:29, checked against its manifest at :44), and /home/ubuntu/rv4 is only the main's code and the
+shared venv.
 - It becomes rv4_7b without the two aux files.  Six files take rv4_7b's bytes:
   - loaded by the recorder: recorder_v4_proposed.py dd6d8726, raw_capture.py 94afcf9b and book_poller.py 63bae580;
   - not loaded, replaced for one consistent package: make_v4.py 5aa44d4f, raw_replay.py 3c2aa9d5 and
@@ -33,9 +39,12 @@ venv.
 **Procedure** (install_main_rev7.sh; modes --rollback and --recover; the install_disk178 pattern of records and
 pins).
 1. Preconditions, all recorded; any failure means no change:
-   - both units active;
-   - the aux's current session observed by session_boot, and its last coverage hour ok (its backup Polymarket
-     connection and Binance trades cover the main's restart gap);
+   - L (below) installed and observing both units;
+   - both units active, and the main's current session S2 (1792650853_838b93e3) with its sources_sha256 equal to the
+     rev6e pins (recorder_v4_proposed.py bc2d6058, raw_capture.py fc16fd6a, book_poller.py f35ec39e,
+     ref_meta_outcome.py 72b08394).  S2 is the ONLY session the known-incident rule of step 4 may apply to;
+   - the aux's current session observed by session_boot, capturing (pmb and spot envelopes within 60 s), and its last
+     coverage hour ok;
    - outside 00:00-03:30 UTC, and between minutes 4 and 9 of a 15-minute window;
    - box free space above the aux guard plus 2 GB;
    - the six source files in rv4_7b at their pins.
@@ -43,55 +52,101 @@ pins).
    check with the unit's interpreter.  Any failure restores and verifies the backups, and nothing is restarted.
 3. `systemctl restart recorder_v4`.
 4. Evidence (transition_<ts>.json):
-   - the old session through the stop gate (G).  For this one rev6e stop, a gate failure is a KNOWN INCIDENT ("rev6e
-     stop", #179r1), recorded with its sink evidence, only when ALL of these hold:
-     - the only false steps in the journal's producers_stopped are "stop <feed>" steps, and "producers" is true;
-     - errors and cleanup_errors are empty;
-     - the full sink predicate holds;
-     - the exit status is 3.
-     Anything else is a recorder fault: stop and report.
-   - the new session: its manifest's sources_sha256 equal to the rev 7 pins; observed by session_boot within 5 min;
-     its first coverage hour ok;
-   - the gap per stream: the old session's last envelope m to the new session's first m (the same boot, so the same
-     CLOCK_MONOTONIC).
+   - S2's stop through G.  The known-incident rule ("rev6e stop", #179r1) is an ALLOWLIST of exactly three failed G
+     items, waived only for S2:
+     - the exit status is 3 (not 0);
+     - the manifest's clean is false;
+     - the ctrl stream has a producer_stop_timeout event.
+     Each waiver needs its typed record:
+     - exactly one "RAW SESSION NOT CLEAN" journal record of S2's invocation and PID, parsing as JSON;
+     - its producers_stopped a dict of booleans in which "producers" is true and the only false keys are
+       "stop <feed>" keys;
+     - its errors empty;
+     - the ctrl event's `stopped` equal to that dict.
+     Every other G item must pass: attribution, lifecycle, termination, session_stop, cleanup_errors {}, the full
+     sink predicate, and the ctrl chunks' identities.  Missing evidence never qualifies.  Anything outside the
+     allowlist is a recorder fault: stop and report.
+   - the new session: its sources_sha256 equal to the rev 7 pins; observed by session_boot within 5 min; its first
+     coverage hour ok;
+   - the gap per stream: S2's last envelope to the new session's first, by m (the same boot, so the same
+     CLOCK_MONOTONIC) and by wall time.
 5. Rollback: restore the backups and restart.  That stop is a rev 7 stop, gated as in E3.
 F2: this restart also resets the main's memory headroom (62 MiB on 11-01; the trigger is 40 MiB).
 
-## G. The stop gate (stop_gate.py), one tool for E0, E3 and the resize
-For a stopped session (namespace, session, unit):
-- the process: session_boot's observed record for the session gives the unit, PID and start time.  The journal's exit
-  of that PID gives the exit status, which must be 0.  The unit has no remaining process of that PID.
-- the manifest (session_manifest.json):
-  - clean true;
-  - cleanup_errors empty;
-  - final_sink_status satisfying raw_capture.py:637-644, field by field: state closed; no failures, unwritten,
-    dropped or rejected_after_close; writer and compressor not alive; qsize, inflight, pending and compress_backlog
-    0; accounting closes for every stream;
-- the session's ctrl stream: a session_stop event and no producer_stop_timeout event.  G runs right after the stop,
-  while the session's last ctrl chunks are on the box (the nightly cleanup removes uploaded chunks), and binds their
-  gz_sha256.
-Output: gate_<session>.json with each item, its evidence and sha256, and pass only when every item passes.  A missing
-item is a failure, never a pass.  Sink counters never stand in for a producer stop (#179r1).
+## L. Lifecycle and stop evidence (stop_evidence.py; root, cron every minute)
+- **Lifecycle observation.**  Per recorder unit, read twice and recorded only when both reads agree:
+  - the boot id;
+  - MainPID and InvocationID (`systemctl show`);
+  - the process start ticks (/proc/PID/stat field 22).
+  A record is appended to lifecycle_<YYYYMMDD>.jsonl when the observation changes, and at least hourly.  A unit
+  without a process is `inactive`.
+- **Stop collection**, in the run that first sees a stopped session (its manifest has stopped_wall) without a stop
+  record.  It copies into /home/ubuntu/rv4prod_records/stops/<namespace>/<session>/:
+  - session_manifest.json;
+  - the session's ctrl chunks of its last two hours, with their chunk manifests;
+  - the journal of its invocation (every entry whose INVOCATION_ID or _SYSTEMD_INVOCATION_ID is that invocation, as
+    JSON).
+  It then evaluates G over these copies and writes gate.json.  The directory is outside /srv, so no cleanup removes
+  it, and it is copied to Drive (Recorder v4 quality/stops) after md5 verification.
+- This covers every stop, whether planned (E0, E3, RZ, aux_mem_watch) or not.  The restart tools call
+  `stop_evidence.py --session S --wait 600` and proceed only on a gate.json.
+
+## G. The stop gate, over the collected copies
+1. **Attribution.**  session_boot's observed records list the session under exactly one (boot, unit, PID, start
+   ticks), with no conflict.  Missing or ambiguous attribution fails.
+2. **Lifecycle.**
+   - Exactly one L record has that (boot, unit, PID, start ticks), and it gives the invocation X.
+   - In that boot's journal there is exactly one "Main process exited" record of the unit with INVOCATION_ID X,
+     EXIT_CODE exited, and EXIT_STATUS 0.
+   - The old lifecycle has ended: X's stop record is present, and no process with that PID and start ticks exists.
+3. **Manifest.**
+   - clean is true, and cleanup_errors is empty.
+   - final_sink_status satisfies raw_capture.py:637-644, field by field:
+     - state closed;
+     - no failures, unwritten, dropped or rejected_after_close;
+     - writer and compressor not alive;
+     - qsize, inflight, pending and compress_backlog 0;
+     - accounting closes for every stream.
+4. **Ctrl.**  The copied ctrl chunks match their manifests' gz_sha256.  They contain the session's session_stop
+   event and no producer_stop_timeout event.
+5. **Resize mode only.**  Both units are ActiveState inactive, SubState dead.  Each unit's cgroup
+   (/sys/fs/cgroup/system.slice/<unit>.service) is absent or has an empty cgroup.procs.  This is recorded just before
+   the console handoff.
+gate.json lists each item with its evidence and the sha256 of each copied file.  It passes only when every item
+passes.  A missing item fails.  Sink counters never stand in for a producer stop (#179r1).
 
 ## RZ. The resize (only if the operator approves A, t3.small -> t3.medium)
-After E0, with both recorders on rev 7:
-1. Hold the label, heavy and union locks (no quality job mid-run), then stop the aux, then the main.  Both must pass
-   G, and the gate records are persisted (and copied to Drive).  Any failure HALTS the resize and is recorded as an
-   incident (#179r1-R1).
-2. The operator, in the AWS console: stop the instance, change its type to t3.medium, start it.  If the public IP
-   changes (no Elastic IP), the ssh alias is updated.
-3. After boot: both units active (they are enabled; ExecCondition disk checks pass); a new boot id in session_boot;
-   both new sessions observed; MemTotal >= 3500 MiB, so segments_unit's caps become 600/800 MiB (F3a, no install).
-4. Record resize_<ts>.json:
-   - the gate records and the boot ids;
-   - the gap per recorder by wall clock, from stopped_wall to the new anchor_wall, with both chrony states.  The boots
-     differ, so the monotonic clocks are not comparable.
-Then the F3 measurement: the backlog clears (every hour validated within 20 h), with recorded peaks below the caps.
+The procedure approved at #179r1 is kept in full: DESIGN_READINESS.md F3(a) steps 1-6, with 179r1-R1.  It runs after
+E0, with both recorders on rev 7 (resize_outage.sh):
+1. **Before.**
+   - Outside 00:00-03:30 and after the nightly sync.
+   - Hold the label, heavy and union locks (no quality job mid-run).
+   - Hold aux_mem_watch's lock (/var/lib/rv4_auxwatch/.lock) and set its HOLD.
+2. **Stop.**  Stop the aux, then the main.
+   - Both stops must pass G in resize mode, and the gate records are persisted on the box and copied to Drive.
+   - Any failure HALTS the resize and is recorded as an incident; the units are then started again.
+   - Nothing starts a recorder unit until the console step: the units are only started by systemd at boot,
+     rv4prod-watch only stops, and the watch is held.
+3. **The operator, in the AWS console:** stop (never terminate), change the type to t3.medium, start.  If the public
+   IP changes (no Elastic IP), the ssh alias is updated.
+4. **After boot, before anything else.**
+   - session_boot attributes both new sessions to the new boot, and both units are active.
+   - The first coverage hour of EACH new session is `ok`.
+   - MemTotal >= 3500 MiB, so segments_unit's caps become 600/800 MiB (F3a; no install).
+   - Remove HOLD.
+5. **The capture interruption, from envelopes (resize_<ts>.json).**
+   - Per recorder and stream: the old session's last envelope and the new session's first, in wall time.  Each is
+     bound to its boot and to that session's chrony evidence (the manifest's clocks_at_stop and its start chrony and
+     clock records).  An unknown boundary is marked unknown, never estimated.
+   - The conservative interruption envelope: the earliest last-old to the latest first-new, over both recorders.
+   - Separately, their intersection, and every affected hour and window.
+   - stopped_wall and anchor_wall are additional fields, never substitutes for the envelope boundaries.
+6. **Then the F3 measurement:** the backlog after the resize, measured under the F3(a) acceptance rules (E2).
 
 ## E1. Declaration (soak_declare.py), before the interval starts
 - Start conditions, checked and recorded.  Any failure means no declaration:
-  - E0 done; RZ done if A was approved;
-  - R1: Drive free >= 9 x the measured daily upload (7 days + 2 days of finalization) + 20 GiB;
+  - E0 done, L running, and RZ done if A was approved;
+  - #176 R1: Drive free >= 9 x the measured daily upload (7 days + 2 days of finalization) + 20 GiB;
   - S3 margins: the projected box free space at the next nightly low, minus the aux guard, >= 24 h at the measured
     peak write rate;
   - MemAvailable >= 300 MiB;
@@ -99,78 +154,140 @@ Then the F3 measurement: the backlog clears (every hour validated within 20 h), 
     listed as known);
   - every #179 change installed (the pinned sha256s).
 - The declaration file soak_declaration_<T0>.json, written before T0:
-  - the interval [T0, T0 + 168 h), with T0 a full UTC hour at least 1 h after the declaration;
-  - the S4 restart at T0 + 84 h (outside 00:00-03:30, at minute 4-9 of a window), and the closing restart at
-    T0 + 168 h;
+  - the capture interval [T0, T0 + 168 h), with T0 a full UTC hour at least 1 h after the declaration;
+  - the restart slots (E3):
+    - S4: from T0 + 84 h 4 min, the first moment at minute 4-9 of a 15-minute window at which E3's preconditions
+      hold, no later than T0 + 96 h (the end of day 4).  If none, S4 is missed, which is recorded as a failed
+      criterion;
+    - closure: from T0 + 168 h 4 min, the first such moment.  The capture interval is not changed by it;
   - the expected hours (168 per namespace) and windows (672 x 2 legs per use), enumerated independently of any
     output;
-  - the identity of the configuration: sha256 of every file in /home/ubuntu/rv4_quality, /usr/local/lib/rv4prod,
-    /home/ubuntu/rv4 and /home/ubuntu/rv4_7b, the unit files and drop-ins, the ubuntu crontab and /etc/cron.d/rv4-*;
+  - the reconstruction sample rule (E4);
+  - the configuration inventory and its identity (below);
   - the criteria version.
-  It is committed to the repo and uploaded to Drive before T0.  Any change of that identity during the interval is a
-  deviation (S5).
+  It is committed to the repo and uploaded to Drive before T0.
+- **Configuration identity, over an enumerated inventory.**
+  - Code:
+    - /home/ubuntu/rv4 and /home/ubuntu/rv4_7b (every file their SHA256SUMS list, plus each manifest itself);
+    - the venv's installed distributions (`pip freeze` text and its sha256);
+    - /home/ubuntu/rv4_quality/*.py and *.sh;
+    - /usr/local/lib/rv4prod/*;
+    - /home/ubuntu/.config/gdrive/*.sh.
+  - Configuration:
+    - the recorder_v4, recorder_v4_aux, rv4-wslag and rv4prod-watch unit files and every drop-in
+      (/etc/systemd/system and system.control);
+    - /etc/cron.d/rv4-* and the ubuntu crontab;
+    - /etc/needrestart/conf.d/rv4_recorders.conf and /etc/chrony/chrony.conf;
+    - /etc/recorder_v4.env (its sha256 only, never its content).
+  - Excluded, as generated data and logs: the data directories (segments, labels, union, coverage, health, mindex,
+    pm_chain, ntp, bin_windows, timing_*), *.log files, the state directories /var/lib/rv4_*, and /srv.
+  Any change of the identity during the interval is a deviation.  Each deviation is recorded with its disposition:
+  - a reviewed quality-tool install: the soak continues, and the deviation is listed;
+  - a recorder, unit, capture-configuration or retention change: the soak fails and is declared again.
 
 ## E2. Daily criteria (soak_check.py), per soak day D
-It runs twice: at 04:30 the next day (after seals, sync and stage 3), and again at D + 2 days (labels need the 22 h
-deadline).  It writes soak/day_<D>.json: per criterion pass, fail or pending, with its evidence files and sha256.
-- Capture:
-  - both units active the whole day, with NRestarts unchanged;
-  - the only session changes are planned ones, each passing G: an aux_mem_watch "planned restart rc=0", or the S4 or
-    closing restart, matched against session_boot;
-  - EVERY expected hour of each namespace has a session with coverage `ok`.  An hour without one fails, except the
-    measured restart gap of a planned restart, which is recorded.
-- Seals: both namespaces' day seals `complete`, adjacency ok.
-- Sinks: every session that stopped passes G.  No unexplained loss interval in coverage.
-- Index: every sealed chunk of D indexed within 24 h; no new m-index attention item.
-- Uploads: the nightly sync DONE with md5 check 0 missing / 0 different in both namespaces; stage 3's remote rebuild
-  passes.
-- Pipeline (F3):
-  - every hour validated within 20 h, with lag median and max;
-  - no OOM kill or timeout of a pipeline scope, with peak_mib recorded and a missing reading reported as unknown;
-  - a label for every hour by its deadline + 6 h;
-  - a chain-check result for every sampled window;
-  - union results for the hours of closed sessions (pending until they close), and no union republication of an hour
-    whose contexts did not change (F1).
-- Resources:
+It runs twice: at 04:30 the next day (after seals, sync and stage 3), and again after D's last deadline (D + 2 days).
+It writes soak/day_<D>.json: per criterion pass, fail or pending, with its evidence files and sha256.  A failure is
+never later turned into a pass.
+- **Capture, reconciled per namespace and expected hour H against EVERY session (180-R4).**
+  - The sessions of H are every session whose capture span intersects H, together with every lifecycle in L or
+    session_boot that was alive in H.  A lifecycle without a session, or a session without coverage for an hour it
+    intersects, fails.
+  - Every session-hour has coverage with status `ok`.
+  - Per required feed, the captured time is the union of the sessions' connection epochs (coverage feeds: open to
+    term, within the sink span).  For the Polymarket feeds the epochs are per registered market of each window.
+  - The uncovered spans of H (and of each window) are what that union leaves out, plus any absent window.
+  - Every uncovered span must lie inside the MEASURED gap of a planned restart: from the old session's last envelope
+    to the new session's first, per stream, bound to a restart record whose old session passed G.  Anything else
+    fails as a recorder or data fault.  No whole hour is exempt.
+  - Every window and leg touched by any uncovered span, planned or not, is listed as affected exposure.
+  - aux_mem_watch's own interruption records are reconciled with the restart records: the same old and new sessions,
+    and its envelope gap as a cross-check.  Its record of an E3 aux restart (kind `unplanned`, since the watch did not
+    restart it) is matched to restart_<ts>.json, not counted as a fault.
+  - The only session changes allowed are planned ones (E3 and the watch's planned restarts), and each old session
+    passes G.  Both units are active the whole day apart from those.
+- **Seals:** both namespaces' day seals `complete`, adjacency ok.
+- **Index:** every sealed chunk of D indexed within 24 h; no new m-index attention item.
+- **Uploads:** the nightly sync DONE with md5 check 0 missing / 0 different in both namespaces; stage 3's remote
+  rebuild passes.
+- **Pipeline: DESIGN_READINESS.md F3(a) "Capacity acceptance", normative (180-R6).**
+  - Every expected session-hour of D is ASSESSED by H end + 20 h: segments result present, every window
+    `validated`, g10.status "evidence used", G10_OFF absent.
+  - Labels by H end + 28 h.
+  - Sampled chain results by window end + 20 h.
+  - Union results for every hour of a closed session within 24 h of its close.
+  - Zero OOM kills of pipeline scopes, counted per scope and stage.
+  - Recorded peak_mib below each cap.  A missing reading is unknown, never a pass.
+  - F1: no union republication of an hour whose contexts did not change.
+  A deadline missed stays failed even when the job later recovers.
+- **Resources:**
   - the day's minimum of hours_to_aux_guard >= 24;
   - minimum MemAvailable >= 300 MiB;
   - the main recorder's non-reclaimable headroom >= 40 MiB (F2).
-- Health: service_check warnings only from a documented allow list.
-- S5 classification:
-  - a recorder or data fault (a lost or absent hour beyond a restart gap, a stop failing G, a crash, an unplanned
-    restart) FAILS the soak: the seven days restart after the fix, declared again;
-  - a quality-tool fault (a job failed and was recovered, no data lost or mislabelled) is recorded, and the soak goes
-    on.
+- **Identity:** the configuration identity equals the declaration's, or every deviation has its disposition.
+- **Health:** service_check warnings only from a documented allow list.
+- **S5:**
+  - A recorder or data fault fails the soak, which restarts after the fix and is declared again.  The faults are a
+    lost or uncovered span outside a measured planned gap, a stop failing G, a crash, or an unplanned restart.
+  - A quality-tool fault (a job failed and recovered, no data lost or mislabelled) lets collection continue.  Its
+    missed criteria stay failed, and a failed F3 criterion blocks a passing capacity or readiness claim.
 
-## E3. Staggered restart (restart_staggered.sh), at T0 + 84 h and at the end
-- Preconditions: both active; outside 00:00-03:30; minute 4-9 of a window; disk margin ok.
-- Steps:
-  1. Restart the aux.  Wait until session_boot observes the new aux session and its first coverage hour is `ok` (up
-     to 80 min).  On a timeout, stop and report; the main is not touched.
-  2. Restart the main.  Wait until session_boot observes the new main session.
-- After it: each old session passes G (both are rev 7 stops: exit 0, clean true, the full predicate).  The gap per
-  stream is measured from the old session's last envelope m to the new one's first.
-- Output: restart_<ts>.json.  The closing restart at T0 + 168 h closes both soak sessions; capture goes on in new
-  sessions.
+## E3. Staggered restart (restart_staggered.sh), in the declared slots
+0. Take aux_mem_watch's lock, waiting up to 10 min, and hold it to step 5, so the watch cannot restart the aux
+   meanwhile.  Then check the preconditions: both active, outside 00:00-03:30, minute 4-9 of a window, and the disk
+   margin.
+1. Restart the aux.  Wait for its old session's gate.json (L), which must pass, and persist it.  On a failure: stop,
+   leave the main running, and report.
+2. Wait until session_boot observes the new aux session and its first coverage hour is `ok` (up to 80 min).  On a
+   timeout: stop, leave the main running, and report.
+3. Immediately before the main restart, recheck:
+   - the current aux session observed and capturing (pmb and spot envelopes within 60 s);
+   - outside 00:00-03:30, minute 4-9 of a window, and the disk margin.
+   If the timing does not hold, wait for the next eligible moment within the slot, rechecking.  If the slot ends,
+   stop and report; the main is not restarted and S4 is recorded as missed.
+4. Restart the main.  Its old session's gate.json must pass.  Then session_boot must observe the new main session.
+5. Release the watch's lock.  Output: restart_<ts>.json, with both G records, the measured gaps per stream (by m and
+   wall time), and the slot.
+The closing restart closes both soak sessions; capture goes on in new sessions.
 
-## E4. Archive reconstruction during the soak
+## E4. Archive reconstruction during the soak (180-R7)
 - One manual restore test (restore_test.py) of one soak day of each namespace, from Drive alone, recorded.  The
   monthly test (03:30 UTC on the 3rd) counts too if it falls inside.
-- Reproducible reader: 4 windows per use, chosen deterministically (the lowest sha256(str(window_ts)) of soak days 4,
-  5, 6 and 7).  Each is exported twice, from the box and from a Drive-only restored copy (roots mapped), with the same
-  universe and use.  The sha256 of the two event files must be equal.
+- **Reproducible reader.**  The rule is declared in E1 and applied at finalization:
+  - Per use and soak day 4-7: the eligible item with the lowest sha256(f"{window_ts}:{leg}") among that day's
+    eligible items in the final labels.
+  - Each sample is exported twice, from the box and from a Drive-only restored copy (roots mapped), with the same
+    universe (the window) and use.
+  - Both exports must be conforming and nonempty (at least one item read, events > 0).  Their selection identities
+    (label files and sha256, pinned generations), chain disclosure files and digests, and item and event counts must
+    be equal, and so must the event files' sha256.
+  - A use with no eligible item on a day has no sample that day, which is recorded.  A use needs at least one passing
+    sample over days 4-7, or E4 fails for it.
 
-## E5. Finalization and the report (soak_report.py, S6)
-- After T0 + 168 h, the tool waits for: the last day's seals and sync; the index; the union results of the closed
-  sessions; the labels of every hour; the chain coverage labels.  Each wait is reported, and missing required
-  evidence means deferred or failed, never a pass.
-- Report contents (your Q4), each bound by sha256:
+## E5. Finalization and the report (soak_report.py, S6; #176 R2)
+- After the closure, the tool waits for: the last day's seals and sync; the index; the union results of the closed
+  sessions; the labels of every hour; the chain coverage labels.  Each wait is reported.
+- **Final evidence, revalidated.**  For every expected hour and use, the reader selects the NEWEST label version with
+  its freshness checks: union revalidation, the chain disclosure and its recheck, and the dependency re-hashes.  The
+  final generation is bound: per hour the label file and sha256, the union records and the chain day labels.  The
+  denominators are computed from that generation only.  Missing, stale, conflicting or invalid evidence is refused:
+  the affected hours are unresolved, and the report cannot pass.
+- **Retention through finalization (#176 R1).**  No soak capture loses its only restorable copy.  The jobs keep their
+  reviewed rules:
+  - box chunks are deleted only after the Drive md5 check;
+  - stage 3 compacts only into a verified restorable form;
+  - prune_rpc runs only after chain_recovered and the Drive md5 check;
+  - legacy_prune removes only closed old-format logs, labelled discard.
+  No Drive deletion of soak data.
+- **Pass rule.**  The report passes only when every mandatory criterion of every day, S4, the closure's G records, E4
+  and the final revalidation pass.  Pending, unknown or failed evidence cannot be overridden by report generation.
+- **Report contents (your Q4)**, each bound by sha256:
   - the declaration and its identity;
-  - the configuration timeline (no change, or the deviations);
+  - the configuration timeline and the deviations with their dispositions;
   - the daily criteria;
   - faults and their S5 decisions;
   - availability of the main and the aux over the expected wall time, absent sessions and seals included;
-  - restart gaps and the G records;
+  - restart gaps, the G records and the reconciled uncovered spans;
   - uploads, failures and recoveries;
   - retention and deletions during the soak: stage 3, the nightly cleanup, prune_rpc and legacy_prune, labelled
     discard;
@@ -179,8 +296,8 @@ deadline).  It writes soak/day_<D>.json: per criterion pass, fail or pending, wi
   - resource peaks and trends, with disk and Drive forecasts;
   - pipeline latency against the deadlines, failure and retry counts, first builds against rebuilds, and the
     clearing of the post-close union backlog;
-  - per use, window and leg: states with reason categories (F3b), and admitted, unknown and unvalidated exposure over
-    the full expected time;
+  - per use, window and leg: states with reason categories (F3b), and admitted, unknown, unvalidated, failed and
+    affected exposure over the full expected time;
   - the chain sampling design and pre-selection counts and rates (F4);
   - the reader-reproduction identities (E4);
   - evidence precedence: the reader's tests for missing, stale, conflicting and invalid inputs, with their results;
@@ -190,14 +307,16 @@ deadline).  It writes soak/day_<D>.json: per criterion pass, fail or pending, wi
 - The report is committed and uploaded, then goes to you for certification.
 
 ## Order
-1. Review of this design (#180).  Then build E0 with G, with tests and a harness; code review; run E0.
-2. RZ if the operator approves A.  Without A, F3 stays open: the soak can run, but the certificate needs F3's
-   throughput proof on the 2 GiB host (300/500 MiB caps).
+1. Review of this revision (#180r1).  Then build L, G and E0, with tests and a harness; code review; install L; run
+   E0.
+2. RZ if the operator approves A.  Without A, F3 stays open: the soak can run, but the certificate needs F3(a)'s pass
+   rule on the 2 GiB host (300/500 MiB caps).
 3. Build E1-E5 (code review), declare, run the soak, finalize, report.
 
-## Questions for Astra (#180)
-- Q1 Is E0 (in-place rev 7 bytes in /home/ubuntu/rv4, no unit or ENTRY change, one restart, the rev6e known-incident
-  rule) safe and sufficient?
-- Q2 Is G the positive stop evidence 179r1-R1 requires, for E3 and RZ alike?
-- Q3 Are E1-E5 sufficient for #176 R1/R2 and #177 Q2/Q4?
+## Questions for Astra (#180r1)
+- Q1 Do 180-R1..R7 stand answered?
+- Q2 Is L's lifecycle record (InvocationID from a twice-read observation, matched to the journal's exit record of that
+  invocation) the unambiguous lifecycle correlation 180-R1 asks for, for the aux too (it writes no journal lines)?
+- Q3 Is the E2 capture reconciliation (connection epochs per feed, uncovered spans only inside measured planned gaps)
+  the right granularity, given that some streams are sparse (outcome, meta) and have no message-level presence rule?
 - Q4 Anything that could let a soak pass with missing evidence, or lose or mislabel data?
