@@ -293,3 +293,16 @@ Non-blocking notes, also adopted:
 - `read` entries keep their original reasons, including in overridden exports.
 Real data (read-only, 11-01): the 18 production day labels 10-14..10-31 (two of them v2) validate with no problem; 24
 sampled windows a day; counts are absent only on the 99 inputs_expired INCONCLUSIVE windows.
+
+**#179r3: APPROVE** (Astra, header-verified, commit 568f4b2).  R1-R3 closed, both F3b notes fixed, no required
+changes.  Scope: installation only.  The capacity, backlog and soak proof stay open, and so does the #180 main-recorder
+transition.  Two corrections to my #179r3 framing, adopted:
+- The mutation tests change the evidence after the disclosure and before the events are written, not during the event
+  iteration.  They still cover the interval between binding and the final recheck.
+- The reason replay covers 10-16..10-31: its end, 11-01 00:00 UTC, is exclusive.  "10-16..11-01" in the #179r2 and
+  #179r3 prompts was wrong.
+**Installed 2026-11-01T19:41:48Z** by install_readiness179.sh (records:
+/home/ubuntu/rv4prod_records/install_readiness179; rollback:
+`bash /home/ubuntu/rv4_r179_incoming/install_readiness179.sh --rollback`).  Installed: union_windows.py
+a2407f20, rv4_research.py 81653163, rv4_summary.py be31dd89, segments_unit.py 835aaaec.  The backups match the old
+pins.  On the 1905 MiB host the caps in force are 300/500 MiB.
