@@ -483,3 +483,13 @@ Corrections to my #181r3 framing, adopted:
 - the stop check gated only the resolution marker, not the restoration before it;
 - the installer cannot recover after its own SIGKILL; the stop_evidence cron's recovery of incomplete operations
   covers that case.
+
+**#181r4: APPROVE** (Astra, header-verified, commit 0c015a9) for installing L and running E0 from the reviewed bytes.
+181r3-R1 and R2 are closed; no required changes.  Framing corrections, adopted:
+- an interrupted attempt may lack a report and an outcome marker; the absence of nostop still fails closed;
+- the installer's recovery is conditional: after a restart result it runs only when the no-stop resolution fails
+  and the exit is not 0, 2 or 4.  The put-old/import failure branch exits without it, and the cron's recover_ops
+  handles eligible recorded operations, not arbitrary installer interruptions or file restoration;
+- R1d, R2 and R2b support their claims partly through control-flow inspection: the recovery stub does not inspect
+  the package, R2 checks existence rather than byte identity, and R2b orders its queue with sleeps;
+- the harness header's "not put back" means rev6e is preserved and rev 7 is not put back after a possible stop.
