@@ -416,7 +416,9 @@ def test_trades_tape_main_reads_the_receive_time_tape_with_its_statement(tmp_pat
     assert up["state"] == dn["state"] == "eligible" and up["statement"] == "checked_no_certain_misses_main"
     assert [(r["kind"], r["o"], r["i"]) for r in R.events(up, roots)] == [("data", 3, 1)]      # not o2 (before W), o13
     assert [(r["o"], r["i"]) for r in R.events(dn, roots)] == [(11, 0), (12, 1)]
-    man = R.export(tmp_path / "out", [up, dn], roots)
+    man = R.export(tmp_path / "out", [up, dn], roots, universe={"start_ts": W, "end_ts": W + 900})      # #179r1 F4
+    assert man["status"] == "nonconforming" and any("chain coverage pending" in x for x in man["nonconforming_reasons"])
+    assert man["chain_check"]["universe"]["windows"] == 1 and man["read"][0]["category"] is None
     assert [x["records"] for x in man["read"]] == [1, 2] and man["read"][0]["statement"] == "checked_no_certain_misses_main"
     assert man["use"] == "trades_tape_main" and man["windows"][0]["statement"] == "checked_no_certain_misses_main"
     assert "not a completeness certificate" in man["read"][0]["statement_scope"]                  # QMS #143 Q3

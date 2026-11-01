@@ -11,8 +11,8 @@ research read):
     sessions and legs), and the number with no item of a session;
   - trades_tape_main and trades_tape_union: the chain-check statements of the eligible items
     (checked_no_certain_misses_main / _union, or not_checked);
-  - the observed state of every item (`observed_items`: window, session, leg, state) and the hours whose items were
-    `stale` at this read;
+  - the observed state of every item (`observed_items`: window, session, leg, state, category c -- #179r1 F3b) and the
+    hours whose items were `stale` at this read;
   - the label (file, version, sha256) of each hour read.
 It is a ONE-TIME CURRENT-MODE OBSERVATION at made_at (#148 R2): current mode re-checks freshness, a historical read
 (as_of=...) does not, so the freshness-dependent counts (stale) cannot be reconstructed from the label pins alone; the
@@ -38,7 +38,8 @@ SINCE_DAY = "20261016"
 MAX_DAYS = 2
 STATES = ("eligible", "not_eligible", "unknown", "stale", "invalid", "not_captured")
 RANK = {s: i for i, s in enumerate(("eligible", "not_eligible", "stale", "not_captured", "unknown", "invalid"))}
-SLIM = ("window_ts", "hour", "session", "leg", "state", "statement", "label_file", "label_version", "label_sha256")
+SLIM = ("window_ts", "hour", "session", "leg", "state", "statement", "label_file", "label_version", "label_sha256",
+        "category", "reason_classes")
 
 
 def day_start(day: str) -> int:
@@ -57,7 +58,9 @@ def summarize(label_dir: Path, roots: dict, day: str, now: float) -> dict:
            "rule_version": R.RULE, "day": day, "made_at": now,
            "read_mode": "current (a one-time observation; stale counts are not reproducible from the label pins)",
            "window_count_semantics": "best item state per window (any eligible session-leg); not complete-window "
-                                     "coverage", "uses": {}}
+                                     "coverage", "uses": {},
+           "classification_version": R.CLASSIFICATION_VERSION,          # F3b (#179r1); older summaries lack it
+           "exposure_units": "items: session x window x leg (leg None for Binance); never unique elapsed time"}
     for use in R.USES:
         # QMS #155: hour by hour (windows_between is half-open, so the 24 reads partition the day into the same
         # items), keeping only the fields used below, so at most one hour's label document is held at a time
@@ -75,8 +78,10 @@ def summarize(label_dir: Path, roots: dict, day: str, now: float) -> dict:
         if use in ("trades_tape_main", "trades_tape_union"):
             u["eligible_statements"] = dict(Counter(x.get("statement") for x in items if x["state"] == "eligible"))
         u["stale_hours"] = sorted({x["hour"] for x in items if x["state"] == "stale"})
-        u["observed_items"] = [{"w": x["window_ts"], "s": x.get("session"), "l": x.get("leg"), "st": x["state"]}
-                               for x in items]
+        u["items_by_state_category"] = dict(Counter(f"{x['state']}/{x.get('category')}" for x in items))
+        u["reason_classes"] = dict(Counter(c for x in items for c in (x.get("reason_classes") or [])))
+        u["observed_items"] = [{"w": x["window_ts"], "s": x.get("session"), "l": x.get("leg"), "st": x["state"],
+                                "c": x.get("category")} for x in items]
         out["uses"][use] = u
         labels = {}
         for it in items:

@@ -196,6 +196,10 @@ def leg(doc, name="UP"):
     return next(L for L in doc["windows"][0]["legs"] if L["leg"] == name)
 
 
+def discovery(w):
+    return json.loads((w.out / f"session_{w.S[1]}" / ".discovery" / f"{H}.json").read_text())
+
+
 @pytest.fixture
 def w(tmp_path):
     wd = World(tmp_path)
@@ -382,9 +386,12 @@ def test_a_backup_of_another_boot_is_excluded_and_its_absence_closes_nothing(w):
     w.ss[w.B]["boot"] = OTHER
     w.both(1000, "0x1")
     w.build()
-    up = leg(w.run()[2])
-    assert up["excluded_sessions"] == [{"session": w.B[1], "boot_id": OTHER}] and up["backup_sessions"] == []
+    doc = w.run()[2]
+    up = leg(doc)
+    assert "excluded_sessions" not in up and up["backup_sessions"] == []                 # #179r1: not digested
     assert up["state"] == "unknown" and "outside one backup session" in up["reasons"][0]   # #171 R1
+    assert doc["bound"]["listing:second"] == [] and f"session_boot:second/session_{w.B[1]}" not in doc["bound"]
+    assert discovery(w)["dropped"][w.B[1]]["class"] == f"excluded (boot {OTHER})"
 
 
 def test_an_unattributed_backup_is_unknown(w):
@@ -401,7 +408,8 @@ def test_an_unattributed_session_whose_own_span_misses_the_context_is_set_aside(
     w.both(1000, "0x1")
     w.build()
     up = leg(w.run()[2])
-    assert up["state"] == "covered" and up["set_aside"]["before_stop"] == 1 and up["set_aside"]["after"] == 1
+    assert up["state"] == "covered" and up["set_aside"]["before_stop"] == 1 and "after" not in up["set_aside"]
+    assert discovery(w)["dropped"][f"{T0 - 80000}_ee"]["class"] == "after"              # #179r1
 
 
 def test_an_unattributed_session_whose_own_span_reaches_the_context_is_unknown(w):
@@ -835,3 +843,118 @@ def test_a_repaired_witness_that_only_the_rebuild_reads_publishes_covered(w, mon
     U.cmd_run(w.seg, w.out, mk_for(w), 4, INF)
     d2 = json.loads((w.out / f"session_{w.S[1]}" / versions(w)[-1]).read_text())
     assert versions(w)[-1].endswith("_v2.json") and leg(d2)["state"] == "covered"
+
+
+# ------------------------------------------------------------------ #179r1 F1: context-relevant dependencies
+def undecided(w):
+    """A result with an `unknown` leg: a closed, unattributed backup session that reaches the context."""
+    w.add("second", -1000, 7200, tag="cc", attributed=False)
+    w.both(1000, "0x1")
+    w.build()
+    what, p, doc = w.run()
+    assert leg(doc)["state"] == "unknown" and not U.decided(doc)
+    return p, doc
+
+
+def later_session(w, tag, start, boot=None):
+    d = w.raw / "second" / f"session_{T0 + start}_{tag}"
+    d.mkdir()
+    (d / "session_manifest.json").write_text(json.dumps({"anchor_mono_ns": mono(start), "anchor_wall": T0 + start}))
+    if boot:
+        rec = {"format": 2, "generation": "0" * 32, "boot_id": boot, "t": float(T0 + start), "m_ns": 3,
+               "reason": "change", "units": {"recorder_v4": {"status": "inactive"},
+                                             "recorder_v4_aux": {"status": "observed", "pid": 77, "start_ticks": 9,
+                                                                 "sessions": [f"second/session_{T0 + start}_{tag}"]}}}
+        with open(w.boot / "session_boot_20261015.jsonl", "a") as fh:
+            fh.write(json.dumps(rec, sort_keys=True) + "\n")
+    return d
+
+
+def test_an_undecided_result_keeps_both_digests_when_only_never_needed_evidence_appears(w):
+    p1, d1 = undecided(w)
+    later_session(w, "ff", 90000)                                  # after S's stop on S's clock
+    later_session(w, "ab", 95000, boot=OTHER)                      # attributed to another boot (hex tags only)
+    (w.seals / "second" / "20261016.json").write_text(json.dumps(   # a new seal day, read for discovery only
+        {"day": "20261016", "namespace": "second", "status": "complete", "sessions": {}}))
+    what, p2, d2 = w.run()
+    assert (what, p2.name) == ("unchanged", p1.name)
+    assert (d2["dependency_digest"], d2["result_digest"]) == (d1["dependency_digest"], d1["result_digest"])
+    dropped = discovery(w)["dropped"]
+    assert dropped[f"{T0 + 90000}_ff"]["class"] == "after"
+    assert dropped[f"{T0 + 95000}_ab"]["class"] == f"excluded (boot {OTHER})"
+    assert not any("20261016" in k for k in d2["bound"])
+
+
+def test_the_runner_recomputes_an_undecided_hour_on_its_backoff_without_a_new_version(w, monkeypatch):
+    undecided(w)
+    U.cmd_run(w.seg, w.out, mk_for(w), 4, INF)
+    later_session(w, "ff", 90000)
+    monkeypatch.setattr(U, "next_due", lambda *a: 0.0)              # the backoff is due
+    U.cmd_run(w.seg, w.out, mk_for(w), 4, INF)
+    assert versions(w) == [f"union_{w.S[1]}_{H}_v1.json"] and attempt(w)["outcome"] == "unchanged"
+
+
+def test_a_later_session_that_becomes_relevant_invalidates_and_recomputes(w):
+    p1, d1 = undecided(w)
+    d = later_session(w, "ff", 90000)
+    assert U.revalidate(d1["bound"], mk_for(w)()[0], d1) is None
+    (d / "session_manifest.json").write_text(json.dumps({"anchor_mono_ns": mono(1000), "anchor_wall": T0 + 90000}))
+    assert U.revalidate(d1["bound"], mk_for(w)()[0], d1) == "listing:second"
+    what, p2, d2 = w.run()
+    assert what == "written" and p2.name.endswith("_v2.json") and f"{T0 + 90000}_ff" in d2["bound"]["listing:second"]
+
+
+def test_a_changed_anchor_session_and_a_boot_conflict_invalidate(w):
+    w.add("second", -7000, None, tag="cc", attributed=False)       # crashed; bounded by B's anchor
+    w.both(1000, "0x1")
+    w.build()
+    d1 = w.run()[2]
+    mf = w.raw / "second" / f"session_{w.B[1]}" / "session_manifest.json"
+    assert f"file:{mf}" in d1["bound"] and f"{T0 - 7000}_cc" in d1["bound"]["listing:second"]
+    m = json.loads(mf.read_text())
+    m["note"] = "changed"
+    mf.write_text(json.dumps(m))
+    assert U.revalidate(d1["bound"], mk_for(w)()[0], d1) == f"file:{mf}"
+    m.pop("note")
+    mf.write_text(json.dumps(m))
+    assert U.revalidate(d1["bound"], mk_for(w)()[0], d1) is None
+    rec = {"format": 2, "generation": "0" * 32, "boot_id": OTHER, "t": float(T0), "m_ns": 2, "reason": "change",
+           "units": {"recorder_v4": {"status": "observed", "pid": 99, "start_ticks": 5,
+                                     "sessions": [f"dev/session_{w.S[1]}"]}, "recorder_v4_aux": {"status": "inactive"}}}
+    with open(w.boot / "session_boot_20261015.jsonl", "a") as fh:
+        fh.write(json.dumps(rec, sort_keys=True) + "\n")
+    assert U.revalidate(d1["bound"], mk_for(w)()[0], d1) is not None
+
+
+def test_an_empty_retained_listing_still_lists_afresh(w):
+    w.ss[w.B]["boot"] = OTHER                                      # the only backup is of another boot
+    w.both(1000, "0x1")
+    w.build()
+    d1 = w.run()[2]
+    assert d1["bound"]["listing:second"] == []
+    assert U.revalidate(d1["bound"], mk_for(w)()[0], d1) is None
+    late = later_session(w, "ac", 1000)                            # unattributed, reaching the context
+    assert late.is_dir() and U.revalidate(d1["bound"], mk_for(w)()[0], d1) == "listing:second"
+
+
+def test_a_removed_needed_session_invalidates(w):
+    w.both(1000, "0x1")
+    w.build()
+    d1 = w.run()[2]
+    assert w.B[1] in d1["bound"]["listing:second"]
+    for f in (w.raw / "second" / f"session_{w.B[1]}").iterdir():
+        f.unlink()
+    (w.raw / "second" / f"session_{w.B[1]}").rmdir()
+    doc = json.loads((w.seals / "second" / "20261015.json").read_text())
+    doc["sessions"].pop(w.B[1])
+    (w.seals / "second" / "20261015.json").write_text(json.dumps(doc))
+    assert U.revalidate(d1["bound"], mk_for(w)()[0], d1) is not None          # its manifest key or the listing
+
+
+def test_leg_tape_and_the_producer_give_the_same_shaped_leg(w):
+    w.both(1000, "0x1")
+    w.build()
+    later_session(w, "ff", 90000)
+    doc = w.run()[2]
+    lt = U.leg_tape(w.result, mk_for(w)()[0], U.Reader(w.raw), W, "UP")
+    assert lt["leg"] == leg(doc) and "excluded_sessions" not in lt["leg"]

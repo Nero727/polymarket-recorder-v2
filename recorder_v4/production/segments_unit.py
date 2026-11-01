@@ -123,6 +123,31 @@ SWEEP_DAYS_PER_RUN = 2                              # unaccounted day seals the 
 WANT_STALE_S = 3 * 3600                             # a restore's .heavy.want older than this is ignored (#137 R2)
 TERMINAL = {"not_ready", "deferred", "deferred_scope_alive", "unvalidated", "validated", "partly_unvalidated"}
 CG = Path("/sys/fs/cgroup/system.slice")
+LARGE_HOST_MIB = 3500                                 # #179r1 F3a: a host with this much memory (t3.medium, 4 GiB) ...
+LARGE_CAPS_MIB = (600, 800)                           # ... gets these caps for segments.py and g10_bound.py
+SMALL_CAPS_MIB = (300, 500)                           # the measured caps of the 2 GiB host (unchanged)
+PEAKS: dict = {}                                      # stage scope name -> its largest memory.peak reading, or None
+
+
+def host_mem_mib(meminfo: Path = Path("/proc/meminfo")) -> Optional[int]:
+    try:
+        kb = next(int(x.split()[1]) for x in meminfo.read_text().splitlines() if x.startswith("MemTotal:"))
+    except (OSError, StopIteration, ValueError, IndexError):
+        return None
+    return kb // 1024
+
+
+def stage_caps(total_mib: Optional[int]) -> tuple:
+    """(segments cap, G10 cap) in MiB: the larger caps only on a host of at least LARGE_HOST_MIB (the reviewed
+    resize, #179r1 F3a), else the measured small-host caps.  An unreadable MemTotal keeps the small caps."""
+    return LARGE_CAPS_MIB if total_mib is not None and total_mib >= LARGE_HOST_MIB else SMALL_CAPS_MIB
+
+
+def peak_mib(name: str) -> Optional[int]:
+    """The stage's largest memory.peak reading in MiB, None when no reading was ever taken (never a peak below the
+    cap: #179r1)."""
+    v = PEAKS.get(name)
+    return None if v is None else v >> 20
 
 
 def launch_allowed(now: float, need_s: int = RUN_MAX_S) -> bool:
@@ -228,6 +253,9 @@ class Memory:
             return f"monitor error: {type(e).__name__}: {str(e)[:120]}"
 
 
+SEG_CAP_MIB, G10_CAP_MIB = stage_caps(host_mem_mib())   # #179r1 F3a: the caps in force on this host
+
+
 def scope_cmd(name: str, cap_mib: int, max_s: int, swap_mib: int = 0) -> list:
     """A named, capped transient scope for one stage (it can be killed by name).  swap_mib > 0 only for the guarded
     G10 swap trial (QMS #144 R2).  The CPU quota follows the stage named: G10_CPU_PCT for rv4-g10-*, else
@@ -304,7 +332,11 @@ def run_watched(cmd: list, name: str, max_s: int, mem: "Memory", on_stop, kill=s
     p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=errf)
     end = time.monotonic() + max_s + 300
     confirmed = True
+    PEAKS[name] = None                                # #179r1 F3a: no reading yet
     while p.poll() is None:
+        v = read_int(CG / f"{name}.scope" / "memory.peak")   # absent before the scope starts or after it ends
+        if v is not None:
+            PEAKS[name] = v if PEAKS[name] is None else max(PEAKS[name], v)
         why = mem.check() or ("backstop timeout" if time.monotonic() > end else None)
         if why:
             persisted = True
@@ -772,7 +804,8 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
                         latched = latch(f"trial evidence not logged ({type(e).__name__})") and latched
             if why:
                 ok = gone and latched
-                dec("g10", "deferred" if ok else "deferred_scope_alive", reason=why, wall_s=g10_s, **tkw)
+                dec("g10", "deferred" if ok else "deferred_scope_alive", reason=why, wall_s=g10_s,
+                    peak_mib=peak_mib(name), cap_mib=g10_cap, **tkw)
                 return "deferred" if ok else "deferred_scope_alive"
             if not latched:                                           # the trial could not be switched off
                 dec("g10", "deferred_scope_alive", reason="the swap trial's failure was not persisted", wall_s=g10_s,
@@ -795,7 +828,8 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
             else:
                 res["g10"].update(status=f"G10 run failed: {rc}", error=err[-300:])
                 discard(evidence)                                     # not held, so never passed on
-            dec("g10", "evidence" if st["held"] else f"failed {rc}", wall_s=g10_s, **tkw)
+            dec("g10", "evidence" if st["held"] else f"failed {rc}", wall_s=g10_s, peak_mib=peak_mib(name),
+                cap_mib=g10_cap, **tkw)
             t_gone = time.monotonic() + SCOPE_GONE_S                  # #137 R1: the stage's scope must be empty
             while alive(name):
                 if time.monotonic() > t_gone:
@@ -863,7 +897,8 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
         rc, err, why, gone = runner(cmd, name, RUN_MAX_S, mem, stopped)   # pressure rechecked just before launch
         seg_s = round(time.monotonic() - t0, 1)
         if why:
-            dec("segments", "deferred" if gone else "deferred_scope_alive", reason=why, wall_s=seg_s)
+            dec("segments", "deferred" if gone else "deferred_scope_alive", reason=why, wall_s=seg_s,
+                peak_mib=peak_mib(name), cap_mib=SEG_CAP_MIB)
             return "deferred" if gone else "deferred_scope_alive"
         t_gone = time.monotonic() + SCOPE_GONE_S                      # #138 Q138-1: this stage's scope is empty too
         while alive(name):
@@ -886,7 +921,8 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
             res["windows"] = [{"window_ts": w, "status": "unvalidated", "reason": "run failed",
                                "g10": res["g10"].get("status")} for w in windows]
             write_once(dest, res)
-            dec("result", "unvalidated", reason="run failed", segments_exit=rc, wall_s=seg_s)
+            dec("result", "unvalidated", reason="run failed", segments_exit=rc, wall_s=seg_s,
+                peak_mib=peak_mib(name), cap_mib=SEG_CAP_MIB)
             return res["status"]
         if kept:                                                     # archived only with a completed result
             target = out_dir / sd.name / f"segments_{sid}_{hour}.g10.json"
@@ -917,8 +953,14 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
             res["segments_file"] = {"file": target.name, "sha256": sha256_file(target)}
     res["status"] = "validated" if all(w["status"] == "validated" for w in res["windows"]) else "partly_unvalidated"
     write_once(dest, res)
-    dec("result", res["status"], wall_s=seg_s, g10=res["g10"].get("status"))
+    dec("result", res["status"], wall_s=seg_s, g10=res["g10"].get("status"),
+        peak_mib=peak_mib(name) if not skip_seg_peak(res) else None, cap_mib=SEG_CAP_MIB)
     return res["status"]
+
+
+def skip_seg_peak(res: dict) -> bool:
+    """True when no segments stage ran for this result (nothing to report as its peak)."""
+    return res.get("segments_exit") is None
 
 
 def want_fresh(p: Optional[Path]) -> bool:

@@ -840,3 +840,34 @@ def test_a_failing_cleanup_cannot_bypass_the_latch_or_the_scope_wait(tmp_path, m
                 mem=TrialMem(), launcher=Launch(), runner=FAST, g10_py=str(tmp_path / "g10_stub.py"),
                 alive=alive, sleep=lambda s: None, watch=watch_for(tmp_path / "w"))
     assert st == "deferred_scope_alive" and (out / U.TRIAL_FAILED).exists()           # latched, then the scope wait
+
+
+# ---------------------------------------------------------------- #179r1 F3a: caps by host memory, recorded peaks
+def test_the_large_caps_apply_only_on_a_large_host(tmp_path):
+    assert U.stage_caps(1900) == U.SMALL_CAPS_MIB == (300, 500)
+    assert U.stage_caps(3900) == U.LARGE_CAPS_MIB == (600, 800)
+    assert U.stage_caps(None) == (300, 500)                                   # MemTotal unreadable: the small caps
+    mi = tmp_path / "meminfo"
+    mi.write_text("MemTotal:        3995000 kB\nMemFree: 1 kB\n")
+    assert U.host_mem_mib(mi) == 3901 and U.host_mem_mib(tmp_path / "absent") is None
+
+
+def test_a_stage_records_its_peak_and_a_missing_reading_stays_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr(U, "CG", tmp_path)
+    sc = tmp_path / "rv4-seg-peak.scope"
+    sc.mkdir()
+    (sc / "memory.peak").write_text(str(321 << 20))
+    cmd = [sys.executable, "-c", "import time; time.sleep(0.3)"]
+    rc, err, why, gone = FAST(cmd, "rv4-seg-peak", 5, Mem(), lambda w: None)
+    assert rc == 0 and U.peak_mib("rv4-seg-peak") == 321
+    rc, err, why, gone = FAST(cmd, "rv4-seg-none", 5, Mem(), lambda w: None)
+    assert rc == 0 and U.peak_mib("rv4-seg-none") is None and U.peak_mib("never-ran") is None
+
+
+def test_the_g10_and_result_decisions_carry_the_peak_and_the_cap(tmp_path):
+    st, r = run(tmp_path / "ok", g10=True)
+    d = decisions(tmp_path / "ok")
+    g10 = [x for x in d if x["stage"] == "g10"]
+    res = [x for x in d if x["stage"] == "result"]
+    assert g10 and res and all("peak_mib" in x and x["cap_mib"] == U.G10_CAP_MIB for x in g10)
+    assert all("peak_mib" in x and x["cap_mib"] == U.SEG_CAP_MIB for x in res)

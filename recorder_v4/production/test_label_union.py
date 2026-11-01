@@ -124,7 +124,7 @@ def test_the_events_are_the_recomputed_outputs_with_both_receipts(lw):
     assert [(e["provenance"], e["event"]["transaction_hash"]) for e in ev] == [("pair", "0xa"), ("pair", "0xb"),
                                                                               ("main_only", "0xc")]
     assert (ev[1]["m"], ev[1]["m_main"], ev[1]["m_backup"]) == (mono(1198), mono(1200), mono(1198))
-    man = R.export(lw.tmp / "exp", [lw.items()["UP"]], lw.roots)
+    man = R.export(lw.tmp / "exp", [lw.items()["UP"]], lw.roots, universe={"start_ts": W, "end_ts": W + 900})
     assert man["read"][0]["records"] == 3 and man["read"][0]["union_record"]["sha256"]
 
 

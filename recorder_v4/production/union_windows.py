@@ -29,6 +29,14 @@ Sessions (#173 r1: no wall time anywhere): main = S only; backup = every listed 
     on S's clock and it holds nothing in the context; if it is not, it is no part of S's boot's union either way;
   - otherwise P reaches the context: attributed to S's boot it must be complete (above) and is included;
     unattributed it is `unknown`.  A session_boot conflict is `invalid`, as are included spans that overlap.
+Dependencies (#179r1): a backup session that no context of the result NEEDED -- only ever `after` the contexts, or
+attributed to another boot -- leaves every digested field: its manifest and attribution bindings, the bound listing and
+the leg records (no excluded_sessions, no set_aside.after).  NEEDED: included, set aside `before` (stop or next anchor),
+unattributed and reaching, manifest invalid or missing, or the next anchor that bounds a NEEDED session.  The bound
+listing stays (possibly empty) and the seals read while listing bind nothing, so every revalidation lists afresh and
+proves each extra session irrelevant from its CURRENT files; session_boot:conflicts and every used anchor stay bound.
+The never-NEEDED sessions of the latest run are written, undigested, to session_<S>/.discovery/<H>.json (the latest
+discovery evidence only).
 Closure (#171 R1, R2): a relevant segment (one with an occurrence in [m0 - DELTA, m1 + DELTA]) needs, before its first
 and after its last occurrence, DELTA of verified absence inside the read context for BOTH sources: inside S's span and
 inside ONE included backup session's span (absence between sessions is unknown).  The context [m0 - DELTA - X,
@@ -352,10 +360,10 @@ class Inputs:
         out = {p.name[len("session_"):] for p in (self.raw / ns).glob("session_*")
                if p.is_dir() and CM.SID_RE.match(p.name[len("session_"):])}
         for f in sorted((self.seals / ns).glob("*.json")):
-            try:
-                doc = self.json(f)
-            except ValueError:
+            e = self.cache.entry(f)                       # discovery only (#179r1): a seal read here binds nothing
+            if e is None or e[2] is not None:
                 continue                                  # a seal that does not parse is invalid where it is needed
+            doc = e[1]
             ss = doc.get("sessions") if isinstance(doc, dict) else None
             for s in (list(ss.values()) if isinstance(ss, dict) else ss) or []:
                 if isinstance(s, dict) and isinstance(s.get("session"), str) and CM.SID_RE.match(s["session"]):
@@ -577,6 +585,8 @@ class Hour:
         self._occ: dict = {}
         self._anchors: Optional[list] = None
         self.reads: dict = {}
+        self.needed: set = set()                         # #179r1: backup sessions some context of the result needs
+        self.seen: dict = {}                              # the others: session -> after / excluded (boot)
         self.tapes: dict = {}                             # (window_ts, leg) -> the matched outputs (leg_tape)
 
     def occurrences(self, c: dict) -> Occurrences:
@@ -616,15 +626,24 @@ class Hour:
             a, _ = self.inp.attributed(f"second/session_{sid}")
             if a is not None and a["boot_id"] != boot:
                 exc.append({"session": sid, "boot_id": a["boot_id"]})
+                self.seen.setdefault(sid, f"excluded (boot {a['boot_id']})")
                 continue
             mf = self.inp.manifest("second", sid)
             if mf["span"] is None:
+                self.needed.add(sid)
                 r["invalid" if mf["state"] == "invalid" else "unknown"].append(mf["reason"])
                 continue
             sa, sb, by = own_span(mf, self.attributed_anchors(boot))
+            if by and by.startswith("anchor of ") and not sa > hi:
+                self.needed.add(by[len("anchor of "):])  # the anchor that bounds this session is its evidence
             if sa > hi or (sb is not None and sb < lo):
                 aside[sid] = "after" if sa > hi else f"before ({by})"
+                if sa > hi:
+                    self.seen.setdefault(sid, "after")
+                else:
+                    self.needed.add(sid)
                 continue
+            self.needed.add(sid)
             if a is None:
                 r["unknown"].append(f"second/session_{sid} may reach the context and is not attributed to a boot")
                 continue
@@ -702,11 +721,9 @@ class Hour:
         for x in X_STEPS_NS:
             lo, hi = m0 - DELTA_NS - x, m1 + DELTA_NS + x
             r["invalid"], r["unknown"], r["not_eligible"] = [], [], []
-            inc, exc, aside = self.backups(lo, hi, boot, r)
+            inc, _exc, aside = self.backups(lo, hi, boot, r)
             r.update({"x_ns": x, "context_ns": [lo, hi], "backup_sessions": [s for s, _ in inc],
-                      "excluded_sessions": exc,
-                      "set_aside": {"after": sum(1 for v in aside.values() if v == "after"),
-                                    "before_stop": sum(1 for v in aside.values() if v == "before (stop)"),
+                      "set_aside": {"before_stop": sum(1 for v in aside.values() if v == "before (stop)"),
                                     "before_next_anchor": {k: v for k, v in aside.items() if "anchor of" in v}}})
             if r["invalid"] or r["unknown"]:
                 break
@@ -818,6 +835,31 @@ class Hour:
         return {"main_session": ev, "windows": wins, "reads": dict(sorted(self.reads.items()))}
 
 
+def prune(h: "Hour", inp: "Inputs") -> dict:
+    """#179r1: every listed backup session that no context of the result NEEDED leaves the bound map (its manifest and
+    attribution keys) and the bound listing, which stays (possibly empty).  Returns the undigested discovery record of
+    the dropped sessions (their classification, manifest sha256 and attribution as read in this run)."""
+    if "listing:second" not in inp.bound:
+        return {"listing": None, "dropped": {}}
+    listed = list(inp.bound["listing:second"])
+    dropped = {}
+    for sid in listed:
+        if sid in h.needed:
+            continue
+        man = inp.raw / "second" / f"session_{sid}" / "session_manifest.json"
+        dropped[sid] = {"class": h.seen.get(sid, "not consulted"), "manifest_sha256": inp.bound.pop(f"file:{man}", None),
+                        "attribution": inp.bound.pop(f"session_boot:second/session_{sid}", None)}
+    inp.bound["listing:second"] = [s for s in listed if s not in dropped]
+    return {"listing": listed, "dropped": dropped}
+
+
+def write_discovery(out: Path, S: str, H: str, disc: dict) -> None:
+    """The latest discovery evidence of (S, H): replaced on every run, never digested (#179r1)."""
+    CM.replace_write(out / f"session_{S}" / ".discovery" / f"{H}.json",
+                     {"session": S, "hour": H, "at_utc": CM.utc(), "note": "latest discovery only; not digested, not "
+                      "historical audit evidence", **disc})
+
+
 def attributed_anchors(inp: "Inputs", boot: str) -> list:
     """Sorted (anchor_mono_ns, session) of the backup sessions attributed to S's boot (on S's clock)."""
     out = []
@@ -915,8 +957,10 @@ def produce(result: Path, out: Path, inp: Inputs, reader: Reader) -> tuple[str, 
     tool = CM.sha256_file(Path(__file__))[1]
     h = Hour(inp, reader, result)
     body = h.produce()
+    disc = prune(h, inp)
     doc = {"tool": "union_windows.py", "tool_sha256": tool,
-           "design": "DESIGN_RESEARCH_READY.md H1 r0-r5, #171, #172, #173 r1", "session": h.S, "hour": h.H,
+           "design": "DESIGN_RESEARCH_READY.md H1 r0-r5, #171, #172, #173 r1; DESIGN_READINESS.md F1 (#179r1)",
+           "session": h.S, "hour": h.H,
            "segments_result": result.name, "delta_ns": DELTA_NS, "matching": MATCHING, "x_steps_ns": list(X_STEPS_NS),
            "segment_max_ns": SEG_MAX_NS, "made_utc": CM.utc(), **body,
            "note": "the observed-notification multiset under the canonical matching; not uniquely identified trades"}
@@ -924,6 +968,7 @@ def produce(result: Path, out: Path, inp: Inputs, reader: Reader) -> tuple[str, 
     doc["dependency_digest"] = dependency_digest(inp.bound, tool)
     doc["result_digest"] = result_digest(doc)
     what, p = publish(out, h.S, h.H, doc)
+    write_discovery(out, h.S, h.H, disc)
     return what, p, doc
 
 
@@ -937,6 +982,7 @@ def leg_tape(result: Path, inp: Inputs, reader: Reader, window_ts: int, leg: str
     the exact binding to compare with the pinned record before any output."""
     h = Hour(inp, reader, result)
     body = h.produce(only=(window_ts, leg))
+    prune(h, inp)                                         # the producer's shaping (#179r1)
     wins = body["windows"]
     if len(wins) != 1 or len(wins[0]["legs"]) != 1:
         raise ValueError(f"{result.name}: window {window_ts} leg {leg} is not in the segments result")
