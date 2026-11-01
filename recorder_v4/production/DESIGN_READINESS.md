@@ -1,150 +1,241 @@
-# Research readiness: the #177 blockers F1, F3, F4 and B3 (design for QMS #179)
+# Research readiness: the #177 blockers F1, F3, F4 and B3 (design revision 1, for QMS #179r1)
 
-Your #177 rulings: F1 (union republication), F3 (validation throughput, and tool-unassessed vs data-failed) and F4
-(chain-check disclosure) block readiness, and F5 (storage) blocks the start.  F5 since 11-01: Drive 400 GiB (308 free),
-labels gzip (#178, installed), the box 25 GB free (~35 h above the aux guard at the nightly low).  The soak machinery
-(declaration, daily checker, staggered restart, report) is a separate design (#180), not here.  Measurements below are
-read-only, from the box.
+Revision 1 answers #179 (REVISE, R1-R5).  Your #177 rulings: F1, F3 and F4 block readiness; F5 blocks the start.  F5
+is accepted as met (#179).  F2 is non-blocking.  The soak machinery is #180.  Measurements are read-only, from the box.
+**Correction of my #179 framing:** the evidence does not show that the 30 unvalidated windows were caused by memory.
+- What the evidence shows: 527 G10 admission deferrals and 44 G10 kills at its 500 MiB cap (signal 9) in
+  segments/decisions.jsonl, 6 segments kills at its 300 MiB cap on 10-30, and a validation lag that tracks whether
+  the aux ran.
+- Each unvalidated window's cause is its recorded reason, and only that.
 
-## F1 -- union republication: context-relevant dependencies
-**Cause (measured from union_windows.py and its outputs).**
-- A DECIDED result is already settled: revalidate() accepts added backup sessions that irrelevant() proves out of
-  every context, and the runner skips the hour.
-- An UNDECIDED result (any leg `unknown`) is recomputed on its backoff (6 h doubling, at most 7 d).  S1 has 274 such
-  legs, permanently: backup ae2b052e predates session_boot.  Each recompute binds, for every listed backup session,
-  its manifest (file:), its attribution (session_boot:), and every second-namespace seal file read while listing
-  (Inputs._list binds each seal by sha256).  It also counts set_aside.after into the leg record.  So a new aux session
-  (about two a day) or a new day's seal changes both dependency_digest and result_digest.  A new version follows, and
-  the label is rebuilt (on 10-29: 80 label rebuilds against 20 first builds).
+## F1 -- union republication: context-relevant dependencies (R1)
+**Cause.**
+- An UNDECIDED result (a leg `unknown`; S1 has 274 such legs for good) is recomputed on its backoff.
+- Each recompute binds every listed backup session (manifest, attribution) and every second seal read while listing.
+  It also records `excluded_sessions` and `set_aside.after` in its legs.
+- So a new aux session, a new day's seal or a session on another boot changes both digests, and a new version
+  follows.
 **Design.**
-- Hour.backups() records, per listed backup session and over every (leg, X step) context of the result, whether it
-  was ever NEEDED or only `after`/`excluded`:
-  - `after`: its own-clock anchor is beyond the context;
-  - `excluded`: attributed to another boot;
-  - NEEDED: included, set aside as `before` (stop or next anchor), unattributed and reaching (unknown), manifest
-    invalid or missing, or the next anchor that bounds a NEEDED open session's span (own_span's "anchor of X").
-- After Hour.produce(), for every session that was never NEEDED, its keys leave `bound`: session_boot:second/
-  session_<sid> and file:<raw>/second/session_<sid>/session_manifest.json.  It also leaves bound["listing:second"],
-  which becomes the listing minus those sessions.
-- Inputs._list() reads seals for DISCOVERY only and binds nothing.  A seal a NEEDED session's evidence uses is still
-  bound by sealed().
-- The leg record keeps set_aside.before_stop and before_next_anchor.  set_aside.after is removed (it was the only
-  record of `after` sessions and changes with every new one).
+- NEEDED: over every (leg, X step) context, a listed backup session is NEEDED when any of these holds:
+  - it is included;
+  - it is set aside `before` (stop or next anchor);
+  - it is unattributed and reaching (unknown);
+  - its manifest is invalid or missing;
+  - it is the next anchor that bounds a NEEDED open session (own_span's "anchor of X").
+  A session that is only ever `after` (anchor beyond the context) or `excluded` (another boot) is never NEEDED.
+- A never-NEEDED session leaves every digested field:
+  - its bound keys: session_boot:second/session_<sid> and file:<raw>/second/session_<sid>/session_manifest.json;
+  - bound["listing:second"].  It stays present even when the retained list is empty, so every revalidation still
+    lists afresh and proves every extra listed session irrelevant;
+  - the leg records: `excluded_sessions` is removed (it holds only never-NEEDED sessions), and set_aside keeps only
+    before_stop and before_next_anchor.
+- Kept:
+  - session_boot:conflicts (global);
+  - every next-anchor dependency actually used;
+  - every seal that sealed() reads for a NEEDED session.
+  Inputs._list() reads seals for discovery only and binds nothing.
+- One function shapes the result and prunes the bindings.  Both the producer and leg_tape call it, so the reader's
+  recomputation compares like with like.
 - Unchanged:
-  - revalidate(): the bound listing must still be listed, and every extra listed session must be provably irrelevant,
-    re-derived from its CURRENT manifest and attribution at every revalidation (producer, label producer, reader).  A
-    later session that becomes relevant (a changed manifest, a new attribution, a reboot) therefore invalidates the
-    record on its next read, exactly as now.
-  - publication on dependency_digest or result_digest;
-  - the reader's recomputation (leg_tape).
-- Audit trail, not digested: each run replaces union/session_<S>/.discovery/<H>.json with the listing it saw and, per
-  excluded session, its classification, manifest sha256 and attribution.  Q1 asks whether that, plus re-derivation at
-  every read, is the retained exclusion evidence you asked for.
-- One-time cost: the tool sha256 changes, so every result is recomputed once (one version per hour, one label
-  rebuild).  Then none, until relevant evidence changes.
-- Tests (the World fixture):
-  - a later aux session after S's stop, a new day's second seal, or a session on another boot: `unchanged`, no new
-    version;
-  - a later session whose manifest is changed to anchor inside a context: revalidate fails and the record is
-    recomputed;
-  - a crashed NEEDED session bounded by the next session's anchor: that session stays bound;
-  - an undecided hour recomputed on its backoff with only later sessions added: `unchanged`;
-  - every existing test passes.
+  - revalidate(): the bound listing must still be listed, and every extra listed session must be irrelevant by its
+    CURRENT manifest and attribution, re-derived at every revalidation (producer, label producer, reader);
+  - publication on either digest;
+  - the reader's checks.
+- Discovery file: each run replaces union/session_<S>/.discovery/<H>.json with the listing it saw and, per never-NEEDED
+  session, its classification, manifest sha256 and attribution.  It is the LATEST discovery evidence for current
+  exclusion checks, undigested, and not historical audit evidence.
+- One-time cost: the tool sha256 changes, so every result is recomputed once (one version and one label rebuild per
+  hour).
+- Tests (the World fixture).  An undecided result recomputed on its backoff keeps both digests and its version after
+  each of:
+  - a new aux session after S's stop;
+  - a session attributed to another boot;
+  - a new second seal day (discovery only).
+  These invalidate and recompute:
+  - a later session changed to anchor inside a context;
+  - a changed next-anchor session;
+  - a new boot conflict;
+  - a removed NEEDED session.
+  Also: a crashed NEEDED session bounded by the next session's anchor keeps that session bound; an empty retained
+  listing still lists and checks; leg_tape and the producer give equal leg records; all existing tests pass.
 
-## F3 -- validation throughput and the tool/data distinction
-**Cause (measured, 10-22..11-01: segments_hourly.log and segments/decisions.jsonl).**
-- Median validation lag per day was 1.5-4.3 h on the four days the aux was down, and 13-18 h (max 19.7 h, the
-  last-chance is 20 h) on the five days it ran.
-- 537 G10 admission deferrals in decisions.jsonl (its whole history).  Typical: need 986-1192 MiB against 819-932 MiB available.  need = the stage cap
-  (500) + the recorders' headroom + the running capped scopes' unused headroom (177-385: labels, union, chain check)
-  + the 300 MiB host reserve.
-- 6 segments OOM kills at the 300 MiB cap on 10-30.
-- 30 windows unvalidated over the run.  The cause is memory on a 2 GiB t3.small with both recorders running.
-**(a) Capacity.**
-- Option A, recommended: t3.small -> t3.medium (4 GiB, same vCPUs; about +$17/month, the operator's decision).
-  - It is one stop/start, which restarts both recorders.  It is done as the planned staggered restart below and also
-    closes S2.
-  - Expected: MemAvailable ~3 GiB, so G10 admission passes with every other scope running.
-  - Afterwards, an F2 option: raise the main recorder's MemoryMax (a separate reviewed change).
-- Option B, software only: one shared heavy-job queue (labels, union, chain check, summary, stage 3, segments/G10) so
-  that G10 admission never counts other scopes' headroom.  Measured available with nothing else running is
-  ~930-1000 MiB against a need of ~807, so it is marginal and not robust.  Rejected unless A is refused.
-- Either way, the soak's daily checker (#180) records, per day: validation lag (median, max), deferrals, OOM kills,
-  unvalidated hours, label lag against the 22 h deadline, and the union backlog after a session closes.
-  - S3 gains the criteria: every hour validated within 20 h, no pipeline OOM kill, and labels for every hour by its
-    deadline + 6 h.
-  - Unvalidated items are reported, never recovered silently.
-**(b) A machine-readable reason category on every non-eligible item** (rv4_research.select, export, rv4_summary; the
-labels are unchanged).
-- `reason_category` is one of:
-  - `integrity`: any input or the label invalid;
-  - `assessed_failed`: at least one reason is a predicate evaluated on the data that failed;
-  - `not_assessed`: every reason is a tool failure, backlog or pending input.
-- assessed_failed reasons:
-  - admitted=failed (no admitted segment: quarantined epoch);
-  - epochs=failed (unknown_ns > 0);
-  - chain_check_main/_union failed (MISSING: certain misses);
-  - coverage_dev or coverage_second failed (session not ok);
-  - seal failed (the session seal is not complete);
-  - union leg not_eligible (residue, a segment over 600 s);
-  - segments_result failed with status validated and every unqualified reason "G10 coverage below the floors ...";
-  - segments_gate failed with a blocking reason (clock step or reversal, overlapping epochs, missing chunks);
-  - bin_windows failed (gap, no_predecessor, no_successor);
-  - segments unvalidated "inventory incomplete" or "context hour missing" (capture or box data, not the tool).
-- not_assessed reasons:
-  - segments unvalidated "not validated within 20 h ...", "run failed", "not reported by segments", "not inside the
-    view";
-  - unqualified "no G10 evidence", "G10 deferred: memory", "G10 run failed ...";
-  - union_record missing ("no union record yet");
-  - seal_second or seal missing (the Drive copy is not listed yet);
-  - chain_check missing (sampled, no result before the day label);
-  - bin_windows missing because the segments gate is unvalidated.
-- A reason outside this table is `unclassified`, and the export records it.  A test replays every reason string
-  observed in production labels 10-16..11-01 and requires a category for each.
-- Exports list the category per excluded item.  Daily summaries count items by (state, reason_category) and
-  exposure by category.
+## F3 -- capacity and the tool/data distinction (R2, R3, R4)
+**(a) Capacity: option A, the host resize (the operator's decision; nothing is bought by this design).**
+- t3.small -> t3.medium (2 -> 4 GiB, the same 2 vCPUs, about +$17/month).
+- In the same reviewed change, the per-process caps are raised for the measured kills: SEG_CAP_MIB 300 -> 600 and
+  G10_CAP_MIB 500 -> 800.
+  - Admission accounting is unchanged: need = stage cap + recorder and aux headroom + the running scopes' headroom +
+    the 300 MiB host reserve.  With ~3 GiB available that is ~1.4-1.7 GiB.
+  - The recorder and restore guards are unchanged.
+- Instrumentation: segments_unit.py already polls every 2 s while a stage runs.  It also reads the stage scope's
+  memory.peak and records the maximum (peak_mib) in decisions.jsonl.  The caps are then checked against the measured
+  peaks; no cap is certified from estimates.
+- Without option A: no cap remedy is available on 2 GiB, the capacity proof cannot pass, and F3 stays open.
+- The resize is a SEPARATE PLANNED HOST OUTAGE before the soak (R3), not the S4 staggered restart.  Procedure
+  (resize_outage.sh plus the operator's console step):
+  1. Outside 00:00-03:00, after the nightly sync, with no heavy job running.
+  2. Stop the aux, then the main.  Each final manifest must give positive evidence:
+     - state closed;
+     - received == written for every stream;
+     - dropped, unwritten and pending empty;
+     - rejected_after_close empty.
+     The evidence is recorded, and S2 is closed safely this way.
+  3. The operator stops the instance (stop, never terminate), changes the type and starts it.  The EBS root volume
+     and every file persist.  If there is no Elastic IP, the public address changes and the ssh alias is updated.
+  4. After boot the units start on a NEW boot: a new monotonic clock domain.  Before anything else: session_boot
+     attributes both new sessions to the new boot, both units are active, and the first coverage hour of each is
+     `ok`.
+  5. The common capture gap is recorded: the last envelope of the earlier-stopping old session to the first envelope
+     of the later-starting new one, in UTC (chrony-disciplined; the domains differ).  So are every affected hour and
+     window.
+  6. No cross-boot assumption: the union already excludes other-boot sessions; S2 and the old aux sessions are
+     closed on the old boot.
+- Capacity acceptance (the S3 criteria added; measured in the soak, #180).  Clock origins: H's end is H + 1 h UTC, the
+  same clock as segments_unit's last chance; a window's end is W + 900 s UTC.
+  - Assessed hour: an hour H is ASSESSED only when all of these hold:
+    - its segments result exists by H end + 20 h;
+    - every window is `validated`;
+    - its g10.status is "evidence used" (G10 enabled, it ran, its evidence is bound);
+    - G10_OFF is absent.
+    "G10 deferred: memory", "G10 run failed: n", "no G10 evidence", "evidence produced, not used", G10_OFF and any
+    unvalidated window are NOT assessed.
+  - Pass rule: every soak hour assessed; zero OOM kills of pipeline scopes, counted per scope and stage; recorded
+    peak_mib below each cap.
+  - Also by their deadlines:
+    - a label for every hour by H end + 22 h + 6 h;
+    - a chain-check result for every sampled window by window end + 20 h (pm_chain_check's own expiry);
+    - union results for every hour of a closed session within 24 h of its close.
+  - Representative peak: the soak itself, plus the backlog after the resize, which includes S2's union (~300 hours)
+    and the one-time F1 recompute.
+  - Tool-unassessed exposure is reported.  A timely `validated` result without G10 evidence never counts as assessed.
 
-## F4 -- chain-check disclosure bound to every trade-tape export (rv4_research.export)
-Every trades_tape_main or trades_tape_union export manifest gets a `chain_check` section:
-- sampling: one window per hour, fixed by pm_chain_check.py.  Of the hour's four windows it is the one with the
-  lowest sha256(str(window_ts)): deterministic, independent of the data.  The receive interval is
-  [W - 120 s, W + 2700 s] with core blocks [wts+10, wts+890).
-- coverage labels: the pm_chain_coverage_<D>.json of every day the export's windows touch, with file and sha256 (the
-  _v2 file when it exists).  A missing day label makes the export nonconforming ("chain coverage pending"), so there
-  is no conforming trade-tape export without its report.
-- totals over the export's interval, per source (main, backup, union), from those labels:
-  - expected windows, sampled, conclusive (MISSING + NO_CERTAIN_MISS), inconclusive, and unchecked (not sampled,
-    before start, no result);
-  - core groups and certain misses over the conclusive windows, and their ratio;
-  - the backup's own denominator kept separate.
-- per exported window: its sampled status and outcome (or `not_checked`).
-- statement: "certain-miss counts are lower bounds within sampled conclusive windows; no rate is stated for unsampled
-  windows, the day or the market.  Selection: a sampled window with a certain miss is excluded from the trade tapes,
-  while unsampled windows stay eligible as not_checked; a checked-only study must select that stratum explicitly and
-  still cannot claim complete trades."
-- The current-run figures (main 371/162,256 = 0.229%, union 236/162,256, 87/168 conclusive windows MISSING, 17/185
-  inconclusive) are reproduced from the day labels by a test on a copy.
+**(b) The reason classifier (R4): total, over structured reasons; labels unchanged.**
+- Each reason of a non-eligible item (from select/evaluate: input kind, state and detail; or select's label,
+  freshness or capture records) gets a class.  The item's category is the highest class present, in this order:
+  1. `integrity`: any of
+     - an input or the union leg `invalid`;
+     - a label `invalid`;
+     - "absent from the label";
+     - "the window is neither covered nor not_captured";
+     - a statement that does not match its state;
+     - "leg absent from a passed result".
+  2. `freshness`: the evidence changed since the label (`stale`).
+  3. `request`: a historical read without a valid pin.
+  4. `label_absent`: no label for the hour.
+  5. `predicate_failed` (a predicate evaluated on the data failed; not a claim of proven capture loss): any of
+     - admitted=failed;
+     - epochs=failed;
+     - chain_check_main or _union failed: MISSING, or INCONCLUSIVE with verified certain misses (format 4 fails both);
+     - coverage_dev or _second failed (status not ok, or "the session has no capture in that hour");
+     - seal failed (the session seal not complete);
+     - union leg not_eligible (residue, a segment over 600 s);
+     - a segments_result `validated` whose unqualified reasons include "G10 coverage below the floors ...";
+     - segments_gate failed with a blocking reason (clock step or reversal, overlapping epochs);
+     - bin_windows failed (gap, no_predecessor, no_successor).
+  6. `unclassified`: a reason this table does not know, or a non-eligible item with an EMPTY reason list.  An empty
+     list never means `not_assessed`.
+  7. `evidence_incomplete` (local evidence absent: proves local absence only, not capture loss): segments unvalidated
+     "context hour missing ..." or "inventory incomplete" (any non-OK segments status).
+  8. `not_assessed` (tool failure, backlog or pending input): any of
+     - segments unvalidated "not validated within 20 h ...", "run failed", "not reported by segments", "not inside
+       the view", "memory not admitted before the chunks age out";
+     - unqualified "no G10 evidence", "G10 deferred: memory", "G10 run failed: n", "evidence produced, not used";
+     - union_record missing;
+     - seal or seal_second missing (the Drive copy not listed yet);
+     - chain_check missing (sampled, no result before the day label);
+     - bin_windows missing because the segments gate is not passed.
+  `not_captured` items (no session captured the window, with no other reason) are their own category, `no_capture`.
+- Mixed reasons: a segments result with both "G10 coverage below the floors" and "no G10 evidence" is
+  predicate_failed.  The per-reason classes are kept, so the tool part stays visible.
+- Every item keeps its original reasons, their per-reason classes (`reason_classes`) and `category`.  This includes
+  exports and overridden (nonconforming) exports.
+- Summaries:
+  - observed_items gain "c";
+  - each use counts items by (state, category) and by reason class;
+  - new summaries carry "classification_version": 1;
+  - summaries are write-once per day.  Days already summarized keep their old files, which are identifiable by the
+    missing field, and none is rewritten or re-labelled.
+- Exposure units: summary counts are ITEMS (session x window x leg), never unique elapsed time.  Elapsed book-leg time
+  (valid, quarantined, excluded, unknown) is reported separately, from the segments results, per (session, window,
+  leg), over mapped elapsed ns.
+- Tests: a replay of every reason string in the production labels 10-16..11-01, each with a class, plus synthetic
+  cases:
+  - stale, absent label, unpinned, not_captured;
+  - empty reasons, an unknown reason;
+  - mixed floor and tool;
+  - admission age-out;
+  - INCONCLUSIVE with verified misses;
+  - the old-summary distinction.
 
-## B3 -- claim scope per use (your #176 note)
-CLAIM_SCOPE becomes per use.  Binance exports say "only messages Binance sent and our connection received"; the
-Polymarket uses keep theirs.
+## F4 -- chain-check disclosure bound to every trade-tape export (R5)
+**The universe.**
+- `export(..., universe={"start_ts", "end_ts"})` is REQUIRED for trades_tape_main and trades_tape_union.
+- The universe's windows are enumerated independently (windows_between).  Every item must lie in it.
+- The totals come from the universe, before any eligibility filtering.  A filtered item list changes nothing in
+  them.
+**Evidence, validated.**
+- For each day D the universe touches, the preferred coverage label is pm_chain_coverage_<D>_v2.json if present,
+  else _<D>.json.  It must have:
+  - tool pm_chain_coverage.py and day D;
+  - 96 unique rows that cover D exactly;
+  - typed fields;
+  - checked rows with per-source outcomes in {MISSING, NO_CERTAIN_MISS, INCONCLUSIVE} and non-negative integer
+    counts.
+- A v2 must name its base file and sha256, and the base must exist and match.
+- Each checked row of a universe window must agree with its report pm_chain_<W>.json (tool, window, per-source
+  outcome and counts).
+- Where a label's chain_check input names a report, that report's sha256 must equal the one read.
+- Just before the manifest is written, every bound file is re-read.  A changed sha256, or a newly appeared _v2, makes
+  the export nonconforming ("chain evidence changed during the export").  There is no fallback to an older version.
+- Outcomes:
+  - a missing day label: nonconforming ("chain coverage pending", .nonconforming file names);
+  - invalid or contradictory evidence: never conforming.
+**Totals, per source (main, backup, union), each universe window once.**
+- Window counts: expected, sampled, checked, conclusive (MISSING + NO_CERTAIN_MISS), and inconclusive.
+- INCONCLUSIVE with verified certain misses: counted separately, with its groups.  Those windows are excluded from the
+  tapes, and that is stated.
+- Unchecked windows, by reason.
+- core_groups and missing_certain_groups over the conclusive windows, and their ratio (null when the denominator is
+  0).
+- The backup's denominator is kept separate.
+**Per exported item:** sampled or not, the per-source outcome, and the label's statement.
+**Statements.**
+- Sampling: one window per hour, the lowest sha256(str(window_ts)) of the hour's four (pm_chain_check.py:560); fixed
+  and data-independent.
+- Receive interval [W - 120 s, W + 2700 s]; core blocks [wts+10, wts+890).
+- Scope: main = the dev namespace (every session); union = dev + second (every session).  This is not a statement
+  about the selected session's or leg's tape.
+- Lower bounds within conclusive sampled windows only, and the selection effect.
+**Tests:**
+- partial-day and multi-day universes;
+- an entirely excluded day;
+- filtered items;
+- duplicate session and leg items;
+- zero denominators;
+- an absent or corrupt v2;
+- a changed or newly preferred report;
+- INCONCLUSIVE with verified misses;
+- unchanged pre-selection totals under filtering;
+- the current-run figures reproduced from copies of the day labels.
 
-## F2 -- the main recorder's memory (not blocking; your #177 ruling)
-- Trigger: plan a staggered restart when the main's non-reclaimable headroom (aux_mem_watch's figure, 62 MiB on 11-01,
-  about -5 MiB/day) falls below 40 MiB, or before the soak starts, whichever is first.
-- The soak's day-4 restart (S4) resets it again.
+## B3 -- claim scope per use (approved at #179)
+CLAIM_SCOPE becomes per use.  Binance exports say "only messages Binance sent and our connection received".
+
+## F2 -- the main recorder's memory (non-blocking)
+- Trigger: a planned restart when the main's non-reclaimable headroom falls below 40 MiB (62 MiB on 11-01, about
+  -5 MiB/day).
+- The resize outage resets it, and so does the soak's S4.
 
 ## Order
-1. F1, F3b and F4/B3 code, with tests and an installer of the install_disk178 pattern.  Code review, then install.
-2. Option A (if approved by the operator) as the planned staggered restart.  It closes S2.  Watch the one-time union
-   and label recompute and the S2 union backlog clear, which is the F1 and F3 capacity proof.
-3. #180, the soak machinery, then the prospective soak.
+1. Build the F1, F3b, F4/B3 code and the F3a cap and peak instrumentation, with tests and an installer (the
+   install_disk178 pattern).  Code review, then install.
+2. If the operator approves A: the resize outage (closes S2).  Then measure the backlog: the F1 recompute, S2's
+   union and peak_mib.
+3. #180, then the declared soak.
 
-## Questions for Astra (#179)
-- Q1 F1: is excluding never-NEEDED sessions from bound and from the result (re-derived at every read, audit file
-  undigested) sound?  Does anything admit stale evidence or miss a newly relevant session?
-- Q2 F3a: is the capacity option A, measured as above, an admissible remedy, and are the added S3 criteria enough to
-  demonstrate it?
-- Q3 F3b: is the category table right?  Is any reason misfiled?
-- Q4 F4 and B3: are the disclosure contents and the nonconforming rule right?
-- Q5: anything that could lose or mislabel data, or endanger the recorders or the restore?
+## Questions for Astra (#179r1)
+- Q1 Do R1-R5 stand answered?
+- Q2 Are the caps (600 / 800 MiB with A, checked against the recorded peaks) and the assessed-hour rule an admissible
+  capacity remedy and proof?
+- Q3 Is the resize procedure safe?
+- Q4 Anything that could lose or mislabel data, or endanger the recorders or the restore?
