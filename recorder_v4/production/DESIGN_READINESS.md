@@ -267,3 +267,29 @@ Non-blocking, adopted:
 - peak_mib is planned instrumentation.  A missing reading is never a peak below the cap.  Signal 9 alone is not an
   OOM cause.
 - R5's tests also cover an unchecked day row against a checked report, and evidence that appears late.
+
+**#179r2 (code review, commit b8d87c7): REVISE** (Astra, header-verified).  The installer, F1, B3 and the conditional
+F3a caps passed.  Three F4 blockers, all answered in #179r3 (rv4_research.py):
+- 179r2-R1, typed evidence.  A day label is validated against the schema pm_chain_coverage.py and pm_chain_check.py
+  write:
+  - 96 dict rows with integer window_ts covering the day;
+  - boolean sampled, equal to the sampling rule, and boolean checked;
+  - an unchecked row has a non-empty reason;
+  - a checked row has exactly main, backup and union.  MISSING and NO_CERTAIN_MISS carry both counts (MISSING with
+    certain misses, NO_CERTAIN_MISS without).  INCONCLUSIVE carries both counts or neither, since its early outcomes
+    (inputs_expired, no_tokens) have none.  Counts are integers with 0 <= certain misses <= core groups.
+  An invalid label contributes NO rows: its windows are counted only as unchecked "day label invalid", and no missing
+  count is ever read as zero.  Malformed rows never raise.
+- 179r2-R2, binding.  A v2 binds its base (file and sha256) in the disclosure, and the final recheck re-reads it.
+  The report an item's selection used is bound too, with an absent one bound as None.  Every evidence file is hashed
+  and parsed from one read.
+- 179r2-R3, the export's use.  It is `use`, else that of every item.  A mixed list (in either order), a use outside
+  USES, an item without a use, or an empty list without `use` is refused before anything is written.  A trade-tape
+  export needs a finite universe with start < end even when no item remains; its disclosure is then the pre-selection
+  one, with the same conformity rules.
+Non-blocking notes, also adopted:
+- A nested segments reason keeps the class of each sub-reason (`reason_classes`), so a tool part beside a floor
+  failure stays visible.  The category is unchanged (the smallest class).
+- `read` entries keep their original reasons, including in overridden exports.
+Real data (read-only, 11-01): the 18 production day labels 10-14..10-31 (two of them v2) validate with no problem; 24
+sampled windows a day; counts are absent only on the 99 inputs_expired INCONCLUSIVE windows.

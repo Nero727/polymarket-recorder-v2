@@ -1,7 +1,8 @@
 #!/bin/bash
-# Research readiness (QMS #179r1; DESIGN_READINESS.md F1, F3, F4, B3): replaces union_windows.py (F1), rv4_research.py
-# (F3b classifier, F4 chain disclosure, B3), rv4_summary.py (F3b categories) and segments_unit.py (F3a: caps by host
-# memory, stage peaks recorded) in /home/ubuntu/rv4_quality.  No recorder, service or schedule change.
+# Research readiness (QMS #179r1, revised at #179r3; DESIGN_READINESS.md F1, F3, F4, B3): replaces union_windows.py
+# (F1), rv4_research.py (F3b classifier, F4 chain disclosure, B3), rv4_summary.py (F3b categories) and
+# segments_unit.py (F3a: caps by host memory, stage peaks recorded) in /home/ubuntu/rv4_quality.  No recorder, service
+# or schedule change.
 # Locks: THIS process opens and holds, from before the first change until it exits (the #178r1 pattern):
 #   fd 8 = $Q/.eligibility.lock (the label runner and the summary, which import the reader),
 #   fd 7 = $Q/.heavy.lock (segments_unit.py and the union producer's process),
@@ -26,7 +27,7 @@ old() { case $1 in
   esac; }
 new() { case $1 in
   union_windows.py) echo a2407f205de2392dce4787abc662790a552a245b4db0c111bc3556f43fa81d86;;
-  rv4_research.py) echo 6d04decc4a85421dc284333bb464d71d1ddd9dcdba7482b015cf211a6c0db180;;
+  rv4_research.py) echo 8165316387a2837b2f857e89bf53f8e5f38f086a6e1d02cf6f957c82b0b9388d;;
   rv4_summary.py) echo be31dd8914d685fd0f0344e076585f732de403886c72d811ccd97df00bc7fc06;;
   segments_unit.py) echo 835aaaecc04b770ba2fe3c0aef179a954d59cfc91d19998533556df86474a339;;
   esac; }
@@ -87,6 +88,7 @@ if [ "${1:-}" = --locked ]; then
   done
   ( cd /tmp && python3 -I -c "import sys; sys.path.insert(0, sys.argv[1]); import union_windows as U, rv4_research as R, rv4_summary, segments_unit as G
 assert callable(U.prune) and callable(R.classify_reason) and callable(R.chain_disclosure) and R.CLASSIFICATION_VERSION == 1
+assert callable(R.chain_row_problem) and callable(R.reason_classes) and 'use' in R.export.__code__.co_varnames
 assert 'binance_trades' in R.CLAIM_SCOPES and G.stage_caps(1900) == (300, 500)" $Q ) || die "the new files do not import"
   date -u +%FT%TZ > $L/done
   exit 0

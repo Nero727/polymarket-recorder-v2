@@ -57,8 +57,9 @@ events(), binance_trades: every BTCUSDT trade event of S's spot chunks bound in 
 For every use: every pm chunk read is a chunk of the view, verified against the label's bound gz_sha256 before it is
 read; a mismatch, a missing chunk, a view without pm chunks, or (book_m) an anchoring snapshot that is not a book of the
 asset raises IntegrityError.  A non-eligible item raises NotEligible unless override=Override(reason) is given.
-export(dest_dir, items, roots, override=None) writes events.jsonl.gz and manifest.json (E4).  An export with an
-override is `status: nonconforming`, and its file names end in .nonconforming.
+export(dest_dir, items, roots, override=None, universe=None, use=None) writes events.jsonl.gz and manifest.json
+(E4); its use is `use` or that of every item, and a trade-tape export needs its universe (#179r1 F4, #179r2 R3).  An
+export with an override is `status: nonconforming`, and its file names end in .nonconforming.
 trades_tape_union (label format 4; H1, #174 L5 with R1-R2): roots also union (the producer's output), health, ntp,
 seals2, and for the recomputation union_raw (the raw base: dev and second), union_mindex and union_seals (the seal
 base).  select(): the inputs segments_gate, coverage_dev, seal, union_record, seal_second (every day W touches) and
@@ -204,12 +205,27 @@ def classify_reason(r) -> str:
     return "predicate_failed" if kind in PREDICATE_INPUTS else "unclassified"
 
 
+def reason_classes(r) -> list:
+    """Every class one reason carries (DESIGN_READINESS.md F3b "mixed reasons", #179r2 note): a failed segments result
+    or gate classed by its sub-reasons keeps the class of each, in CLASS_ORDER, so a tool part beside a floor failure
+    stays visible; any other reason has its one class.  The smallest is always classify_reason(r)."""
+    if isinstance(r, dict) and "freshness" not in r and "label" not in r and r.get("state") == "failed" \
+            and r.get("input") in ("segments_result", "segments_gate"):
+        d = r.get("detail") if isinstance(r.get("detail"), dict) else {}
+        subs = d.get("blocking_reasons") if r["input"] == "segments_gate" else d.get("unqualified_reasons")
+        if d.get("status") != "unvalidated" and d.get("reason") != "not mapped to the monotonic clock" \
+                and isinstance(subs, list) and subs:
+            return sorted({_sub_class(x) for x in subs}, key=CLASS_ORDER.index)
+    return [classify_reason(r)]
+
+
 def categorize(state: str, reasons) -> tuple:
-    """(category or None, the per-reason classes).  An eligible item has none; a non-eligible item with no reason is
-    `unclassified` (an empty list never means not_assessed); a window no session captured is `no_capture`."""
+    """(category or None, the classes of the reasons: each reason's reason_classes, in order).  An eligible item has
+    none; a non-eligible item with no reason is `unclassified` (an empty list never means not_assessed); a window no
+    session captured is `no_capture`."""
     if state == "eligible":
         return None, []
-    classes = [classify_reason(r) for r in (reasons or [])]
+    classes = [c for r in (reasons or []) for c in reason_classes(r)]
     if state == "not_captured":
         return ("freshness" if "freshness" in classes else "no_capture"), classes
     if not classes:
@@ -876,56 +892,120 @@ CHAIN_STATEMENT = ("certain-miss counts are lower bounds within the conclusive s
                    "explicitly and still cannot claim complete trades")
 
 
-def _sha_or_none(p: Path) -> Optional[str]:
-    return sha256(p) if p.is_file() else None
+def chain_sampled(w: int) -> bool:
+    """The chain check's sample (CHAIN_SAMPLING; eligibility.sampled): the window of its hour with the smallest
+    sha256(str(window_ts))."""
+    h0 = w - w % 3600
+    return w == min((h0 + 900 * k for k in range(4)), key=lambda x: hashlib.sha256(str(x).encode()).hexdigest())
+
+
+def _int(x) -> bool:
+    return isinstance(x, int) and not isinstance(x, bool)
+
+
+def _same(a, b) -> bool:
+    return type(a) is type(b) and a == b
+
+
+def _snapshot(p: Path) -> tuple:
+    """(bytes, sha256) of ONE read of p, or (None, None) when it cannot be read: an evidence file is hashed and parsed
+    from the same bytes (#179r2 R2)."""
+    try:
+        b = p.read_bytes()
+    except OSError:
+        return None, None
+    return b, hashlib.sha256(b).hexdigest()
+
+
+def chain_source_problem(o) -> Optional[str]:
+    """Why one source of a checked row breaks the schema pm_chain_check.py writes (#179r2 R1), else None.  The outcome
+    is one of CHAIN_OUTCOMES.  MISSING and NO_CERTAIN_MISS carry both counts, MISSING with certain misses and
+    NO_CERTAIN_MISS without; INCONCLUSIVE carries both or neither (its early outcomes, such as no_tokens or
+    inputs_expired, have none).  Counts are integers with 0 <= certain misses <= core groups.  A missing count is
+    never read as zero."""
+    if not isinstance(o, dict) or o.get("outcome") not in CHAIN_OUTCOMES:
+        return "no valid outcome"
+    n = sum(k in o for k in ("core_groups", "missing_certain_groups"))
+    if n == 1 or (n == 0 and o["outcome"] != "INCONCLUSIVE"):
+        return f"{o['outcome']} without both counts"
+    if n == 2:
+        c, m = o["core_groups"], o["missing_certain_groups"]
+        if not (_int(c) and _int(m) and 0 <= m <= c):
+            return "counts that are not integers with 0 <= certain misses <= core groups"
+        if o["outcome"] == "MISSING" and m == 0 or o["outcome"] == "NO_CERTAIN_MISS" and m > 0:
+            return f"{o['outcome']} with {m} certain-miss groups"
+    return None
+
+
+def chain_row_problem(r: dict) -> Optional[str]:
+    """Why a day label's row (a dict with an integer window_ts) breaks the schema pm_chain_coverage.py writes (#179r2
+    R1), else None: boolean `sampled`, equal to the sampling rule, and boolean `checked`; a checked row has exactly
+    the sources main, backup and union, each valid; an unchecked row has its reason, a non-empty string."""
+    if not isinstance(r.get("sampled"), bool) or not isinstance(r.get("checked"), bool):
+        return "sampled or checked is not a boolean"
+    if r["sampled"] != chain_sampled(r["window_ts"]):
+        return "its sampled flag contradicts the sampling rule"
+    if not r["checked"]:
+        return None if isinstance(r.get("reason"), str) and r["reason"] else "unchecked without a reason"
+    src = r.get("sources")
+    if not isinstance(src, dict) or set(src) != set(CHAIN_SOURCES):
+        return "checked without exactly the sources main, backup and union"
+    for s in CHAIN_SOURCES:
+        why = chain_source_problem(src[s])
+        if why:
+            return f"{s}: {why}"
+    return None
 
 
 def chain_day(chain: Path, day: str) -> dict:
-    """The preferred chain coverage label of a day, validated (#179r1 R5): {file, sha256, version, rows, problems};
-    rows maps window_ts -> row.  A missing label is `pending`; an invalid one gives problems, never a fallback."""
+    """The preferred chain coverage label of a day, validated (#179r1 R5, #179r2 R1-R2): {file, sha256, version, base,
+    rows, problems, pending}; rows maps window_ts -> row.  A missing label is `pending`.  An invalid label gives
+    problems and NO rows: nothing from it is counted, and there is no fallback.  A v2 binds its base (`base`: file and
+    sha256) for the final recheck.  The label is hashed and parsed from one read."""
     base, v2 = chain / f"pm_chain_coverage_{day}.json", chain / f"pm_chain_coverage_{day}_v2.json"
-    out = {"day": day, "file": None, "sha256": None, "version": None, "rows": {}, "problems": [], "pending": False}
+    out = {"day": day, "file": None, "sha256": None, "version": None, "base": None, "rows": {}, "problems": [],
+           "pending": False}
     use = v2 if v2.exists() else base
     if not use.exists():
         out["pending"] = True
         return out
-    out.update(file=use.name, sha256=sha256(use), version=2 if use == v2 else 1)
+    data, h = _snapshot(use)
+    out.update(file=use.name, sha256=h, version=2 if use == v2 else 1)
     try:
-        doc = json.loads(use.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
+        doc = json.loads(data)
+    except (TypeError, ValueError) as e:
         out["problems"].append(f"{use.name}: unreadable ({type(e).__name__})")
         return out
     if not isinstance(doc, dict) or doc.get("tool") != "pm_chain_coverage.py" or doc.get("day") != day:
         out["problems"].append(f"{use.name}: not the chain coverage label of {day}")
         return out
     if use == v2:
+        bh = _snapshot(base)[1]
+        out["base"] = {"file": base.name, "sha256": bh}
         sup = doc.get("supersedes")
-        if not base.exists() or not isinstance(sup, dict) or sup.get("file") != base.name \
-                or sup.get("sha256") != sha256(base):
+        if bh is None or not isinstance(sup, dict) or sup.get("file") != base.name or sup.get("sha256") != bh:
             out["problems"].append(f"{use.name}: does not name the existing base label and its sha256")
     t0 = calendar.timegm(time.strptime(day, "%Y%m%d"))
-    want = [t0 + 900 * k for k in range(96)]
     rows = doc.get("windows")
-    if not isinstance(rows, list) or len(rows) != 96 or sorted(r.get("window_ts") for r in rows
-                                                               if isinstance(r, dict)) != want:
+    if not isinstance(rows, list) or len(rows) != 96 or not all(isinstance(r, dict) and _int(r.get("window_ts"))
+                                                                for r in rows) \
+            or sorted(r["window_ts"] for r in rows) != [t0 + 900 * k for k in range(96)]:
         out["problems"].append(f"{use.name}: its rows are not the 96 windows of {day}")
         return out
-    for r in rows:
-        if r.get("checked") is True:
-            src = r.get("sources")
-            if not isinstance(src, dict) or any(
-                    not isinstance(src.get(s), dict) or src[s].get("outcome") not in CHAIN_OUTCOMES
-                    or not all(isinstance(src[s].get(k), int) and not isinstance(src[s].get(k), bool)
-                               and src[s][k] >= 0 for k in ("core_groups", "missing_certain_groups")
-                               if k in src[s]) for s in CHAIN_SOURCES):
-                out["problems"].append(f"{use.name}: window {r.get('window_ts')} has a malformed checked row")
-        out["rows"][r["window_ts"]] = r
+    bad = [f"{use.name}: window {r['window_ts']}: {why}" for r in rows for why in [chain_row_problem(r)] if why]
+    if bad:
+        out["problems"] += bad
+        return out
+    if not out["problems"]:
+        out["rows"] = {r["window_ts"]: r for r in rows}
     return out
 
 
 def chain_disclosure(roots: dict, universe: dict, items: list) -> dict:
-    """F4 (#179r1 R5): the chain-check disclosure of a trade-tape export over its PRE-SELECTION universe of windows,
-    from the validated day labels and the reports they summarize; problems make the export nonconforming."""
+    """F4 (#179r1 R5, #179r2 R1-R3): the chain-check disclosure of a trade-tape export over its PRE-SELECTION universe
+    of windows, whatever items remain (none included), from the validated day labels and the reports they summarize;
+    problems make the export nonconforming.  `files` binds every evidence file read (day labels, a v2's base, reports,
+    an item's absent report as None) to the sha256 of the bytes parsed, for chain_recheck."""
     chain = Path(roots["chain"])
     wins = windows_between(universe["start_ts"], universe["end_ts"])
     days = sorted({time.strftime("%Y%m%d", time.gmtime(w)) for w in wins})
@@ -933,6 +1013,7 @@ def chain_disclosure(roots: dict, universe: dict, items: list) -> dict:
     problems = [x for d in days for x in dl[d]["problems"]]
     pending = [d for d in days if dl[d]["pending"]]
     files = {f"chain:{dl[d]['file']}": dl[d]["sha256"] for d in days if dl[d]["file"]}
+    files.update({f"chain:{dl[d]['base']['file']}": dl[d]["base"]["sha256"] for d in days if dl[d]["base"]})
     totals = {s: {"expected": len(wins), "sampled": 0, "checked": 0, "conclusive": 0, "missing": 0,
                   "no_certain_miss": 0, "inconclusive": 0, "inconclusive_with_verified_misses": 0,
                   "inconclusive_verified_missing_groups": 0, "unchecked": {}, "core_groups": 0,
@@ -942,38 +1023,37 @@ def chain_disclosure(roots: dict, universe: dict, items: list) -> dict:
         row = d["rows"].get(w)
         for s in CHAIN_SOURCES:
             T = totals[s]
-            if row is None:
-                T["unchecked"]["day label pending" if d["pending"] else "no row"] = \
-                    T["unchecked"].get("day label pending" if d["pending"] else "no row", 0) + 1
-                continue
-            T["sampled"] += bool(row.get("sampled"))
-            if row.get("checked") is not True:
-                why = str(row.get("reason") or "unchecked")
+            if row is None:                                    # no valid label: nothing from it is counted
+                why = "day label pending" if d["pending"] else "day label invalid"
                 T["unchecked"][why] = T["unchecked"].get(why, 0) + 1
                 continue
+            T["sampled"] += row["sampled"]
+            if not row["checked"]:
+                T["unchecked"][row["reason"]] = T["unchecked"].get(row["reason"], 0) + 1
+                continue
             T["checked"] += 1
-            r = (row.get("sources") or {}).get(s) or {}
-            o = r.get("outcome")
-            if o in ("MISSING", "NO_CERTAIN_MISS"):
-                T["conclusive"] += 1
-                T["missing" if o == "MISSING" else "no_certain_miss"] += 1
-                T["core_groups"] += r.get("core_groups") or 0
-                T["missing_certain_groups"] += r.get("missing_certain_groups") or 0
-            elif o == "INCONCLUSIVE":
+            r = row["sources"][s]
+            if r["outcome"] == "INCONCLUSIVE":
                 T["inconclusive"] += 1
-                if (r.get("missing_certain_groups") or 0) > 0:
+                if r.get("missing_certain_groups", 0) > 0:     # an early INCONCLUSIVE has no counts: none verified
                     T["inconclusive_with_verified_misses"] += 1
                     T["inconclusive_verified_missing_groups"] += r["missing_certain_groups"]
-        if row is not None and row.get("checked") is True:          # the row must agree with its report
+            else:
+                T["conclusive"] += 1
+                T["missing" if r["outcome"] == "MISSING" else "no_certain_miss"] += 1
+                T["core_groups"] += r["core_groups"]
+                T["missing_certain_groups"] += r["missing_certain_groups"]
+        if row is not None and row["checked"]:                 # the row must agree with its report
             rp = chain / f"pm_chain_{w}.json"
-            files[f"chain:{rp.name}"] = _sha_or_none(rp)
+            data, h = _snapshot(rp)
+            files[f"chain:{rp.name}"] = h
             try:
-                rep_ = json.loads(rp.read_text(encoding="utf-8"))
-                oc = rep_.get("outcome") or {}
-                bad = rep_.get("tool") != "pm_chain_check.py" or rep_.get("window_ts") != w or any(
-                    (oc.get(s) or {}).get(k) != ((row.get("sources") or {}).get(s) or {}).get(k)
+                rep_ = json.loads(data)
+                oc = rep_["outcome"]
+                bad = not _same(rep_.get("tool"), "pm_chain_check.py") or not _same(rep_.get("window_ts"), w) or any(
+                    not _same((oc.get(s) or {}).get(k), row["sources"][s].get(k))
                     for s in CHAIN_SOURCES for k in ("outcome", "core_groups", "missing_certain_groups"))
-            except (OSError, ValueError, AttributeError):
+            except (TypeError, ValueError, AttributeError, KeyError):
                 bad = True
             if bad:
                 problems.append(f"window {w}: the day label's row and the report pm_chain_{w}.json disagree")
@@ -986,37 +1066,42 @@ def chain_disclosure(roots: dict, universe: dict, items: list) -> dict:
             problems.append(f"item window {w} is outside the universe")
             continue
         d = dl[time.strftime("%Y%m%d", time.gmtime(w))]
-        row = d["rows"].get(w) or {}
+        row = d["rows"].get(w)
         inp = None
         if it.get("_win") and isinstance(it["_win"].get(it["use"]), dict):
             inp = next((x for x in it["_win"][it["use"]].get("inputs") or []
                         if x.get("kind") in ("chain_check_main", "chain_check_union")), None)
-        if inp is not None:                                        # the selection's own chain evidence
+        if inp is not None:                                    # the selection's own chain evidence
             if inp.get("day_label") and d["file"] and (inp.get("day_label") != f"chain:{d['file']}"
                                                        or inp.get("day_label_sha256") != d["sha256"]):
                 problems.append(f"window {w}: the selection used another chain day label than the one disclosed")
-            if inp.get("sha256") != files.get(f"chain:pm_chain_{w}.json", _sha_or_none(chain / f"pm_chain_{w}.json")):
+            k = f"chain:pm_chain_{w}.json"
+            if k not in files:                                 # bound too, absent as None
+                files[k] = _snapshot(chain / f"pm_chain_{w}.json")[1]
+            if inp.get("sha256") != files[k]:
                 problems.append(f"window {w}: the selection's chain report is not the one disclosed")
-            if inp.get("sha256") and row.get("checked") is not True:
+            if inp.get("sha256") and row is not None and not row["checked"]:
                 problems.append(f"window {w}: the day label calls a window unchecked whose report the selection used")
         per_item.append({"window_ts": w, "session": it.get("session"), "leg": it.get("leg"),
-                         "sampled": row.get("sampled"), "checked": row.get("checked"),
-                         "outcomes": {s: ((row.get("sources") or {}).get(s) or {}).get("outcome")
-                                      for s in CHAIN_SOURCES} if row.get("checked") else None,
+                         "sampled": row["sampled"] if row else None, "checked": row["checked"] if row else None,
+                         "outcomes": {s: row["sources"][s]["outcome"] for s in CHAIN_SOURCES}
+                         if row and row["checked"] else None,
                          "statement": it.get("statement")})
     if pending:
         problems.append(f"chain coverage pending for {', '.join(pending)}")
     return {"sampling": CHAIN_SAMPLING, "receive_interval": "[W - 120 s, W + 2700 s]; core blocks [wts+10, wts+890)",
             "scope": CHAIN_SCOPE_TEXT, "statement": CHAIN_STATEMENT, "universe": {**universe, "windows": len(wins)},
-            "day_labels": [{k: dl[d][k] for k in ("day", "file", "sha256", "version", "pending")} for d in days],
+            "day_labels": [{k: dl[d][k] for k in ("day", "file", "sha256", "version", "base", "pending")}
+                           for d in days],
             "totals": totals, "items": per_item, "problems": problems, "files": files}
 
 
 def chain_recheck(roots: dict, disc: dict) -> list:
-    """Just before the manifest: every disclosed file unchanged, and no newer preferred day label (#179r1 R5)."""
+    """Just before the manifest: every bound file (day labels, a v2's base, reports; an absent one bound as None)
+    unchanged, and no newer preferred day label (#179r1 R5, #179r2 R2)."""
     chain, out = Path(roots["chain"]), []
     for k, h in disc["files"].items():
-        if _sha_or_none(chain / k.split(":", 1)[1]) != h:
+        if _snapshot(chain / k.split(":", 1)[1])[1] != h:
             out.append(f"{k} changed during the export")
     for d in disc["day_labels"]:
         if d["version"] == 1 and (chain / f"pm_chain_coverage_{d['day']}_v2.json").exists():
@@ -1028,19 +1113,26 @@ def chain_recheck(roots: dict, disc: dict) -> list:
 
 
 def export(dest_dir, items: list, roots: dict, override: Optional[Override] = None,
-           universe: Optional[dict] = None) -> dict:
-    """The items' events and manifest.  A trade-tape export (#179r1 F4) needs `universe` {start_ts, end_ts}: its
+           universe: Optional[dict] = None, use: Optional[str] = None) -> dict:
+    """The items' events and manifest.  The export's use is `use`, else that of every item; a mixed list, a use not in
+    USES, or an empty list without `use` is refused before anything is written (#179r2 R3).  A trade-tape export
+    (#179r1 F4) needs `universe` {start_ts, end_ts} (finite, start < end) even when no item remains: its
     pre-selection windows, the chain disclosure over them and the selection's agreement with it; missing, invalid or
     changed chain evidence makes the export nonconforming."""
+    uses = {it.get("use") for it in items}
+    if use is None and len(uses) != 1:
+        raise ValueError("an export needs one use: pass `use`, or items of a single use")
+    use = use if use is not None else next(iter(uses))
+    if use not in USES or uses - {use}:
+        raise ValueError(f"refused: the export's use {use!r} and the items' uses {sorted(map(str, uses))}")
+    if use in CHAIN_USES and not (isinstance(universe, dict) and all(
+            isinstance(universe.get(k), (int, float)) and not isinstance(universe.get(k), bool)
+            and math.isfinite(universe[k]) for k in ("start_ts", "end_ts"))
+            and universe["start_ts"] < universe["end_ts"]):
+        raise ValueError("a trade-tape export needs its universe {start_ts, end_ts}")
     dest = Path(dest_dir)
     dest.mkdir(parents=True, exist_ok=True)
-    use = items[0]["use"] if items else None
-    disc = None
-    if use in CHAIN_USES:
-        if not isinstance(universe, dict) or not all(isinstance(universe.get(k), (int, float))
-                                                     for k in ("start_ts", "end_ts")):
-            raise ValueError("a trade-tape export needs its universe {start_ts, end_ts}")
-        disc = chain_disclosure(roots, universe, items)
+    disc = chain_disclosure(roots, universe, items) if use in CHAIN_USES else None
     nonconf = list(disc["problems"]) if disc else []
     suffix = ".nonconforming" if override or nonconf else ""
     ev_path, man_path = dest / f"events.jsonl.gz{suffix}", dest / f"manifest.json{suffix}"
@@ -1056,8 +1148,9 @@ def export(dest_dir, items: list, roots: dict, override: Optional[Override] = No
                 out.write(json.dumps({"window_ts": it["window_ts"], "session": it["session"], "leg": it["leg"],
                                       **rec}, default=str) + "\n")
                 n += 1
-            read.append({k: it.get(k) for k in ("window_ts", "session", "leg", "state", "label_file", "label_sha256",
-                                                "label_version", "mode", "category", "reason_classes")}
+            read.append({k: it.get(k) for k in ("window_ts", "session", "leg", "state", "reasons", "label_file",
+                                                "label_sha256", "label_version", "mode", "category",
+                                                "reason_classes")}
                         | {"records": n, **details(it), "view_chunks": it["_win"].get("view_chunks")
                            if it["use"] not in LEGLESS else (it["_win"][it["use"]].get("ids") or {}).get("chunks")})
     if disc is not None:
@@ -1076,9 +1169,8 @@ def export(dest_dir, items: list, roots: dict, override: Optional[Override] = No
                 "nonconforming_reasons": nonconf or None, "universe": universe,
                 "classification_version": CLASSIFICATION_VERSION,
                 "chain_check": {k: v for k, v in disc.items() if k != "files"} if disc else None,
-                "claim_scope": CLAIM_SCOPES.get(use, CLAIM_SCOPE), "claim": CLAIMS.get(use) if items else None,
-                "chain_statement_semantics": CHAIN_SEMANTICS if items and items[0]["use"] in (
-                    "trades_tape_main", "trades_tape_union") else None,
+                "claim_scope": CLAIM_SCOPES.get(use, CLAIM_SCOPE), "claim": CLAIMS.get(use),
+                "chain_statement_semantics": CHAIN_SEMANTICS if use in CHAIN_USES else None,
                 "denominators": DENOMINATORS,
                 "override": override.reason if override else None,
                 "read_mode": sorted({it.get("mode") for it in items}),

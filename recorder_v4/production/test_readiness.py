@@ -73,6 +73,7 @@ def seg(status, **kw):
 ])
 def test_every_reason_has_its_class(reason, cls):
     assert R.classify_reason(reason) == cls
+    assert min(R.reason_classes(reason), key=R.CLASS_ORDER.index) == cls      # its smallest class is its class
 
 
 def test_the_item_category_and_its_precedence():
@@ -88,6 +89,8 @@ def test_the_item_category_and_its_precedence():
     assert R.categorize("not_eligible", [tool, new])[0] == "unclassified"  # unknown causes stay visible
     assert R.categorize("not_eligible", [tool, inc])[0] == "evidence_incomplete"
     assert R.categorize("invalid", [a, {"input": "seal", "state": "invalid"}])[0] == "integrity"
+    mixed = seg("validated", unqualified_reasons=["no G10 evidence", "G10 coverage below the floors for ..1"])
+    assert R.categorize("not_eligible", [mixed]) == ("predicate_failed", ["predicate_failed", "not_assessed"])
 
 
 def test_select_and_export_carry_the_categories(tmp_path):
@@ -98,6 +101,8 @@ def test_select_and_export_carry_the_categories(tmp_path):
         it["reason_classes"]
     man = R.export(tmp_path / "out", [it], roots)
     assert man["excluded"][0]["category"] == "predicate_failed" and man["classification_version"] == 1
+    ov = R.export(tmp_path / "ov", [it], roots, override=R.Override("study X needs it"))   # read entries too
+    assert ov["read"][0]["reasons"] == it["reasons"] and ov["read"][0]["category"] == "predicate_failed"
 
 
 # ---------------------------------------------------------------- F4: the chain disclosure
@@ -105,11 +110,12 @@ D1, D2 = "20261016", "20261017"
 T1 = calendar.timegm(time.strptime(D1, "%Y%m%d"))
 
 
-def row(w, outcome=None, core=100, miss=0, sampled=True, reason=None):
+def row(w, outcome=None, core=100, miss=0, sampled=None, reason=None):
+    sampled = R.chain_sampled(w) if sampled is None else sampled          # the sampling rule (#179r2 R1)
     if outcome is None:
         return {"window_ts": w, "sampled": sampled, "checked": False, "reason": reason or "not sampled"}
     src = {s: {"outcome": outcome, "core_groups": core, "missing_certain_groups": miss} for s in R.CHAIN_SOURCES}
-    return {"window_ts": w, "sampled": True, "checked": True, "sources": src}
+    return {"window_ts": w, "sampled": sampled, "checked": True, "sources": src}
 
 
 def day_label(chain, day, special=None, name=None, extra=None):
@@ -162,7 +168,7 @@ def test_totals_are_pre_selection_and_count_each_window_once(chain):
 
 def test_zero_denominators_and_inconclusive_with_verified_misses(chain):
     a = T1 + 900
-    day_label(chain, D1, {a: row(a, "INCONCLUSIVE", 0, 4)})
+    day_label(chain, D1, {a: row(a, "INCONCLUSIVE", 4, 4)})
     t = disclose(chain, T1, T1 + 86400, [])["totals"]["main"]
     assert t["ratio"] is None and t["conclusive"] == 0
     assert (t["inconclusive"], t["inconclusive_with_verified_misses"], t["inconclusive_verified_missing_groups"]) == \
@@ -228,7 +234,7 @@ def test_a_trade_tape_export_needs_its_universe_and_is_conforming_only_with_vali
     day = time.strftime("%Y%m%d", time.gmtime(W))
     t0 = calendar.timegm(time.strptime(day, "%Y%m%d"))
     rows = [row(t0 + 900 * k) for k in range(96)]
-    rows[(W - t0) // 900] = {"window_ts": W, "sampled": True, "checked": True, "sources": src}
+    rows[(W - t0) // 900] = {"window_ts": W, "sampled": R.chain_sampled(W), "checked": True, "sources": src}
     (chain / f"pm_chain_coverage_{day}.json").write_text(json.dumps({"tool": "pm_chain_coverage.py", "day": day,
                                                                       "windows": rows}))
     produce(tmp_path, roots, drive)                                         # the labels bind that day label
@@ -241,3 +247,146 @@ def test_a_trade_tape_export_needs_its_universe_and_is_conforming_only_with_vali
     assert man["chain_check"]["totals"]["main"]["conclusive"] == 1 and (tmp_path / "out" / "manifest.json").exists()
     assert "Binance" in R.export(tmp_path / "b", [get(items(tmp_path, roots, use="binance_trades"), W, None)],
                                  roots)["claim_scope"]                     # B3
+
+
+# ---------------------------------------------------------------- #179r2 R1-R3
+A = next(T1 + 900 * k for k in range(4) if R.chain_sampled(T1 + 900 * k))   # the sampled window of D1's first hour
+U1 = {"start_ts": T1, "end_ts": T1 + 86400}
+
+
+def _src(rows, i, s, **kw):
+    rows[i]["sources"][s].update(kw)
+
+
+def _drop(rows, i, k):
+    for o in rows[i]["sources"].values():
+        o.pop(k)
+
+
+MALFORMED = {                                       # (the rows, the index of A) -> mutated in place
+    "sampled absent": lambda rows, i: rows[i].pop("sampled"),
+    "sampled a string": lambda rows, i: rows[i].update(sampled="true"),
+    "sampled an integer": lambda rows, i: rows[i].update(sampled=1),
+    "sampled against the rule": lambda rows, i: rows[i].update(sampled=False),
+    "checked absent": lambda rows, i: rows[i].pop("checked"),
+    "checked a string": lambda rows, i: rows[i].update(checked="true"),
+    "checked an integer": lambda rows, i: rows[i].update(checked=1),
+    "core_groups absent": lambda rows, i: _drop(rows, i, "core_groups"),
+    "missing_certain_groups absent": lambda rows, i: _drop(rows, i, "missing_certain_groups"),
+    "both counts absent": lambda rows, i: [_drop(rows, i, k) for k in ("core_groups", "missing_certain_groups")],
+    "core_groups a string": lambda rows, i: _src(rows, i, "main", core_groups="100"),
+    "core_groups a boolean": lambda rows, i: _src(rows, i, "backup", core_groups=True),
+    "core_groups a float": lambda rows, i: _src(rows, i, "union", core_groups=100.0),
+    "a negative count": lambda rows, i: _src(rows, i, "union", missing_certain_groups=-1),
+    "misses above core": lambda rows, i: _src(rows, i, "main", outcome="MISSING", missing_certain_groups=101),
+    "MISSING without misses": lambda rows, i: _src(rows, i, "main", outcome="MISSING"),
+    "NO_CERTAIN_MISS with misses": lambda rows, i: _src(rows, i, "backup", missing_certain_groups=2),
+    "INCONCLUSIVE with one count": lambda rows, i: (_src(rows, i, "main", outcome="INCONCLUSIVE"),
+                                                    rows[i]["sources"]["main"].pop("core_groups")),
+    "an unknown outcome": lambda rows, i: _src(rows, i, "main", outcome="OK"),
+    "a source absent": lambda rows, i: rows[i]["sources"].pop("union"),
+    "an extra source": lambda rows, i: rows[i]["sources"].update(other={"outcome": "INCONCLUSIVE"}),
+    "sources not a dict": lambda rows, i: rows[i].update(sources=[]),
+    "an unchecked row without its reason": lambda rows, i: rows[i + 1].pop("reason"),
+    "an unchecked row with an empty reason": lambda rows, i: rows[i + 1].update(reason=""),
+    "window_ts a string": lambda rows, i: rows[i].update(window_ts=str(A)),
+    "window_ts absent": lambda rows, i: rows[i].pop("window_ts"),
+    "window_ts duplicated": lambda rows, i: rows[i + 1].update(window_ts=A),
+    "a row not a dict": lambda rows, i: rows.__setitem__(i, [A]),
+    "95 rows": lambda rows, i: rows.pop(),
+}
+
+
+@pytest.mark.parametrize("case", sorted(MALFORMED))
+def test_malformed_chain_evidence_is_never_conforming_and_never_counted(chain, tmp_path, case):
+    p = day_label(chain, D1, {A: row(A, "NO_CERTAIN_MISS", 100, 0)})
+    doc = json.loads(p.read_text())
+    i = (A - T1) // 900
+    MALFORMED[case](doc["windows"], i)
+    r = doc["windows"][i]
+    if isinstance(r, dict) and isinstance(r.get("sources"), dict):     # the report agrees: only the schema is wrong
+        (chain / f"pm_chain_{A}.json").write_text(json.dumps({"tool": "pm_chain_check.py", "window_ts": A,
+                                                              "outcome": r["sources"]}))
+    p.write_text(json.dumps(doc))
+    d = disclose(chain, T1, T1 + 86400, [])                           # no exception, whatever the row holds
+    assert d["problems"]
+    for s in R.CHAIN_SOURCES:                                          # nothing invented: no zero is a measurement
+        t = d["totals"][s]
+        assert (t["sampled"], t["checked"], t["core_groups"], t["ratio"]) == (0, 0, 0, None)
+        assert t["unchecked"] == {"day label invalid": 96}
+    man = R.export(tmp_path / "x", [], {"chain": str(chain)}, universe=U1, use="trades_tape_main")
+    assert man["status"] == "nonconforming" and (tmp_path / "x" / "manifest.json.nonconforming").exists()
+
+
+def test_an_inconclusive_source_without_counts_is_valid_and_verifies_no_miss(chain):
+    r = row(A, "INCONCLUSIVE")
+    for o in r["sources"].values():                                    # pm_chain_check's early outcomes: no counts
+        del o["core_groups"], o["missing_certain_groups"]
+    day_label(chain, D1, {A: r})
+    d = disclose(chain, T1, T1 + 86400, [])
+    t = d["totals"]["union"]
+    assert d["problems"] == []
+    assert (t["sampled"], t["checked"], t["inconclusive"], t["inconclusive_with_verified_misses"]) == (24, 1, 1, 0)
+    assert (t["conclusive"], t["core_groups"], t["ratio"]) == (0, 0, None)
+
+
+def test_a_v2_base_or_an_items_absent_report_that_changes_during_the_export_is_detected(chain, tmp_path,
+                                                                                       monkeypatch):
+    base = day_label(chain, D1)
+    good = base.read_bytes()
+    day_label(chain, D1, {A: row(A, "NO_CERTAIN_MISS")}, name=f"pm_chain_coverage_{D1}_v2.json",
+              extra={"supersedes": {"file": base.name, "sha256": hashlib.sha256(good).hexdigest()}})
+    roots = {"chain": str(chain)}
+    man = R.export(tmp_path / "ok", [], roots, universe=U1, use="trades_tape_main")
+    assert man["status"] == "conforming", man["nonconforming_reasons"]
+    assert man["chain_check"]["day_labels"][0]["base"] == {"file": base.name,
+                                                          "sha256": hashlib.sha256(good).hexdigest()}
+    real = R.chain_disclosure
+    b = A + 900                                                        # unchecked; the item used no report
+    it = {**item(chain, b), "state": "not_eligible"}                   # excluded; its chain evidence still bound
+    acts ={"changed": lambda: base.write_bytes(good + b" "), "removed": base.unlink,
+            "report": lambda: (chain / f"pm_chain_{b}.json").write_text("{}")}
+    for name, act in acts.items():
+        base.write_bytes(good)
+        (chain / f"pm_chain_{b}.json").unlink(missing_ok=True)
+
+        def during(*a, act=act):
+            d = real(*a)
+            act()                                                      # while the events are written
+            return d
+        monkeypatch.setattr(R, "chain_disclosure", during)
+        man = R.export(tmp_path / name, [it] if name == "report" else [], roots, universe=U1, use="trades_tape_main")
+        assert man["status"] == "nonconforming" and any("changed during the export" in x
+                                                        for x in man["nonconforming_reasons"]), name
+        assert not (tmp_path / name / "manifest.json").exists()
+        assert (tmp_path / name / "events.jsonl.gz.nonconforming").exists()
+
+
+def test_an_empty_trade_selection_keeps_its_disclosure_and_ambiguous_uses_are_refused(chain, tmp_path):
+    roots = {"chain": str(chain)}
+    man = R.export(tmp_path / "pending", [], roots, universe=U1, use="trades_tape_main")
+    assert man["status"] == "nonconforming" and any("pending" in x for x in man["nonconforming_reasons"])
+    assert man["chain_check"]["totals"]["main"]["expected"] == 96
+    day_label(chain, D1, {A: row(A, "MISSING", 100, 2)})
+    man = R.export(tmp_path / "valid", [], roots, universe=U1, use="trades_tape_union")
+    assert man["status"] == "conforming" and man["use"] == "trades_tape_union"
+    assert man["chain_check"]["totals"]["union"]["missing_certain_groups"] == 2 and man["claim"]
+    trade = item(chain, A)
+    (chain / f"pm_chain_coverage_{D1}.json").write_text("{not json")
+    man = R.export(tmp_path / "invalid", [], roots, universe=U1, use="trades_tape_main")
+    assert man["status"] == "nonconforming" and man["chain_check"]["totals"]["main"]["unchecked"] == {
+        "day label invalid": 96}
+    book = {**trade, "use": "book_m"}
+    refused = {"no use": ([], {"universe": U1}), "book first": ([book, trade], {"universe": U1}),
+               "trade first": ([trade, book], {"universe": U1}),
+               "use against items": ([trade], {"universe": U1, "use": "book_m"}),
+               "unknown use": ([], {"use": "trades_tape_backup"}), "no use key": ([{"window_ts": A}], {}),
+               "no universe": ([], {"use": "trades_tape_main"}),
+               "inverted universe": ([], {"use": "trades_tape_main", "universe": {"start_ts": T1, "end_ts": T1}}),
+               "boolean universe": ([], {"use": "trades_tape_main", "universe": {"start_ts": True, "end_ts": T1}}),
+               "infinite universe": ([], {"use": "trades_tape_main",
+                                          "universe": {"start_ts": T1, "end_ts": float("inf")}})}
+    for name, (its, kw) in refused.items():
+        with pytest.raises(ValueError):
+            R.export(tmp_path / "r" / name, its, roots, **kw)
+        assert not (tmp_path / "r" / name).exists(), name              # refused before anything is written
