@@ -13,7 +13,7 @@ umask 022
 I=/home/ubuntu/rv4_se_incoming; RL=/usr/local/lib/rv4prod; CD=/etc/cron.d/rv4-stop-evidence
 ST=/var/lib/rv4_stopev; LK=/var/lib/rv4_stopev.lock; REC=/home/ubuntu/rv4prod_records/stops
 L=/home/ubuntu/rv4prod_records/install_stop_evidence
-NEW=df62efc45f9e6e091f8165b466e63ec7ea5e79065c638cad12f982f0a44ca502
+NEW=f496e0e4e4e26826d93a57d333a7c44085e159e2d72d4ff267a5380ec4dbdb96
 SB=e3be343b560f0c7015a48b9daccd660f70d6fa37f95ae40bff7922323bccdb81
 CDLINE='* * * * * root /usr/bin/python3 -I /usr/local/lib/rv4prod/stop_evidence.py --cron >> /var/log/rv4_stop_evidence.log 2>&1'
 [ "$(id -u)" = 0 ] || { echo "STOP: run as root" >&2; exit 1; }

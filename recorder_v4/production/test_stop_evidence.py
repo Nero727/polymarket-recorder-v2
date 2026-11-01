@@ -7,6 +7,7 @@ import hashlib
 import json
 import sys
 import tarfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -164,8 +165,18 @@ def w(tmp_path):
     return World(tmp_path)
 
 
-def gate(w, ns="second", sid=SID, **kw):
-    return E.collect(w.c, ns, sid, **kw)
+def gate(w, ns="second", sid=SID, stop_record=None, waiver=None, resize=False):
+    """Collect, with the operation record a restart operation would have persisted (its stop record, waiver and
+    mode)."""
+    if stop_record is not None or waiver is not None or resize:
+        d = w.tmp / "state" / "operations"
+        d.mkdir(exist_ok=True)
+        op = {"id": f"op_{sid}", "unit": E.UNIT_OF[ns], "namespace": ns, "mode": "stop" if resize else "restart",
+              "resize": resize, "waiver": (waiver or {}).get("session"), "old_session": sid, "stages": []}
+        if stop_record is not None:
+            op["stop_record"] = stop_record
+        (d / f"op_{sid}.json").write_text(json.dumps(op))
+    return E.collect(w.c, ns, sid)
 
 
 # ---------------------------------------------------------------- G: a clean stop and every item
@@ -381,9 +392,12 @@ def test_collection_waits_for_the_end_of_the_lifecycle_then_judges(w):
 
 def test_pending_stops_only_after_the_installation(w):
     w.stopped("second", SID)
-    assert E.pending_stops(w.c) == [("second", SID)]
     (w.tmp / "state/installed_at").write_text(str(w.t))         # installed after that stop
     assert E.pending_stops(w.c) == []
+    (w.tmp / "state/installed_at").write_text("1000")
+    assert E.pending_stops(w.c) == [f"second/{SID}"]
+    (w.tmp / "state/installed_at").write_text(str(w.t))
+    assert E.pending_stops(w.c) == [f"second/{SID}"]           # once queued, it stays queued until collected
 
 
 def test_lifecycle_observation_needs_two_equal_reads_and_records_changes_and_heartbeats(w):
@@ -431,7 +445,7 @@ def running(w, unit, sid, pid, inv, ticks):
 
 def args(**kw):
     a = dict(restart=None, stop=None, resize=False, waiver=None, expect_session=None, aux_session=None,
-             window_min=None, avoid=None, min_free_bytes=None, wait_new_s=60, report=None)
+             coverage_dir=None, window_min=None, avoid=None, min_free_bytes=None, wait_new_s=60, report=None)
     a.update(kw)
     return SimpleNamespace(**a)
 
@@ -478,7 +492,7 @@ def test_restart_gates_the_old_session_and_waits_for_the_new_one(w):
     wire_restart(w, "recorder_v4_aux", SID, "1793600000_aaaa0001")
     rc, rep = E.operate(w.c, args(restart="recorder_v4_aux"))
     assert rc == 0, rep
-    assert rep["gate"]["pass"] and rep["new_session"] == "1793600000_aaaa0001"
+    assert rep["gate_pass"] and rep["new_session"] == "1793600000_aaaa0001"
     assert rep["stop_record"]["exec_main_status"] == 0 and rep["boundaries"]["pmb"]["gap_wall_s"] > 0
     stops = [c for c in w.commands if c[:2] == ["systemctl", "stop"]]
     starts = [c for c in w.commands if c[:2] == ["systemctl", "start"]]
@@ -506,14 +520,14 @@ def test_the_e0_restart_passes_only_with_the_waiver_for_its_session(w, tmp_path)
     wire_restart(w, "recorder_v4", SID2, "1793600000_aaaa0002", exit_status=3, rev6e=True)
     rc, rep = E.operate(w.c, args(restart="recorder_v4", waiver=f"dev/{SID2}", expect_session=f"dev/{SID2}",
                                   aux_session=SID))
-    assert rc == 0, rep["gate"]
-    assert sorted(rep["gate"]["waived"]) == ["exit", "manifest_clean", "no_producer_stop_timeout"]
+    assert rc == 0, rep
+    assert sorted(rep["gate_waived"]) == ["exit", "manifest_clean", "no_producer_stop_timeout"]
     w2 = World(tmp_path / "b")
     running(w2, "recorder_v4", SID2, 513, "inv1", 4126)
     w2.l_record("recorder_v4", 513, "inv1", 4126)
     wire_restart(w2, "recorder_v4", SID2, "1793600000_aaaa0002", exit_status=3, rev6e=True)
     rc, rep = E.operate(w2.c, args(restart="recorder_v4"))
-    assert rc == 2 and not rep["gate"]["pass"]
+    assert rc == 2 and rep["gate_pass"] is False
 
 
 def test_stop_in_resize_mode_does_not_start(w):
@@ -521,7 +535,8 @@ def test_stop_in_resize_mode_does_not_start(w):
     w.l_record("recorder_v4_aux", 513, "inv1", 4126)
     wire_restart(w, "recorder_v4_aux", SID, "unused")
     rc, rep = E.operate(w.c, args(stop="recorder_v4_aux", resize=True))
-    assert rc == 0 and rep["gate"]["pass"] and rep["gate"]["items"]["units_stopped"]["pass"]
+    g = json.loads((w.tmp / "rec/second" / f"session_{SID}" / "gate.json").read_text())
+    assert rc == 0 and rep["gate_pass"] and g["resize"] and g["items"]["units_stopped"]["pass"]
     assert not [c for c in w.commands if c[:2] == ["systemctl", "start"]]
 
 
@@ -539,7 +554,213 @@ def test_a_failing_stop_command_still_starts_the_unit_and_fails_the_operation(w)
         return out
     w.c.run = stop_fails
     rc, rep = E.operate(w.c, args(restart="recorder_v4_aux"))
-    assert rc == 2 and rep["stop_rc"] == 1 and rep["start_rc"] == 0 and "error" in rep
+    assert rc == 2 and rep["stop_rc"] == 1 and rep["start_rc"] == 0 and rep["errors"] == ["systemctl stop 1"]
     assert [c[:2] for c in w.commands if c[0] == "systemctl" and c[1] in ("stop", "start")] == \
         [["systemctl", "stop"], ["systemctl", "start"]]
     assert rep["new_session"] == "1793600000_aaaa0001"            # the new session is still awaited and recorded
+
+
+# ---------------------------------------------------------------- #181 regressions
+NEW2 = "1793600000_aaaa0002"
+
+
+def both_running(w):
+    running(w, "recorder_v4", SID2, 513, "inv1", 4126)
+    running(w, "recorder_v4_aux", SID, 600, "invA", 5000)
+    w.l_record("recorder_v4", 513, "inv1", 4126)
+
+
+def no_stop_or_start(w):
+    return not [c for c in w.commands if c[:2] in (["systemctl", "stop"], ["systemctl", "start"])]
+
+
+def test_r1_the_aux_precheck_binds_its_live_lifecycle_and_boot(w, tmp_path):
+    both_running(w)
+    wire_restart(w, "recorder_v4", SID2, NEW2)
+    # the aux died: session_boot's newest record and the part files are still fresh
+    w.units["recorder_v4_aux"].update(MainPID=0, ActiveState="inactive", SubState="dead")
+    rc, op = E.operate(w.c, args(restart="recorder_v4", aux_session=SID))
+    assert rc == 3 and "not active" in op["precheck"][0]
+    # replaced by a process that session_boot's newest record does not list yet
+    w.units["recorder_v4_aux"].update(MainPID=601, ActiveState="active", SubState="running")
+    w.proc_up(601, 5100)
+    rc, op = E.operate(w.c, args(restart="recorder_v4", aux_session=SID))
+    assert rc == 3 and no_stop_or_start(w)
+    # session_boot's newest record is of another boot: neither the main's nor the aux's session binds
+    w2 = World(tmp_path / "b")
+    both_running(w2)
+    sb = w2.tmp / "sb" / "session_boot_20261101.jsonl"
+    last = json.loads(sb.read_text().splitlines()[-1])
+    last["boot_id"] = "11111111-2222-3333-4444-555555555555"
+    with open(sb, "a") as fh:
+        fh.write(json.dumps(last) + "\n")
+    rc, op = E.operate(w2.c, args(restart="recorder_v4", aux_session=SID))
+    assert rc == 3 and no_stop_or_start(w2)
+    assert E.observed_session(last, "recorder_v4", 513, 4126, B) is None
+
+
+def test_r1_the_aux_coverage_hour_must_be_recent_and_ok(w):
+    both_running(w)
+    wire_restart(w, "recorder_v4", SID2, NEW2)
+    cov = w.tmp / "cov"
+    cov.mkdir()
+    a = args(restart="recorder_v4", aux_session=SID, coverage_dir=str(cov))
+    rc, op = E.operate(w.c, a)
+    assert rc == 3 and "coverage" in op["precheck"][0]                     # no coverage file
+    f = cov / f"coverage_second_{time.strftime('%Y%m%d%H', time.gmtime(w.t - 3600))}.json"
+    f.write_text(json.dumps({"sessions": {f"session_{SID}": {"status": "unknown"}}}))
+    rc, op = E.operate(w.c, a)
+    assert rc == 3 and "coverage" in op["precheck"][0] and no_stop_or_start(w)
+    f.unlink()
+    old = cov / "coverage_second_1969123100.json"                          # an old hour, even if ok
+    old.write_text(json.dumps({"sessions": {f"session_{SID}": {"status": "ok"}}}))
+    w.t += 3 * 3600
+    for u, sid in (("recorder_v4", SID2), ("recorder_v4_aux", SID)):
+        for s in E.CAPTURE_STREAMS[u]:
+            w.part(E.UNITS[u], sid, s, w.t - 5)
+    rc, op = E.operate(w.c, a)
+    assert rc == 3 and no_stop_or_start(w)
+    old.unlink()
+    (cov / f"coverage_second_{time.strftime('%Y%m%d%H', time.gmtime(w.t - 3600))}.json").write_text(
+        json.dumps({"sessions": {f"session_{SID}": {"status": "ok"}}}))
+    rc, op = E.operate(w.c, a)
+    assert rc == 0 and op["new_observed_after_s"] is not None
+
+
+def test_r2_a_lifecycle_killed_without_a_final_manifest_gets_a_durable_failed_gate(w):
+    running(w, "recorder_v4_aux", SID, 513, "inv1", 4126)
+    prev = E.observe(w.run, w.tmp / "proc")
+    E.record_lifecycle(prev, w.tmp / "state", None, w.t)
+    (w.sdir("second", SID) / "session_manifest.json").write_text(json.dumps({"anchor_wall": 1}))   # no stopped_wall
+    w.proc_down(513)
+    w.units["recorder_v4_aux"].update(MainPID=0, ActiveState="failed", SubState="failed", ExecMainCode=2,
+                                      ExecMainStatus=9, Result="oom-kill")
+    w.pid1("inv1", E.MSG_EXIT, "killed", EXIT_CODE="killed", EXIT_STATUS="9")
+    w.pid1("inv1", E.MSG_FAILED, "Failed", UNIT_RESULT="oom-kill")
+    E.queue_ended(w.c, prev, E.observe(w.run, w.tmp / "proc"))
+    assert E.pending_stops(w.c) == [f"second/{SID}"]
+    assert E.collect(w.c, "second", SID) is None                            # no "Stopped" yet: settling
+    w.t += E.SETTLE_S
+    c2 = E.Ctx(raw=w.tmp / "raw", sb_dir=w.tmp / "sb", state_dir=w.tmp / "state", records=w.tmp / "rec",
+               health_dir=w.tmp / "health", proc=w.tmp / "proc", cgroup=w.tmp / "cg", run=w.run, now=lambda: w.t)
+    g = E.collect(c2, "second", SID)                                        # a restarted collector
+    assert g is not None and not g["pass"]
+    assert not g["items"]["exit"]["pass"] and not g["items"]["manifest_clean"]["pass"]
+    assert not g["items"]["sink"]["pass"]
+    assert (w.tmp / "rec/second" / f"session_{SID}" / "gate.json").exists() and E.pending_stops(c2) == []
+
+
+def test_r2_an_ended_lifecycle_without_a_session_is_recorded_failed(w):
+    w.units["recorder_v4_aux"].update(MainPID=513, InvocationID="inv9", ActiveState="active", SubState="running")
+    w.proc_up(513, 4126)
+    prev = E.observe(w.run, w.tmp / "proc")
+    w.proc_down(513)
+    w.units["recorder_v4_aux"].update(MainPID=0, ActiveState="inactive", SubState="dead")
+    E.queue_ended(w.c, prev, E.observe(w.run, w.tmp / "proc"))
+    key = "second/lifecycle:inv9"
+    entry = json.loads((w.tmp / "state/pending.json").read_text())[key]
+    assert E.resolve_lifecycle(w.c, key, entry) is None
+    w.t += E.SETTLE_S
+    r = E.resolve_lifecycle(w.c, key, entry)
+    assert r["pass"] is False and (w.tmp / "rec/second/lifecycle_inv9.json").exists()
+    assert key not in json.loads((w.tmp / "state/pending.json").read_text())
+
+
+def test_r3_a_failing_show_after_the_stop_still_starts_and_every_stage_persists(w):
+    running(w, "recorder_v4_aux", SID, 513, "inv1", 4126)
+    w.l_record("recorder_v4_aux", 513, "inv1", 4126)
+    wire_restart(w, "recorder_v4_aux", SID, "1793600000_aaaa0001")
+    real, st = w.run, {}
+
+    def flaky(args, timeout=None):
+        out = real(args, timeout)
+        if args[:2] == ["systemctl", "stop"]:
+            st["stopped"] = True
+        elif args[:2] == ["systemctl", "show"] and st.get("stopped") and not st.get("failed"):
+            st["failed"] = True
+            raise RuntimeError("show failed")
+        return out
+    w.c.run = flaky
+    rep = w.tmp / "op.json"
+    with pytest.raises(RuntimeError):
+        E.operate(w.c, args(restart="recorder_v4_aux", report=str(rep)))
+    op = json.loads(rep.read_text())
+    assert [s["stage"] for s in op["stages"]] == ["stop_issued", "stopped", "start_issued", "started"]
+    assert op["start_rc"] == 0 and E.recover_ops(w.c) == []                 # started: nothing to recover
+    g = E.collect(w.c, "second", SID)                                       # the queued stop, collected later
+    assert g is not None and g["pass"] and "stop_record.json" not in g["files"]
+
+
+def test_r3_a_delayed_journal_is_collected_later_with_the_operations_stop_record_and_waiver(w):
+    both_running(w)
+    wire_restart(w, "recorder_v4", SID2, NEW2, exit_status=3, rev6e=True)
+    held, orig = [], w.on_stop
+
+    def stop(u):
+        orig(u)
+        held.extend(j for j in w.journal if j.get("MESSAGE_ID") == E.MSG_STOPPED)
+        w.journal = [j for j in w.journal if j.get("MESSAGE_ID") != E.MSG_STOPPED]
+    w.on_stop = stop
+    rc, op = E.operate(w.c, args(restart="recorder_v4", waiver=f"dev/{SID2}"))
+    assert rc == 2 and op["gate_pass"] is None                              # not visible within the operation
+    w.journal.extend(held)
+    g = E.collect(w.c, "dev", SID2)                                         # a later cron run
+    assert g["pass"] and sorted(g["waived"]) == ["exit", "manifest_clean", "no_producer_stop_timeout"]
+    assert "stop_record.json" in g["files"] and "waiver.json" in g["files"]
+
+
+def test_r3_a_signal_during_the_stop_still_starts_the_unit(w):
+    running(w, "recorder_v4_aux", SID, 513, "inv1", 4126)
+    w.l_record("recorder_v4_aux", 513, "inv1", 4126)
+    wire_restart(w, "recorder_v4_aux", SID, "1793600000_aaaa0001")
+    real = w.run
+
+    def stop_then_term(args, timeout=None):
+        out = real(args, timeout)
+        if args[:2] == ["systemctl", "stop"]:
+            raise E.Interrupted(15)
+        return out
+    w.c.run = stop_then_term
+    rep = w.tmp / "op.json"
+    with pytest.raises(E.Interrupted):
+        E.operate(w.c, args(restart="recorder_v4_aux", report=str(rep)))
+    op = json.loads(rep.read_text())
+    assert [s["stage"] for s in op["stages"]] == ["stop_issued", "start_issued", "started"] and op["start_rc"] == 0
+    cmds = [c[:2] for c in w.commands if c[:2] in (["systemctl", "stop"], ["systemctl", "start"])]
+    assert cmds == [["systemctl", "stop"], ["systemctl", "start"]]
+
+
+def test_r3_r4_an_operation_ended_after_its_stop_is_recovered_once(w):
+    d = w.tmp / "state" / "operations"
+    d.mkdir()
+    stages = [{"stage": "stop_issued", "t": 1}, {"stage": "stopped", "t": 2}]
+    ops_in = {"1_recorder_v4": {"unit": "recorder_v4", "namespace": "dev", "mode": "restart", "old_session": SID2,
+                                "stages": stages},
+              "2_recorder_v4_aux": {"unit": "recorder_v4_aux", "namespace": "second", "mode": "stop", "resize": True,
+                                    "old_session": SID, "stages": stages[:1]},
+              "3_recorder_v4": {"unit": "recorder_v4", "namespace": "dev", "mode": "restart", "old_session": SID2,
+                                "start_rc": 1, "stages": stages + [{"stage": "started", "t": 3}]}}
+    for k, v in ops_in.items():
+        (d / f"{k}.json").write_text(json.dumps({"id": k, **v}))
+    w.on_start = lambda u: w.units[u].update(ActiveState="active", MainPID=900)
+    ops = {o["id"]: o for o in E.recover_ops(w.c)}
+    assert ops["1_recorder_v4"]["stages"][-1]["stage"] == "recovered"
+    assert ops["1_recorder_v4"]["recovery_start_rc"] == 0
+    assert ops["2_recorder_v4_aux"]["stages"][-1]["stage"] == "noted_incomplete"   # a stop operation: never started
+    assert ops["3_recorder_v4"]["stages"][-1]["stage"] == "recovered"              # its start had failed
+    assert [c[2] for c in w.commands if c[:2] == ["systemctl", "start"]] == ["recorder_v4"]
+    assert E.recover_ops(w.c) == []                                                # once
+
+
+def test_r5_a_failed_publication_is_retried_from_the_committed_evidence(w):
+    import shutil
+    w.stopped("second", SID)
+    shutil.rmtree(w.tmp / "health")                                         # absent at the collection
+    g = gate(w)
+    assert g["pass"] and not (w.tmp / "state/published" / f"second_session_{SID}").exists()
+    assert gate(w) == g                                                     # still unpublished: retried, not lost
+    (w.tmp / "health").mkdir()
+    assert gate(w) == g and (w.tmp / "state/published" / f"second_session_{SID}").exists()
+    tar = (w.tmp / "health" / f"stop_second_session_{SID}.tar.gz").read_bytes()
+    assert json.loads((w.tmp / "health" / f"gate_second_session_{SID}.json").read_text()) == g
+    assert E.tar_of(w.tmp / "rec/second" / f"session_{SID}", f"session_{SID}") == tar           # reproducible

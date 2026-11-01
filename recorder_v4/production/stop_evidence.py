@@ -7,15 +7,21 @@ the process start ticks (/proc/PID/stat field 22), read twice; only two equal re
 appended to STATE_DIR/lifecycle_<YYYYMMDD>.jsonl when the observation changes and at least every HEARTBEAT_S, and the
 day file is copied to HEALTH_DIR (health_upload.py keeps Drive current).
 
-Stop collection, in the run that first sees a session stopped (its manifest has stopped_wall) after the installation
-and without a record: once its lifecycle has ended (the journal's "Stopped" record of its invocation; retried up to
-SETTLE_S), into RECORDS/<namespace>/<session>/:
+Stop collection (#181-R2, R5).  A stop is queued durably in STATE_DIR/pending.json with the time it was first seen
+(the settle timer survives a collector restart) when: a session's manifest gets stopped_wall after the installation;
+an observed lifecycle ends (the unit's PID, start ticks or invocation, or the boot, changed), whether or not its
+session wrote a final manifest (an OOM or SIGKILL writes none); or an operation stops a unit.  A queued stop is
+collected once its lifecycle has visibly ended (the journal's "Stopped" record of its invocation, and no process with
+its PID and start ticks), or after SETTLE_S in any case, into RECORDS/<namespace>/<session>/:
   manifest.json (session_manifest.json), ctrl/ (the session's ctrl chunks of its last two hours and their chunk
   manifests), journal.jsonl (every entry of its boot whose INVOCATION_ID or _SYSTEMD_INVOCATION_ID is its
   invocation), attribution.json (session_boot's attribution of the session and its conflicts), lifecycle.json (the L
-  records of its lifecycle tuple), unit_now.json (the unit, the old process and its cgroup at collection), and the
-  stop_record.json / waiver.json a restart operation passes; then gate.json.  RECORDS is outside /srv, so no cleanup
-  removes it; a flat copy (stop_<ns>_<session>.tar.gz and gate_<ns>_<session>.json) goes to HEALTH_DIR for Drive.
+  records of its lifecycle tuple), unit_now.json (the unit, the old process and its cgroup at collection), and, from
+  the operation record that stopped it, operation.json, stop_record.json and waiver.json; then gate.json.  An ended
+  lifecycle with no attributed session after SETTLE_S gets a FAILED record RECORDS/<namespace>/lifecycle_<inv>.json.
+  RECORDS is outside /srv, so no cleanup removes it.  Publication is separate and retried every run until done: a
+  flat copy (stop_<ns>_session_<id>.tar.gz and gate_<ns>_session_<id>.json) in HEALTH_DIR for Drive, then a marker
+  in STATE_DIR/published.
 
 G (evaluate(), over those copies only):
   1. attribution: session_boot lists the session under one (boot, unit, PID, start ticks) of its namespace's unit,
@@ -44,18 +50,25 @@ G (evaluate(), over those copies only):
   and whose errors are empty.  Every other item must pass.
 
 Restart operation (`--restart UNIT`, `--stop UNIT --resize`; used by install_main_rev7.sh, E3 and RZ), under the
-lock: the old lifecycle from a fresh observation and session_boot's newest record (the same PID and start ticks);
-the prechecks (any failure: exit 3, nothing stopped); an L record; `systemctl stop`; the stop record; `systemctl
-start` (not with --stop); the collection and G; with --restart, the new session observed by session_boot and
-capturing; the per-stream boundaries (the old session's last envelope, the new one's first: m and wall time).
-Exit 0 = G passed (and the new session capturing), 2 = G failed, 3 = a precheck failed (nothing stopped),
-4 = the new session not observed capturing, 1 = error.
-Usage: stop_evidence.py [--cron] | --restart UNIT [--waiver NS/SESSION] [prechecks] | --stop UNIT --resize [prechecks]
-  prechecks: --expect-session NS/SESSION --aux-session SESSION --window-min A-B --avoid HH:MM-HH:MM --min-free-bytes N
+lock.  Its record (STATE_DIR/operations/<id>.json, and --report) is written at EVERY stage before the next step
+(#181-R3): the prechecks against a fresh observation (the unit's and the aux's live lifecycles, bound to the boot,
+the aux capturing and its last coverage hour ok; any failure: exit 3, nothing stopped); a second observation equal to
+the first immediately before the stop; stop_issued; `systemctl stop`; the stop record (`systemctl show`); with
+--restart, start_issued and `systemctl start`, which a catchable TERM, HUP or INT cannot skip; the collection and G;
+then the new session (when session_boot first observed it, and when it is capturing) and the per-stream boundaries.
+An operation that ended between its stop and a successful start is recovered by the next run holding the lock (or
+`--recover`): a restart operation's unit is started if it is not active; a stop operation is only noted.
+Exit 0 = G passed (and the new session capturing), 2 = G failed or a systemctl step failed, 3 = a precheck failed
+(nothing stopped), 4 = the new session not observed capturing, 1 = error (the operation record tells the stage).
+Usage: stop_evidence.py [--cron] | --recover | --restart UNIT [--waiver NS/SESSION] [prechecks] [--report F]
+       | --stop UNIT --resize [prechecks] [--report F]
+  prechecks: --expect-session NS/SESSION --aux-session SESSION --coverage-dir DIR --window-min A-B
+             --avoid HH:MM-HH:MM --min-free-bytes N
 """
 from __future__ import annotations
 
 import argparse
+import calendar
 import gzip
 import hashlib
 import io
@@ -395,12 +408,52 @@ class Ctx:
         self.release: Optional[Callable] = None                  # an operation's lock release (main sets it)
 
 
-def collect(c: Ctx, ns: str, sid: str, stop_record: Optional[dict] = None, waiver: Optional[dict] = None,
-            resize: bool = False) -> Optional[dict]:
-    """The session's evidence and gate.json, or None while its lifecycle has not visibly ended (retry)."""
+def jload(p: Path, default=None):
+    try:
+        return json.loads(p.read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def note_pending(c: Ctx, key: str, why: str, **kw) -> None:
+    """Queue a stop (key NS/SESSION) or an ended lifecycle (NS/lifecycle:INVOCATION) durably, with the time it was
+    first seen: the settle timer survives a collector restart (#181-R2)."""
+    p = c.state_dir / "pending.json"
+    q = jload(p, {})
+    if key not in q:
+        q[key] = {"since": c.now(), "why": why, **kw}
+        write_atomic(p, dumps(q))
+
+
+def drop_pending(c: Ctx, key: str) -> None:
+    p = c.state_dir / "pending.json"
+    q = jload(p, {})
+    if key in q:
+        del q[key]
+        write_atomic(p, dumps(q))
+
+
+def op_for(c: Ctx, ns: str, sid: str) -> Optional[dict]:
+    """The newest operation record whose old session is this one (its stop record, waiver and mode)."""
+    best = None
+    for p in sorted((c.state_dir / "operations").glob("*.json")):
+        op = jload(p)
+        if op and op.get("namespace") == ns and op.get("old_session") == sid:
+            best = op
+    return best
+
+
+def collect(c: Ctx, ns: str, sid: str) -> Optional[dict]:
+    """The session's evidence and gate.json, or None while its lifecycle has not visibly ended and it has not
+    settled (retry).  An operation's persisted stop record, waiver and resize mode are used whoever collects."""
     out = c.records / ns / f"session_{sid}"
     if (out / "gate.json").exists():
+        publish(c, ns, sid)
         return json.loads((out / "gate.json").read_text())
+    op = op_for(c, ns, sid)
+    stop_record = (op or {}).get("stop_record")
+    waiver = {"session": op["waiver"]} if op and op.get("waiver") else None
+    resize = bool((op or {}).get("resize"))
     man = manifest_of(c.raw, ns, sid)
     attr = attribution(c.sb_dir, ns, sid)
     tup = tuple_of(attr)
@@ -409,8 +462,12 @@ def collect(c: Ctx, ns: str, sid: str, stop_record: Optional[dict] = None, waive
     journal = journal_of(tup[0], next(iter(invs)), c.run) if tup and len(invs) == 1 else []
     ended = any(j.get("MESSAGE_ID") == MSG_STOPPED for j in journal)
     alive = tup is not None and start_ticks(c.proc, tup[2]) == tup[3]
-    stopped_wall = (man or {}).get("stopped_wall") or 0
-    if (not ended or alive) and c.now() - stopped_wall < SETTLE_S:
+    q = jload(c.state_dir / "pending.json", {})
+    since = (q.get(f"{ns}/{sid}") or {}).get("since") or (man or {}).get("stopped_wall")
+    if since is None:
+        note_pending(c, f"{ns}/{sid}", "collect")
+        since = c.now()
+    if (not ended or alive) and c.now() - since < SETTLE_S:
         return None
     unit = UNIT_OF[ns]
     tmp = c.records / ns / f".session_{sid}.tmp"
@@ -430,6 +487,8 @@ def collect(c: Ctx, ns: str, sid: str, stop_record: Optional[dict] = None, waive
     write_atomic(tmp / "unit_now.json", dumps({"t": c.now(), "unit": unit_show(unit, c.run),
                                                "old_process_alive": alive,
                                                "cgroup_empty": cgroup_empty(c.cgroup, unit)}))
+    if op is not None:
+        write_atomic(tmp / "operation.json", dumps(op))
     if stop_record is not None:
         write_atomic(tmp / "stop_record.json", dumps(stop_record))
     if waiver is not None:
@@ -437,26 +496,106 @@ def collect(c: Ctx, ns: str, sid: str, stop_record: Optional[dict] = None, waive
     g = evaluate(tmp, ns, sid, resize)
     write_atomic(tmp / "gate.json", dumps(g))
     os.replace(tmp, out)
-    if c.health_dir is not None and c.health_dir.is_dir():
-        buf = io.BytesIO()
-        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-            for p in sorted(out.rglob("*")):
-                if p.is_file():
-                    ti = tf.gettarinfo(str(p), arcname=f"session_{sid}/{p.relative_to(out)}")
-                    ti.mtime, ti.uid, ti.gid, ti.uname, ti.gname = 0, 0, 0, "", ""
-                    with open(p, "rb") as fh:
-                        tf.addfile(ti, fh)
-        write_atomic(c.health_dir / f"stop_{ns}_session_{sid}.tar.gz", buf.getvalue())
-        write_atomic(c.health_dir / f"gate_{ns}_session_{sid}.json", dumps(g))
+    drop_pending(c, f"{ns}/{sid}")
+    publish(c, ns, sid)
     return g
 
 
+def tar_of(d: Path, prefix: str) -> bytes:
+    """A reproducible tar.gz of d's files (sorted names, fixed times and owners)."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tf:
+        for p in sorted(d.rglob("*")):
+            if p.is_file():
+                ti = tf.gettarinfo(str(p), arcname=f"{prefix}/{p.relative_to(d).as_posix()}")
+                ti.mtime, ti.uid, ti.gid, ti.uname, ti.gname, ti.mode = 0, 0, 0, "", "", 0o644
+                with open(p, "rb") as fh:
+                    tf.addfile(ti, fh)
+    return gzip.compress(buf.getvalue(), mtime=0)
+
+
+def publish(c: Ctx, ns: str, sid: str) -> bool:
+    """The flat health copies of a committed evidence directory (#181-R5): retried every run until both files exist,
+    then marked.  The gate's existence never stands in for its publication."""
+    mark = c.state_dir / "published" / f"{ns}_session_{sid}"
+    if mark.exists():
+        return True
+    out = c.records / ns / f"session_{sid}"
+    if c.health_dir is None or not c.health_dir.is_dir() or not (out / "gate.json").exists():
+        return False
+    write_atomic(c.health_dir / f"stop_{ns}_session_{sid}.tar.gz", tar_of(out, f"session_{sid}"))
+    write_atomic(c.health_dir / f"gate_{ns}_session_{sid}.json", (out / "gate.json").read_bytes())
+    write_atomic(mark, dumps({"t": c.now()}))
+    return True
+
+
+def sessions_of(c: Ctx, tup: tuple) -> list:
+    """The (namespace, session) pairs session_boot attributes to a lifecycle tuple."""
+    files = sorted(str(p) for p in c.sb_dir.glob("session_boot_*.jsonl"))
+    a = SB.attribute(files)
+    out = []
+    for key, e in a["sessions"].items():
+        if (nodash(e["boot_id"]), e["unit"], e["pid"], e["start_ticks"]) == tuple(tup[:4]):
+            ns, s = key.split("/", 1)
+            out.append((ns, s[len("session_"):]))
+    return sorted(out)
+
+
+def ended_lifecycles(prev: Optional[dict], obs: dict) -> list:
+    """The lifecycles of the previous observation that the new one no longer shows: (boot, unit, pid, ticks, inv)."""
+    out = []
+    for unit, u in ((prev or {}).get("units") or {}).items():
+        if not isinstance(u, dict) or not u.get("pid") or u.get("start_ticks") is None:
+            continue
+        v = (obs.get("units") or {}).get(unit) or {}
+        if prev.get("boot_id") != obs.get("boot_id") or any(v.get(k) != u.get(k)
+                                                            for k in ("pid", "start_ticks", "invocation")):
+            out.append((prev["boot_id"], unit, u["pid"], u["start_ticks"], u.get("invocation")))
+    return out
+
+
+def queue_ended(c: Ctx, prev: Optional[dict], obs: dict) -> None:
+    """#181-R2: every observed lifecycle that ended is reconciled, whether or not its session wrote a final manifest:
+    its sessions are queued, or the lifecycle itself when no session is attributed (yet)."""
+    for tup in ended_lifecycles(prev, obs):
+        ss = sessions_of(c, tup)
+        for ns, sid in ss:
+            if not (c.records / ns / f"session_{sid}" / "gate.json").exists():
+                note_pending(c, f"{ns}/{sid}", "lifecycle ended")
+        if not ss:
+            note_pending(c, f"{UNITS[tup[1]]}/lifecycle:{tup[4]}", "lifecycle ended without an attributed session",
+                         tuple=list(tup))
+
+
+def resolve_lifecycle(c: Ctx, key: str, entry: dict) -> Optional[dict]:
+    """A queued lifecycle: its sessions once attributed, or after SETTLE_S a durable FAILED record of a lifecycle
+    without a session."""
+    tup = entry.get("tuple") or []
+    ss = sessions_of(c, tup) if len(tup) == 5 else []
+    if ss:
+        for ns, sid in ss:
+            note_pending(c, f"{ns}/{sid}", "lifecycle ended")
+        drop_pending(c, key)
+        return None
+    if c.now() - entry["since"] < SETTLE_S:
+        return None
+    ns, inv = key.split("/lifecycle:", 1)
+    rec = {"tool": "stop_evidence.py", "namespace": ns, "lifecycle": tup, "pass": False,
+           "why": "an observed lifecycle ended with no session attributed to it within SETTLE_S", "t": c.now()}
+    write_atomic(c.records / ns / f"lifecycle_{inv}.json", dumps(rec))
+    if c.health_dir is not None and c.health_dir.is_dir():
+        write_atomic(c.health_dir / f"gate_{ns}_lifecycle_{inv}.json", dumps(rec))
+    drop_pending(c, key)
+    return rec
+
+
 def pending_stops(c: Ctx) -> list:
+    """The stops to collect: queued ones (pending.json) and every session stopped after the installation without a
+    record; each new one is queued (its settle timer starts)."""
     try:
         since = float((c.state_dir / "installed_at").read_text())
     except (OSError, ValueError):
         return []
-    out = []
     for ns in UNIT_OF:
         for d in sorted((c.raw / ns).glob("session_*")):
             sid = d.name[len("session_"):]
@@ -464,8 +603,8 @@ def pending_stops(c: Ctx) -> list:
                 continue
             m = manifest_of(c.raw, ns, sid)
             if m and isinstance(m.get("stopped_wall"), (int, float)) and m["stopped_wall"] >= since:
-                out.append((ns, sid))
-    return out
+                note_pending(c, f"{ns}/{sid}", "final manifest")
+    return sorted(k for k in jload(c.state_dir / "pending.json", {}) if "/lifecycle:" not in k)
 
 
 # ---------------------------------------------------------------- restart operation
@@ -554,15 +693,32 @@ def boundaries(c: Ctx, unit: str, old: str, new: str) -> dict:
     return out
 
 
-def observed_session(rec: Optional[dict], unit: str, pid: int, ticks: int) -> Optional[str]:
+def observed_session(rec: Optional[dict], unit: str, pid: int, ticks: int, boot: str) -> Optional[str]:
+    """The one session session_boot's record lists for this unit's process in this boot, else None (#181-R1)."""
     u = ((rec or {}).get("units") or {}).get(unit) or {}
-    if u.get("status") != "observed" or u.get("pid") != pid or u.get("start_ticks") != ticks:
+    if nodash((rec or {}).get("boot_id") or "") != boot or u.get("status") != "observed" or u.get("pid") != pid \
+            or u.get("start_ticks") != ticks:
         return None
     ss = [s for s in u.get("sessions") or [] if s.startswith(f"{UNITS[unit]}/session_")]
     return ss[0][len(f"{UNITS[unit]}/session_"):] if len(ss) == 1 else None
 
 
-def prechecks(c: Ctx, a, old_sid: str, unit: str) -> list:
+def last_coverage(c: Ctx, cov_dir: Path, ns: str, sid: str) -> dict:
+    """The session's status in the newest coverage hour of its namespace; ok only for an hour that ended at most 2 h
+    ago."""
+    files = sorted(cov_dir.glob(f"coverage_{ns}_[0-9]*.json"))
+    if not files:
+        return {"ok": False, "why": "no coverage file"}
+    h = files[-1].name[len(f"coverage_{ns}_"):-len(".json")]
+    try:
+        end = calendar.timegm(time.strptime(h, "%Y%m%d%H")) + 3600
+    except ValueError:
+        return {"ok": False, "why": f"unparsable {files[-1].name}"}
+    st = (((jload(files[-1], {}) or {}).get("sessions") or {}).get(f"session_{sid}") or {}).get("status")
+    return {"hour": h, "status": st, "ok": st == "ok" and c.now() - end <= 7200}
+
+
+def prechecks(c: Ctx, a, old_sid: str, unit: str, obs: dict) -> list:
     bad = []
     t = time.gmtime(c.now())
     if a.expect_session and a.expect_session != f"{UNITS[unit]}/{old_sid}":
@@ -577,66 +733,150 @@ def prechecks(c: Ctx, a, old_sid: str, unit: str) -> list:
             bad.append(f"inside {a.avoid} UTC")
     if a.min_free_bytes and shutil.disk_usage("/").free < a.min_free_bytes:
         bad.append("free space below the margin")
-    if a.aux_session:
-        rec = newest_sb(c.sb_dir)
-        u = ((rec or {}).get("units") or {}).get("recorder_v4_aux") or {}
-        if u.get("status") != "observed" or u.get("sessions") != [f"second/session_{a.aux_session}"]:
-            bad.append(f"the aux is not observed in session {a.aux_session}")
-        cap = capturing(c, "recorder_v4_aux", a.aux_session)
-        if not all(v["fresh"] for v in cap.values()):
-            bad.append(f"the aux is not capturing: {cap}")
+    if a.aux_session:                                           # the aux's LIVE lifecycle (#181-R1)
+        ux = obs["units"]["recorder_v4_aux"]
+        sid = observed_session(newest_sb(c.sb_dir), "recorder_v4_aux", ux["pid"], ux["start_ticks"], obs["boot_id"])
+        if ux["active"] != "active" or sid != a.aux_session:
+            bad.append(f"the aux is not active in its observed session {a.aux_session} (now {ux['active']}, {sid})")
+        else:
+            cap = capturing(c, "recorder_v4_aux", sid)
+            if not all(v["fresh"] for v in cap.values()):
+                bad.append(f"the aux is not capturing: {cap}")
+            if a.coverage_dir:
+                cov = last_coverage(c, Path(a.coverage_dir), "second", sid)
+                if not cov["ok"]:
+                    bad.append(f"the aux's last coverage hour is not ok: {cov}")
     return bad
 
 
+class Interrupted(Exception):
+    """A catchable TERM, HUP or INT during an operation (#181-R3)."""
+
+
+def op_stage(c: Ctx, op: dict, report: Optional[str], name: str, **kw) -> None:
+    """Record a stage durably (the operation's file in STATE_DIR/operations, and the caller's report)."""
+    op["stages"].append({"stage": name, "t": c.now(), **kw})
+    op.update(kw)
+    data = dumps(op)
+    write_atomic(c.state_dir / "operations" / f"{op['id']}.json", data)
+    if report:
+        write_atomic(Path(report), data)
+
+
+def same_lifecycles(a: Optional[dict], b: Optional[dict]) -> bool:
+    return a is not None and b is not None and a["boot_id"] == b["boot_id"] and all(
+        a["units"][u][k] == b["units"][u][k] for u in UNITS for k in ("pid", "start_ticks", "invocation", "active"))
+
+
 def operate(c: Ctx, a) -> tuple:
-    """--restart / --stop: (exit code, report)."""
+    """--restart / --stop: (exit code, the operation record).  Every stage is persisted before the next step: the
+    intent before the stop, the stop status before the start (#181-R3)."""
+    import signal
     unit = a.restart or a.stop
+    ns = UNITS[unit]
+    op = {"id": f"{int(c.now() * 1000)}_{unit}", "unit": unit, "namespace": ns,
+          "mode": "restart" if a.restart else "stop", "resize": bool(a.resize), "waiver": a.waiver, "stages": []}
     obs = observe(c.run, c.proc)
-    if obs is None:
-        return 1, {"error": "the units changed during the observation"}
-    u = obs["units"][unit]
-    old = observed_session(newest_sb(c.sb_dir), unit, u["pid"], u["start_ticks"])
-    if u["active"] != "active" or old is None:
-        return 3, {"precheck": [f"{unit} is not active in one observed session ({u})"]}
-    bad = prechecks(c, a, old, unit)
+    old = None
+    if obs is not None:
+        u = obs["units"][unit]
+        old = observed_session(newest_sb(c.sb_dir), unit, u["pid"], u["start_ticks"], obs["boot_id"])
+    if obs is None or obs["units"][unit]["active"] != "active" or old is None:
+        op_stage(c, op, a.report, "precheck_failed", precheck=[f"{unit} is not active in one observed session"])
+        return 3, op
+    op.update(old_session=old, old=obs["units"][unit], boot_id=obs["boot_id"])
+    bad = prechecks(c, a, old, unit, obs)
     if bad:
-        return 3, {"precheck": bad, "old_session": old}
+        op_stage(c, op, a.report, "precheck_failed", precheck=bad)
+        return 3, op
     record_lifecycle(obs, c.state_dir, c.health_dir, c.now(), force=True)
-    rep = {"unit": unit, "old_session": old, "old": u, "stop_command_wall": c.now()}
-    sr = None
-    try:                                                        # once the stop is issued, --restart always starts
-        rep["stop_rc"] = try_run(c, ["systemctl", "stop", unit], 300)
+    if not same_lifecycles(obs, observe(c.run, c.proc)):          # immediately before the stop: nothing changed
+        op_stage(c, op, a.report, "precheck_failed", precheck=["a unit's lifecycle changed just before the stop"])
+        return 3, op
+    op_stage(c, op, a.report, "stop_issued", stop_command_wall=c.now())
+    note_pending(c, f"{ns}/{old}", "operation", operation=op["id"])
+
+    def interrupted(signum, frame):
+        raise Interrupted(signum)
+    sigs = [s for s in (getattr(signal, n, None) for n in ("SIGTERM", "SIGHUP", "SIGINT")) if s is not None]
+    saved = {s: signal.signal(s, interrupted) for s in sigs}
+    try:
+        op_stage(c, op, a.report, "stopped", stop_rc=try_run(c, ["systemctl", "stop", unit], 300))
         sr = unit_show(unit, c.run)
         sr["t"] = c.now()
-        rep["stop_record"] = sr
-        if sr["invocation"] != u["invocation"]:
-            rep["error"] = "the unit's invocation changed during the stop"
+        op_stage(c, op, a.report, "stop_record", stop_record=sr)
     finally:
-        if a.restart:
-            rep["start_rc"] = try_run(c, ["systemctl", "start", unit], 120)
-            rep["start_command_wall"] = c.now()
-    if rep.get("stop_rc") or rep.get("start_rc"):
-        rep["error"] = f"systemctl stop {rep.get('stop_rc')!r}, start {rep.get('start_rc')!r}"
+        if a.restart:                                           # once the stop is issued, --restart always starts
+            for s in sigs:
+                signal.signal(s, signal.SIG_IGN)
+            try:
+                op_stage(c, op, a.report, "start_issued")
+            except Exception:  # noqa: BLE001  (a failed record never prevents the start)
+                pass
+            rc = try_run(c, ["systemctl", "start", unit], 120)
+            try:
+                op_stage(c, op, a.report, "started", start_rc=rc, start_command_wall=c.now())
+            except Exception:  # noqa: BLE001
+                pass
+        for s, h in saved.items():
+            signal.signal(s, h)
+    errs = []
+    if op.get("stop_rc"):
+        errs.append(f"systemctl stop {op['stop_rc']!r}")
+    if (op.get("stop_record") or {}).get("invocation") != op["old"]["invocation"]:
+        errs.append("no stop record, or the unit's invocation changed during the stop")
+    if a.restart and op.get("start_rc"):
+        errs.append(f"systemctl start {op['start_rc']!r}")
     o2 = observe(c.run, c.proc)
     if o2 is not None:
         record_lifecycle(o2, c.state_dir, c.health_dir, c.now())
-    waiver = {"session": a.waiver} if a.waiver else None
     g = None
     for _ in range(60):
-        g = collect(c, UNITS[unit], old, stop_record=sr, waiver=waiver, resize=bool(a.resize))
+        g = collect(c, ns, old)
         if g is not None:
             break
         c.sleep(2)
-    rep["gate"] = g
+    op_stage(c, op, a.report, "gated", gate_pass=None if g is None else g["pass"], errors=errs,
+             gate_waived=None if g is None else g["waived"])
     if c.release is not None:                                   # the wait below needs no lock: L runs meanwhile
         c.release()
-    if g is None or not g["pass"] or "error" in rep:
-        if a.restart:
-            rep["new_session"] = wait_new(c, unit, old, a.wait_new_s, rep)
-        return 2, rep
-    if a.stop:
-        return 0, rep
-    return (0 if wait_new(c, unit, old, a.wait_new_s, rep) else 4), rep
+    rc = 0 if g is not None and g["pass"] and not errs else 2
+    if a.restart:
+        new = wait_new(c, unit, old, a.wait_new_s, op)
+        op_stage(c, op, a.report, "new_session", new_session=new)
+        if rc == 0 and new is None:
+            rc = 4
+    op_stage(c, op, a.report, "done", rc=rc)
+    return rc, op
+
+
+def recover_ops(c: Ctx) -> list:
+    """Operations that ended between the stop and a successful start (#181-R3/R4).  The caller holds the lock, so
+    none is running.  A restart operation's unit is started if it is not active; a stop operation (RZ) is never
+    started here, only noted.  Each outcome is a durable stage; a recovery runs once per operation."""
+    out = []
+    for p in sorted((c.state_dir / "operations").glob("*.json")):
+        op = jload(p)
+        if not op:
+            continue
+        names = [s["stage"] for s in op.get("stages", [])]
+        if "stop_issued" not in names or "recovered" in names or "noted_incomplete" in names:
+            continue
+        if op.get("mode") == "restart" and "started" in names and op.get("start_rc") == 0:
+            continue
+        if op.get("mode") == "stop":
+            if "stop_record" not in names:
+                op_stage(c, op, None, "noted_incomplete")
+                out.append(op)
+            continue
+        st = unit_show(op["unit"], c.run)
+        if st["active"] in ("active", "activating", "reloading"):
+            op_stage(c, op, None, "recovered", found=st["active"], by="recovery")
+        else:
+            op_stage(c, op, None, "recovered", by="recovery", found=st["active"],
+                     recovery_start_rc=try_run(c, ["systemctl", "start", op["unit"]], 120))
+        out.append(op)
+    return out
 
 
 def try_run(c: Ctx, args: list, timeout: float):
@@ -646,25 +886,30 @@ def try_run(c: Ctx, args: list, timeout: float):
         return 0
     except subprocess.CalledProcessError as e:
         return e.returncode
+    except Interrupted:
+        raise
     except Exception as e:  # noqa: BLE001
         return type(e).__name__
 
 
-def wait_new(c: Ctx, unit: str, old: str, wait_s: float, rep: dict) -> Optional[str]:
-    """The new session once session_boot observes it and it is capturing (within wait_s), recorded in rep."""
-    deadline = c.now() + wait_s
+def wait_new(c: Ctx, unit: str, old: str, wait_s: float, op: dict) -> Optional[str]:
+    """The new session once session_boot observes it in this boot and it is capturing (within wait_s).  The time
+    session_boot first observed it is recorded separately (E0's five-minute criterion, #181-R1)."""
+    t0 = c.now()
+    deadline = t0 + wait_s
     while c.now() < deadline:
         o3 = observe(c.run, c.proc)
         if o3 is not None:
             v = o3["units"][unit]
-            new = observed_session(newest_sb(c.sb_dir), unit, v["pid"], v["start_ticks"])
+            new = observed_session(newest_sb(c.sb_dir), unit, v["pid"], v["start_ticks"], o3["boot_id"])
             if new and new != old:
+                op.setdefault("new_observed_after_s", c.now() - t0)
                 cap = capturing(c, unit, new)
                 if all(x["fresh"] for x in cap.values()):
-                    rep.update(new_session=new, new=v, capturing=cap, boundaries=boundaries(c, unit, old, new))
+                    op.update(new=v, capturing=cap, boundaries=boundaries(c, unit, old, new))
                     return new
         c.sleep(10)
-    rep["new_session_error"] = f"no new session observed capturing within {wait_s} s"
+    op["new_session_error"] = f"no new session observed capturing within {wait_s} s"
     return None
 
 
@@ -674,10 +919,12 @@ def main(argv: Optional[list] = None, c: Optional[Ctx] = None) -> int:
     g.add_argument("--cron", action="store_true")
     g.add_argument("--restart", choices=sorted(UNITS))
     g.add_argument("--stop", choices=sorted(UNITS))
+    g.add_argument("--recover", action="store_true")
     ap.add_argument("--resize", action="store_true")
     ap.add_argument("--waiver")
     ap.add_argument("--expect-session")
     ap.add_argument("--aux-session")
+    ap.add_argument("--coverage-dir")
     ap.add_argument("--window-min")
     ap.add_argument("--avoid")
     ap.add_argument("--min-free-bytes", type=int)
@@ -693,28 +940,43 @@ def main(argv: Optional[list] = None, c: Optional[Ctx] = None) -> int:
         return 0
     import fcntl                                               # Linux only; the module itself imports anywhere
     with open(LOCK if c.state_dir == STATE_DIR else c.state_dir / ".lock", "a") as lk:
-        if a.restart or a.stop:
-            fcntl.flock(lk, fcntl.LOCK_EX)                      # an operation waits for a cron run to finish
+        if a.restart or a.stop or a.recover:
+            fcntl.flock(lk, fcntl.LOCK_EX)                      # it waits for a cron run to finish
             c.release = lambda: fcntl.flock(lk, fcntl.LOCK_UN)
-            rc, rep = operate(c, a)
-            data = dumps(rep)
-            if a.report:
-                write_atomic(Path(a.report), data)
-            sys.stdout.write(data.decode())
+            if a.recover:
+                ops = recover_ops(c)
+                print(dumps([{k: o.get(k) for k in ("id", "unit", "mode", "stages")} for o in ops]).decode())
+                return 0
+            rc, op = operate(c, a)
+            sys.stdout.write(dumps(op).decode())
             return rc
         try:
             fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             print("stop_evidence: an operation or a previous run holds the lock; skipped")
             return 0
+        prev = (jload(c.state_dir / "state.json", {}) or {}).get("last")
         obs = observe(c.run, c.proc)
         if obs is not None:
+            queue_ended(c, prev, obs)
             record_lifecycle(obs, c.state_dir, c.health_dir, c.now())
-        for ns, sid in pending_stops(c):
+        for op in recover_ops(c):
+            print(f"stop_evidence: operation {op['id']}: {op['stages'][-1]}")
+        for key, entry in sorted(jload(c.state_dir / "pending.json", {}).items()):
+            if "/lifecycle:" in key:
+                r = resolve_lifecycle(c, key, entry)
+                if r is not None:
+                    print(f"stop_evidence: {key}: FAILED (no session attributed)")
+        for key in pending_stops(c):
+            ns, sid = key.split("/", 1)
             g = collect(c, ns, sid)
             if g is not None:
                 print(f"stop_evidence: {ns}/session_{sid}: G {'PASS' if g['pass'] else 'FAIL'} "
                       f"{[k for k, v in g['items'].items() if not v['pass']]}")
+        for ns in UNIT_OF:                                      # gated but not yet published (#181-R5)
+            for d in sorted((c.records / ns).glob("session_*")):
+                if (d / "gate.json").exists():
+                    publish(c, ns, d.name[len("session_"):])
     return 0
 
 

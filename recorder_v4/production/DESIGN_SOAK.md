@@ -400,3 +400,34 @@ does about them:
   - the journal query of S1's invocation returns exactly one "RAW SESSION NOT CLEAN" record (producers_stopped:
     only "stop BIN_TRADE" false, "producers" true, errors {}) and the exit-3 and failed records;
   - S1's sink predicate holds.
+
+**#181 (code review, commit 8de8a1f): REVISE** (Astra, header-verified).  B1 is accepted, with one qualification: a
+clean manifest and session_stop prove that the shutdown completed, not that no signal killed the process after those
+writes.  Direct exit-0 evidence needs the persisted stop status.  Five required changes, answered in #181r1:
+- 181-R1 (stop_evidence.py prechecks and operate; install_main_rev7.sh):
+  - the aux precheck uses the operation's fresh observation: the aux must be active, in the lifecycle session_boot's
+    newest record lists (same PID, start ticks and boot), and that session must be the expected one;
+  - observed_session binds the boot;
+  - a second observation, equal to the first, is required immediately before the stop;
+  - the aux's newest coverage hour must be ok and have ended at most 2 h earlier (--coverage-dir);
+  - E0 ends PENDING: --verify makes it done only when the new main session's first coverage hour lists it `ok`
+    (exit 5 while that hour is not written);
+  - the time until session_boot first observed the new session is recorded, separately from the capture wait, and
+    E0 requires it within 300 s.
+- 181-R2: every ended observed lifecycle is reconciled whether or not a final manifest exists: its PID, start ticks,
+  invocation or boot changed between two L observations.  Its sessions are queued in STATE_DIR/pending.json with a
+  durable settle timer.  A lifecycle with no attributed session after SETTLE_S gets a FAILED lifecycle record.
+- 181-R3:
+  - the operation record (STATE_DIR/operations/<id>.json and --report) is written at every stage, the intent before
+    the stop and the stop status before the start;
+  - catchable TERM, HUP and INT raise inside the operation, so the `finally` still starts the unit;
+  - a later collection takes the stop record, waiver and mode from that record;
+  - the next run holding the lock (or --recover) starts the unit of a restart operation that ended between its stop
+    and a successful start, once and recorded.  A stop operation (RZ) is only noted.
+- 181-R4: install_main_rev7.sh decides "no stop issued" from the record's durable stages AND an unchanged live
+  lifecycle (boot, PID, start ticks) with the unit active, never from the InvocationID.  Otherwise it never restores:
+  it runs stop_evidence.py --recover and reports, keeping restart_started.
+- 181-R5: publication is tracked by its own marker and retried every run from the committed evidence.  The archive
+  is reproducible (fixed times and owners, gzip mtime 0).
+Non-blocking, kept for later reviews: RZ must check both units and cgroups fresh at the handoff; future callers must
+not broaden the waiver beyond the E0 installer's pinned S2.

@@ -6,28 +6,35 @@
 # stop_evidence.py --restart (L, G): S2's stop is gated with the rev6e allowlist (E0 step 6), and the new session must
 # be observed capturing.
 # Serialized against aux_mem_watch (180r1-R2): its lock (/var/lib/rv4_auxwatch/.lock, fd 5) is held from before the
-# first change until this process exits.  The E0 step-4 rechecks (the aux's session and capture, the window minute,
-# the night hours, the disk margin) run under it, inside --restart, immediately before the stop.
-# Exit: 0 transition done; 1 STOP (nothing changed, or the files restored without a restart); 2 G failed or the new
-# session's code is not rev 7 (after the restart: a recorder fault, reported; the files stay rev 7); 4 the new session
-# was not observed capturing (reported).
-# --rollback: rev6e's files back and one gated restart (a rev 7 stop: the full G, no waiver); a failed precheck puts
-# rev 7 back and restarts nothing.  --recover: after a run that ended between its first change and its restart, the
-# old files back (no restart).
+# first change until this process exits.  The E0 step-4 rechecks run under it, inside --restart, immediately before the
+# stop: the aux's LIVE lifecycle bound to the boot, its capture, its last coverage hour ok (#181-R1), the window minute,
+# the night hours and the disk margin.
+# Exit: 0 restarted and gated, the transition PENDING its verification; 1 STOP (nothing changed, or the files restored
+# without a restart); 2 G failed, the new session's code is not rev 7, or it was not observed within 5 min (after the
+# restart: a recorder fault, reported; the files stay rev 7); 4 the new session was not observed capturing (reported).
+# Whether a stop was issued is decided by the operation record's durable stages and the main's recorded lifecycle
+# (boot, PID, start ticks), never by its InvocationID (#181-R4).  After an issued stop nothing is restored: the main
+# is started by stop_evidence.py --recover if it is not active, and the run is reported.
+# --verify: after the new main session's first coverage hour is written (its hour + 1 h 12 min), the transition is
+# done only when that hour lists the session `ok` (exit 0); 5 = not written yet; 2 = not ok.
+# --rollback (after --verify): rev6e's files back and one gated restart (a rev 7 stop: the full G, no waiver); a
+# failed precheck puts rev 7 back and restarts nothing.  --recover: after a run that ended between its first change and
+# its restart, the old files back (no restart).
 # The workstation first copies this script into /home/ubuntu/rv4_e0_incoming/.
-# Run as root: bash /home/ubuntu/rv4_e0_incoming/install_main_rev7.sh [--rollback | --recover]
+# Run as root: bash /home/ubuntu/rv4_e0_incoming/install_main_rev7.sh [--verify | --rollback | --recover]
 set -u -o pipefail
 umask 022
 R=/home/ubuntu/rv4; P=/home/ubuntu/rv4_7b; L=/home/ubuntu/rv4prod_records/install_main_rev7
 SE=/usr/local/lib/rv4prod/stop_evidence.py; WL=/var/lib/rv4_auxwatch/.lock; SBD=/var/lib/rv4_sessionboot
 ST=/var/lib/rv4_stopev; RAW=/srv/rv4prod/raw; CRON=/etc/cron.d/rv4-stop-evidence
+COV=/home/ubuntu/rv4_quality/coverage; PROC=/proc
 S2=1792650853_838b93e3
 LOCK_WAIT=${LOCK_WAIT:-600}
 FILES="make_v4.py raw_replay.py test_recorder_v4.py book_poller.py raw_capture.py recorder_v4_proposed.py"
-SE_PIN=df62efc45f9e6e091f8165b466e63ec7ea5e79065c638cad12f982f0a44ca502
+SE_PIN=f496e0e4e4e26826d93a57d333a7c44085e159e2d72d4ff267a5380ec4dbdb96
 P_SUMS=567e8c36d894cf81e821c2594a9aeb395b11ffdcfd81fddc51fcfe83c82c86d1
 REF=72b08394b764673dcf0366f8fa3865e78b3a03fa1eab2665301404a60234810c
-PRE="--window-min 4-9 --avoid 00:00-03:30 --min-free-bytes 8000000000"
+PRE="--coverage-dir $COV --window-min 4-9 --avoid 00:00-03:30 --min-free-bytes 8000000000"
 old() { case $1 in
   recorder_v4_proposed.py) echo bc2d6058d7dc657a716fb73ef1e292cd6feafcff2cfc571c027896bf53cfb30b;;
   raw_capture.py) echo fc16fd6a9a948cbc724f9494ab1c1370c5d02293623f75b237425a547aea02fa;;
@@ -93,10 +100,43 @@ f = sorted(glob.glob(sys.argv[1] + '/lifecycle_*.jsonl'))
 import os; sys.exit(0 if f and time.time() - os.path.getmtime(f[-1]) < 3700 else 1)" $ST
 }
 take_watch_lock() { exec 5>>$WL || return 1; flock -w $LOCK_WAIT 5; }
+lifecycle() {                           # the main's boot, PID and start ticks now
+  python3 -I -c "import sys
+pid, proc = int(sys.argv[1]), sys.argv[2]
+boot = open(proc + '/sys/kernel/random/boot_id').read().strip()
+try:
+    ticks = open(f'{proc}/{pid}/stat').read().rsplit(')', 1)[1].split()[19] if pid > 0 else '-'
+except OSError:
+    ticks = '-'
+print(boot, pid, ticks)" "$(systemctl show -p MainPID --value recorder_v4)" $PROC
+}
+stop_issued() {                         # the operation record says a stop was issued (or cannot be read: assume so)
+  [ -e $L/restart.json ] || return 1
+  python3 -I -c "import json, sys
+sys.exit(0 if any(s.get('stage') == 'stop_issued' for s in json.load(open(sys.argv[1]))['stages']) else 3)" \
+    $L/restart.json
+  case $? in 3) return 1;; *) return 0;; esac         # an unreadable record counts as issued
+}
+field() { python3 -I -c "import json, sys; print(json.load(open(sys.argv[1])).get(sys.argv[2]))" "$1" "$2"; }
 restore() {                             # the backups back, verified (no restart)
   [ -e $L/mutated ] || { date -u +%FT%TZ > $L/restored.ok; return 0; }
   put old $L && imports old && date -u +%FT%TZ > $L/restored.ok
 }
+
+if [ "${1:-}" = --verify ]; then         # #181-R1: done only after the new session's first coverage hour is ok
+  [ -e $L/transition_pending ] && [ ! -e $L/done ] || { echo "STOP: no pending transition in $L" >&2; exit 1; }
+  NEW=$(field $L/restart.json new_session) && [ -n "$NEW" ] || { echo "STOP: no new session in $L" >&2; exit 1; }
+  H=$(python3 -I -c "import sys, time
+print(time.strftime('%Y%m%d%H', time.gmtime(int(sys.argv[1].split('_')[0]))))" $NEW)
+  [ -e $COV/coverage_dev_$H.json ] || { echo "pending: coverage_dev_$H.json is not written yet"; exit 5; }
+  STATUS=$(python3 -I -c "import json, sys
+print(((json.load(open(sys.argv[1])).get('sessions') or {}).get('session_' + sys.argv[2]) or {}).get('status'))" \
+    $COV/coverage_dev_$H.json $NEW)
+  printf '{"hour": "%s", "session": "%s", "status": "%s", "t": "%s"}\n' $H $NEW $STATUS "$(date -u +%FT%TZ)" \
+    > $L/verify.json
+  [ "$STATUS" = ok ] || { echo "FAULT: the new session's first coverage hour $H is $STATUS (see $L)" >&2; exit 2; }
+  date -u +%FT%TZ > $L/done; echo "E0 done: the new main session $NEW's first coverage hour $H is ok"; exit 0
+fi
 
 if [ "${1:-}" = --recover ]; then
   [ -e $L/mutated ] && [ ! -e $L/restart_started ] && [ ! -e $L/restored.ok ] \
@@ -107,7 +147,7 @@ if [ "${1:-}" = --recover ]; then
 fi
 
 if [ "${1:-}" = --rollback ]; then
-  [ -e $L/done ] && [ ! -e $L/rolled_back.ok ] || { echo "STOP: no completed transition in $L to roll back" >&2; exit 1; }
+  [ -e $L/done ] && [ ! -e $L/rolled_back.ok ] || { echo "STOP: no verified transition in $L to roll back" >&2; exit 1; }
   at new && l_running || { echo "STOP: the package is not rev 7 at its pins, or L is not running" >&2; exit 1; }
   AUX=$(aux_session) || { echo "STOP: the aux is not observed in one session" >&2; exit 1; }
   take_watch_lock || { echo "STOP: aux_mem_watch's lock not obtained; nothing changed" >&2; exit 1; }
@@ -140,7 +180,7 @@ sources $S2 old || stop "S2's manifest does not name the rev6e code"
 AUX=$(aux_session) || stop "the aux is not observed in one session"
 echo "$AUX" > $L/aux_session
 take_watch_lock || stop "aux_mem_watch's lock not obtained within $LOCK_WAIT s"
-systemctl show -p InvocationID --value recorder_v4 > $L/invocation_before
+lifecycle > $L/lifecycle_before || stop "the main's lifecycle could not be read"
 die() {                                 # before the restart: the old files back, verified; never a restart
   echo "STOP: $*" >&2; echo "$*" >> $L/stopped.txt
   restore || echo "RESTORE INCOMPLETE: see $L" >&2
@@ -159,22 +199,41 @@ date -u +%FT%TZ > $L/restart_started
 python3 -I $SE --restart recorder_v4 --waiver dev/$S2 --expect-session dev/$S2 --aux-session $AUX $PRE \
   --report $L/restart.json > /dev/null
 rc=$?
+unchanged() {                          # no stop issued (durable stages) AND the same live lifecycle as before
+  ! stop_issued && [ "$(lifecycle)" = "$(cat $L/lifecycle_before)" ] && systemctl is-active --quiet recorder_v4
+}
+recover_main() {                        # a stop was (or may have been) issued: never restore; start the main if needed
+  echo "a stop may have been issued: no restore; stop_evidence.py --recover" >> $L/stopped.txt
+  python3 -I $SE --recover > $L/recover.json 2>&1
+  systemctl is-active --quiet recorder_v4 && echo "the main is active" >> $L/stopped.txt \
+    || echo "RECOVERY NEEDED: the main is not active" >> $L/stopped.txt
+}
 case $rc in
-  0) NEW=$(python3 -I -c "import json, sys; print(json.load(open(sys.argv[1]))['new_session'])" $L/restart.json)
+  0) NEW=$(field $L/restart.json new_session)
      sources "$NEW" new || { echo "the new session $NEW does not name the rev 7 code" >> $L/stopped.txt
                              echo "FAULT: the new session's code is not rev 7 (see $L)" >&2; exit 2; }
-     date -u +%FT%TZ > $L/done
-     echo "E0 done: S2 gated (waived: rev6e stop), new main session $NEW on rev 7; records in $L"; exit 0;;
-  3) rm -f $L/restart_started
-     restore && { echo "STOP: a precheck failed under the lock (see $L/restart.json); nothing was restarted; the old" \
-                       "files are back" >&2; exit 1; }
-     echo "RESTORE INCOMPLETE after a failed precheck: see $L" >&2; exit 1;;
+     python3 -I -c "import json, sys; o = json.load(open(sys.argv[1]))
+sys.exit(0 if isinstance(o.get('new_observed_after_s'), (int, float)) and o['new_observed_after_s'] <= 300 else 1)" \
+       $L/restart.json || { echo "the new session was not observed by session_boot within 5 min" >> $L/stopped.txt
+                            echo "FAULT: the new session was not observed within 5 min (see $L)" >&2; exit 2; }
+     date -u +%FT%TZ > $L/transition_pending
+     echo "E0 restarted and gated: S2 (waived: rev6e stop), new main session $NEW on rev 7.  PENDING: run --verify" \
+          "after its first coverage hour is written; records in $L"; exit 0;;
+  3) if unchanged; then
+       rm -f $L/restart_started
+       restore && { echo "STOP: a precheck failed under the lock (see $L/restart.json); nothing was restarted; the" \
+                         "old files are back" >&2; exit 1; }
+       echo "RESTORE INCOMPLETE after a failed precheck: see $L" >&2; exit 1
+     fi
+     recover_main; echo "FAULT: exit 3 but the main's lifecycle changed; see $L" >&2; exit 1;;
   2) echo "FAULT: S2's stop failed G beyond the allowlist, or a systemctl step failed (see $L/restart.json); the main" \
           "runs rev 7" >&2; exit 2;;
   4) echo "FAULT: the new main session was not observed capturing within the wait (see $L/restart.json)" >&2; exit 4;;
-  *) if [ "$(systemctl show -p InvocationID --value recorder_v4)" = "$(cat $L/invocation_before)" ]; then
+  *) if unchanged; then
        rm -f $L/restart_started
-       restore && { echo "STOP: stop_evidence.py failed before a restart (exit $rc); the old files are back" >&2; exit 1; }
+       restore && { echo "STOP: stop_evidence.py failed before any stop (exit $rc); the old files are back" >&2; exit 1; }
+       echo "RESTORE INCOMPLETE: see $L" >&2; exit 1
      fi
-     echo "FAULT: stop_evidence.py exit $rc and the restart state is not known to be unchanged; see $L" >&2; exit 1;;
+     recover_main
+     echo "FAULT: stop_evidence.py exit $rc after a stop may have been issued; nothing restored; see $L" >&2; exit 1;;
 esac

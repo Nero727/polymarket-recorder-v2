@@ -1,24 +1,31 @@
 #!/bin/bash
-# Offline harness for install_main_rev7.sh (QMS #180r1 E0) in a sandbox with the REAL flock: paths, pins and root-only
-# steps set by sed; systemctl, `install` and stop_evidence.py stubbed.  The stub stop_evidence.py writes the report
-# of a chosen outcome (FAKE_RC) and, on success, the new session's manifest.
-# Cases: A success; B the package not at its old pins; C a failed precheck (rc 3); D the new package does not import;
-# E G failed after the restart (rc 2); F aux_mem_watch's lock not obtained; G a signal during the install; H a kill
-# during the install, then --recover; K --rollback; M --rollback with a failed precheck; N stop_evidence.py failing
-# before (restored) and after (not restored) a restart; O the new session not naming rev 7.
+# Offline harness for install_main_rev7.sh (QMS #180r1 E0, revised at #181) in a sandbox with the REAL flock: paths,
+# pins and root-only steps set by sed; systemctl, `install`, /proc and stop_evidence.py stubbed.  The stub
+# stop_evidence.py writes the operation record of a chosen outcome (FAKE_RC, FAKE_STAGES) and, on success, the new
+# session's manifest; `--recover` is recorded and starts the main when FAKE_RECOVER_STARTS is set.
+# Cases: A success, pending its verification; B the package not at its old pins; C a failed precheck (rc 3); D the new
+# package does not import; E G failed after the restart (rc 2); F aux_mem_watch's lock not obtained; G a signal during
+# the install; H a kill during the install, then --recover; N1 a crash before any stage, the lifecycle unchanged ->
+# restored; N2 (#181-R4) stop done, start failed, then a crash: no restore, --recover, the record kept; N3 a crash with
+# no record but a changed lifecycle -> no restore; O the new session not naming rev 7; P not observed within 5 min;
+# V --verify (not written yet, ok, not ok); K --rollback after --verify; M --rollback with a failed precheck.
 # Linux (the box): bash test_install_main_rev7.sh, beside install_main_rev7.sh.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 FILES="make_v4.py raw_replay.py test_recorder_v4.py book_poller.py raw_capture.py recorder_v4_proposed.py"
 S2=1792650853_838b93e3
+NEWS=1793700000_bbbb0001
 fail=0
 check() { if eval "$2"; then echo "  ok   $1"; else echo "  FAIL $1"; fail=1; fi; }
 sha() { sha256sum "$1" | cut -c1-64; }
 setup() {
   SB=$(mktemp -d); export SB
-  R=$SB/home/rv4; P=$SB/home/rv4_7b; L=$SB/home/rv4prod_records/install_main_rev7
+  R=$SB/home/rv4; P=$SB/home/rv4_7b; L=$SB/home/rv4prod_records/install_main_rev7; COV=$SB/home/rv4_quality/coverage
   mkdir -p $R/.venv/bin $P $SB/bin $SB/lib $SB/var/auxwatch $SB/var/sb $SB/var/stopev $SB/raw/dev/session_$S2 \
-    $SB/cron.d $SB/home/rv4prod_records
+    $SB/cron.d $SB/home/rv4prod_records $COV $SB/proc/sys/kernel/random $SB/proc/513
+  echo d2137d07-1323-485e-946a-e008e7f6927a > $SB/proc/sys/kernel/random/boot_id
+  echo "513 (python) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 41266342 0 0" > $SB/proc/513/stat
+  echo 513 > $SB/pid
   ln -s "$(command -v python3)" $R/.venv/bin/python
   for f in $FILES; do echo "# old $f" > $R/$f; echo "# new $f" > $P/$f; done
   echo "STOP_FEED_S = 10.0" >> $P/recorder_v4_proposed.py
@@ -26,33 +33,42 @@ setup() {
   echo "# aux" > $P/rv4_aux.py; echo "# aux test" > $P/test_rv4_aux.py
   (cd $R && sha256sum -b $FILES ref_meta_outcome.py > SHA256SUMS)
   (cd $P && sha256sum -b $FILES ref_meta_outcome.py rv4_aux.py test_rv4_aux.py > SHA256SUMS)
-  echo '{"format":2,"units":{"recorder_v4":{"status":"observed","pid":5,"start_ticks":1,"sessions":["dev/session_'$S2'"]},"recorder_v4_aux":{"status":"observed","pid":6,"start_ticks":2,"sessions":["second/session_1793523702_49ba4271"]}}}' \
+  echo '{"format":2,"units":{"recorder_v4":{"status":"observed","pid":513,"start_ticks":41266342,"sessions":["dev/session_'$S2'"]},"recorder_v4_aux":{"status":"observed","pid":6,"start_ticks":2,"sessions":["second/session_1793523702_49ba4271"]}}}' \
     > $SB/var/sb/session_boot_20261101.jsonl
   echo '{"t":1}' > $SB/var/stopev/lifecycle_20261101.jsonl
   echo "* * * * * root x" > $SB/cron.d/rv4-stop-evidence
-  echo inv-old > $SB/inv
   cat > $SB/lib/stop_evidence.py <<'EOF'
 import json, os, sys
 sb = os.environ["SB"]
 open(sb + "/calls", "a").write(" ".join(sys.argv[1:]) + "\n")
+if "--recover" in sys.argv:
+    if os.environ.get("FAKE_RECOVER_STARTS"):
+        if os.path.exists(sb + "/inactive"):
+            os.remove(sb + "/inactive")
+    sys.exit(0)
 rc = int(os.environ.get("FAKE_RC", "0"))
 rep = sys.argv[sys.argv.index("--report") + 1]
-new = "1793700000_bbbb0001"
-if rc in (0, 2, 4) or os.environ.get("FAKE_RESTARTED"):
-    open(sb + "/inv", "w").write("inv-new\n")
+full = "stop_issued stopped stop_record start_issued started gated new_session done"
+stages = os.environ.get("FAKE_STAGES", {0: full, 2: full, 4: full, 3: "precheck_failed", 1: ""}[rc]).split()
+if rc in (0, 2, 4) or os.environ.get("FAKE_PID_CHANGE"):
+    open(sb + "/pid", "w").write("800\n")
+if os.environ.get("FAKE_DOWN"):
+    open(sb + "/pid", "w").write("0\n")
+    open(sb + "/inactive", "w").write("")
 if rc == 0:
-    d = sb + "/raw/dev/session_" + new
+    d = sb + "/raw/dev/session_" + os.environ["NEWS"]
     os.makedirs(d, exist_ok=True)
-    src = json.loads(os.environ["FAKE_SOURCES"])
-    json.dump({"sources_sha256": src}, open(d + "/session_manifest.json", "w"))
-json.dump({"new_session": new, "rc": rc}, open(rep, "w"))
+    json.dump({"sources_sha256": json.loads(os.environ["FAKE_SOURCES"])}, open(d + "/session_manifest.json", "w"))
+if stages:
+    json.dump({"new_session": os.environ["NEWS"], "rc": rc, "stages": [{"stage": s} for s in stages],
+               "new_observed_after_s": float(os.environ.get("FAKE_OBS", "30"))}, open(rep, "w"))
 sys.exit(rc)
 EOF
   cat > $SB/bin/systemctl <<'EOF'
 #!/bin/bash
 case "$1" in
   is-active) [ ! -e $SB/inactive ];;
-  show) cat $SB/inv;;
+  show) cat $SB/pid;;
   *) exit 1;;
 esac
 EOF
@@ -64,13 +80,14 @@ exec /usr/bin/install "$@"
 EOF
   chmod +x $SB/bin/*
   pins
-  python3 -c "import json, os, sys; import hashlib
+  python3 -c "import json, sys, hashlib
 h = lambda p: hashlib.sha256(open(p, 'rb').read()).hexdigest()
 d = sys.argv[1]
-m = {f: h(d + '/home/rv4/' + f) for f in ('recorder_v4_proposed.py', 'raw_capture.py', 'book_poller.py', 'ref_meta_outcome.py')}
+F = ('recorder_v4_proposed.py', 'raw_capture.py', 'book_poller.py', 'ref_meta_outcome.py')
+m = {f: h(d + '/home/rv4/' + f) for f in F}
 json.dump({'sources_sha256': m}, open(d + '/raw/dev/session_$S2/session_manifest.json', 'w'))
-n = {f: h(d + '/home/rv4_7b/' + f) for f in ('recorder_v4_proposed.py', 'raw_capture.py', 'book_poller.py', 'ref_meta_outcome.py')}
-open(d + '/sources_new', 'w').write(json.dumps(n)); open(d + '/sources_old', 'w').write(json.dumps(m))" $SB
+open(d + '/sources_new', 'w').write(json.dumps({f: h(d + '/home/rv4_7b/' + f) for f in F}))
+open(d + '/sources_old', 'w').write(json.dumps(m))" $SB
 }
 pins() {                                # the installer with the sandbox's paths and the files' pins
   python3 - $HERE/install_main_rev7.sh $SB <<'EOF'
@@ -80,8 +97,8 @@ s = src.read_text()
 for a, b in (("/home/ubuntu", f"{sb}/home"), ("/var/lib/rv4_auxwatch", f"{sb}/var/auxwatch"),
              ("/var/lib/rv4_sessionboot", f"{sb}/var/sb"), ("/var/lib/rv4_stopev", f"{sb}/var/stopev"),
              ("/usr/local/lib/rv4prod", f"{sb}/lib"), ("/srv/rv4prod/raw", f"{sb}/raw"), ("/etc/cron.d", f"{sb}/cron.d"),
-             ('[ "$(id -u)" = 0 ]', "true"), ("install -m 644 -o ubuntu -g ubuntu", "install -m 644"),
-             ("chown ubuntu:ubuntu", "true")):
+             ("PROC=/proc", f"PROC={sb}/proc"), ('[ "$(id -u)" = 0 ]', "true"),
+             ("install -m 644 -o ubuntu -g ubuntu", "install -m 644"), ("chown ubuntu:ubuntu", "true")):
     s = s.replace(a, b)
 h = lambda p: hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest()
 R, P = f"{sb}/home/rv4", f"{sb}/home/rv4_7b"
@@ -101,17 +118,20 @@ s = re.sub(r"REF=\S+", f"REF={h(R + '/ref_meta_outcome.py')}", s)
 pathlib.Path(f"{sb}/install.sh").write_text(s)
 EOF
 }
-inst() { PATH=$SB/bin:$PATH LOCK_WAIT=${LW:-20} FAKE_SOURCES=${FS:-$(cat $SB/sources_new)} bash $SB/install.sh "$@" \
-           > $SB/out.txt 2>&1; echo $?; }
+inst() { PATH=$SB/bin:$PATH LOCK_WAIT=${LW:-20} NEWS=$NEWS FAKE_SOURCES=${FS:-$(cat $SB/sources_new)} \
+           bash $SB/install.sh "$@" > $SB/out.txt 2>&1; echo $?; }
 olds() { for f in $FILES; do [ "$(cat $R/$f)" = "# old $f" ] || return 1; done; (cd $R && sha256sum -c --quiet SHA256SUMS); }
 news() { for f in $FILES; do cmp -s $P/$f $R/$f || return 1; done; ! grep -q rv4_aux $R/SHA256SUMS \
            && (cd $R && sha256sum -c --quiet --strict SHA256SUMS); }
 restarted() { [ -e $SB/calls ] && grep -q -- "--restart recorder_v4" $SB/calls; }
+recovered() { [ -e $SB/calls ] && grep -q -- "--recover" $SB/calls; }
+coverage() { echo "{\"sessions\": {\"session_$NEWS\": {\"status\": \"$1\"}}}" > $COV/coverage_dev_$(python3 -c \
+               "import time; print(time.strftime('%Y%m%d%H', time.gmtime(${NEWS%%_*})))").json; }
 
-echo "A: success"
+echo "A: success -> restarted and gated, pending its verification"
 setup; rc=$(inst)
-check "exit 0, done, rev 7 installed, the waiver and every precheck passed to --restart" \
-  '[ "$rc" = 0 ] && [ -e $L/done ] && news && grep -q -- "--waiver dev/$S2 --expect-session dev/$S2 --aux-session 1793523702_49ba4271 --window-min 4-9 --avoid 00:00-03:30 --min-free-bytes 8000000000" $SB/calls'
+check "exit 0, transition_pending, not done, rev 7, the waiver and every precheck passed to --restart" \
+  '[ "$rc" = 0 ] && [ -e $L/transition_pending ] && [ ! -e $L/done ] && news && grep -q -- "--waiver dev/$S2 --expect-session dev/$S2 --aux-session 1793523702_49ba4271 --coverage-dir $SB/home/rv4_quality/coverage --window-min 4-9 --avoid 00:00-03:30 --min-free-bytes 8000000000" $SB/calls'
 rm -rf $SB
 
 echo "B: the package is not at its old pins -> STOP, nothing changed"
@@ -126,14 +146,13 @@ rm -rf $SB
 
 echo "D: the new package does not import -> the old files back, no restart"
 setup; echo "raise SystemExit(3)" >> $P/recorder_v4_proposed.py
-(cd $P && sha256sum -b $FILES ref_meta_outcome.py rv4_aux.py test_rv4_aux.py > SHA256SUMS); pins
-rc=$(inst)
+(cd $P && sha256sum -b $FILES ref_meta_outcome.py rv4_aux.py test_rv4_aux.py > SHA256SUMS); pins; rc=$(inst)
 check "exit 1, the old files, restored.ok, no restart" '[ "$rc" = 1 ] && olds && [ -e $L/restored.ok ] && ! restarted && grep -q "does not import" $L/stopped.txt'
 rm -rf $SB
 
 echo "E: G fails after the restart -> exit 2, rev 7 stays (no automatic rollback)"
 setup; rc=$(FAKE_RC=2 inst)
-check "exit 2, rev 7, not done" '[ "$rc" = 2 ] && news && [ ! -e $L/done ]'
+check "exit 2, rev 7, not pending" '[ "$rc" = 2 ] && news && [ ! -e $L/transition_pending ]'
 rm -rf $SB
 
 echo "F: aux_mem_watch's lock is not obtained -> STOP, nothing changed"
@@ -151,28 +170,46 @@ setup; echo 3 > $SB/kill_at; echo KILL > $SB/kill_sig; rc=$(inst); rm -f $SB/kil
 check "the kill left a change; --recover exit 0 with the old files, no restart" '[ "$rc" != 0 ] && [ "$rc2" = 0 ] && olds && ! restarted'
 rm -rf $SB
 
-echo "K: --rollback after a success -> rev6e back, one gated restart without the waiver"
-setup; rc=$(inst); rc2=$(FS="$(cat $SB/sources_old)" inst --rollback)
-check "exit 0 twice, the old files, rolled_back.ok, no waiver on the rollback restart" \
-  '[ "$rc" = 0 ] && [ "$rc2" = 0 ] && olds && [ -e $L/rolled_back.ok ] && [ "$(grep -c -- --restart $SB/calls)" = 2 ] && [ "$(grep -c -- --waiver $SB/calls)" = 1 ]'
-rm -rf $SB
-
-echo "M: --rollback with a failed precheck -> rev 7 back, nothing restarted"
-setup; rc=$(inst); rc2=$(FAKE_RC=3 inst --rollback)
-check "exit 1, rev 7, not rolled back" '[ "$rc" = 0 ] && [ "$rc2" = 1 ] && news && [ ! -e $L/rolled_back.ok ]'
-rm -rf $SB
-
-echo "N: stop_evidence.py fails before a restart -> restored; after one -> not restored"
+echo "N1: a crash before any stage, the lifecycle unchanged -> restored"
 setup; rc=$(FAKE_RC=1 inst)
-check "exit 1, the old files (the invocation did not change)" '[ "$rc" = 1 ] && olds && [ -e $L/restored.ok ]'
+check "exit 1, the old files, restored.ok, no --recover" '[ "$rc" = 1 ] && olds && [ -e $L/restored.ok ] && ! recovered'
 rm -rf $SB
-setup; rc=$(FAKE_RC=1 FAKE_RESTARTED=1 inst)
-check "exit 1, rev 7 kept, FAULT reported" '[ "$rc" = 1 ] && news && grep -q "FAULT" $SB/out.txt'
+
+echo "N2: stop done, start failed, then a crash (#181-R4) -> no restore, --recover, the record kept"
+setup; rc=$(FAKE_RC=1 FAKE_STAGES="stop_issued stopped stop_record start_issued started" FAKE_DOWN=1 FAKE_RECOVER_STARTS=1 inst)
+check "exit 1, rev 7 kept, restart_started kept, --recover called, the main active again" \
+  '[ "$rc" = 1 ] && news && [ -e $L/restart_started ] && [ ! -e $L/restored.ok ] && recovered && [ ! -e $SB/inactive ] && grep -q "FAULT" $SB/out.txt'
+rm -rf $SB
+
+echo "N3: a crash with no record but a changed lifecycle -> no restore"
+setup; rc=$(FAKE_RC=1 FAKE_PID_CHANGE=1 inst)
+check "exit 1, rev 7 kept, --recover called" '[ "$rc" = 1 ] && news && recovered && [ ! -e $L/restored.ok ]'
 rm -rf $SB
 
 echo "O: the new session does not name rev 7 -> exit 2"
 setup; rc=$(FS="$(cat $SB/sources_old)" inst)
-check "exit 2, not done" '[ "$rc" = 2 ] && [ ! -e $L/done ] && grep -q "not rev 7" $SB/out.txt'
+check "exit 2, not pending" '[ "$rc" = 2 ] && [ ! -e $L/transition_pending ] && grep -q "not rev 7" $SB/out.txt'
+rm -rf $SB
+
+echo "P: the new session not observed within 5 min -> exit 2"
+setup; rc=$(FAKE_OBS=301 inst)
+check "exit 2, not pending" '[ "$rc" = 2 ] && [ ! -e $L/transition_pending ] && grep -q "5 min" $SB/out.txt'
+rm -rf $SB
+
+echo "V: --verify: not written yet, then not ok, then ok"
+setup; rc=$(inst); rc1=$(inst --verify); coverage unknown; rc2=$(inst --verify); coverage ok; rc3=$(inst --verify)
+check "5 pending, 2 not ok, 0 done" '[ "$rc" = 0 ] && [ "$rc1" = 5 ] && [ "$rc2" = 2 ] && [ "$rc3" = 0 ] && [ -e $L/done ]'
+rm -rf $SB
+
+echo "K: --rollback after --verify -> rev6e back, one gated restart without the waiver"
+setup; rc=$(inst); coverage ok; rcv=$(inst --verify); rcn=$(FS="$(cat $SB/sources_old)" inst --rollback)
+check "exit 0, the old files, rolled_back.ok, no waiver on the rollback restart" \
+  '[ "$rc" = 0 ] && [ "$rcv" = 0 ] && [ "$rcn" = 0 ] && olds && [ -e $L/rolled_back.ok ] && [ "$(grep -c -- --restart $SB/calls)" = 2 ] && [ "$(grep -c -- --waiver $SB/calls)" = 1 ]'
+rm -rf $SB
+
+echo "M: --rollback with a failed precheck -> rev 7 back, nothing restarted"
+setup; rc=$(inst); coverage ok; rcv=$(inst --verify); rcn=$(FAKE_RC=3 inst --rollback)
+check "exit 1, rev 7, not rolled back" '[ "$rcn" = 1 ] && news && [ ! -e $L/rolled_back.ok ]'
 rm -rf $SB
 
 [ $fail = 0 ] && echo "ALL PASS" || { echo "FAILURES"; exit 1; }
