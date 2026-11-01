@@ -1,0 +1,98 @@
+# Disk space: what uses it, what can be saved (design for QMS #178)
+
+The operator's request (2026-11-01): "Why not just keep [the backup's data] for a day, check if it's needed, and delete
+it if not?", then "Have Astra look at it as well, and then build a solution that would save disk space."  Drive is now
+400 GiB (304 GiB free).  The box has 51 GB (17 GB free) and its aux guard trips at 6 GB.
+
+## Measurements (2026-11-01, read-only)
+
+**Drive, our folders.**
+- Recorder v4 raw dev S2 (since 10-22): 28.99 GB.  Its sealed daily volume is 1.88-3.60 GiB, depending on market
+  activity (10-26..10-31 dev seals).
+- Recorder v4 raw second: 5.10 GB in total since 10-15.
+- Recorder v4 quality: 5.76 GB.  Of that, labels are 3.74 GB (1,564 files), pm_chain 1.22 GB and segments 0.58 GB.
+- Daily growth: main ~2.8 GiB, backup ~0.4 GiB, quality ~0.36 GiB.  That is ~3.5 GiB/day, so ~87 days of room.
+
+**Box.**
+- The quality tree is 6.0 GB and is never pruned, so it grows ~0.4 GB/day: labels 3.5 GB, pm_chain 1.5 GB (of which
+  the _rpc evidence files are 1.2 GB), segments 0.55 GB.
+- Main raw waits for the 00:35 upload: up to one day, 1.9-3.6 GiB.
+- Full backup chunks wait for stage 3 at 02:15: 2.1-2.8 GiB/day.
+- The main recorder's old-format log (/var/lib/polybot_recorder/raw_v4) reaches ~2.5 GB uncompressed by midnight and
+  is gzipped to ~130 MB at rotation.  Task 7 is retired, so it is no longer uploaded or deleted.
+- The aux guard tripped at 00:00 on 10-31: the daily low comes just before the 00:35 sync.
+
+**Compression tests.**
+- A label (24,659,411 bytes) gzipped at -6 is 942,545 bytes (26x smaller).
+- One main pm chunk (26,337,444 bytes at gzip -6; 268 MB raw), at 50% of one core:
+  - gzip -9: 24,903,405 bytes (-5%), 21 s;
+  - zstd -19: 19,179,635 bytes (-27%), 472 s.
+
+## Findings
+- **F-a The operator's idea already exists for the backup: stage 3 (#124).**
+  - A full backup chunk is kept until its reference pair is complete and on Drive md5-equal, with its witnesses
+    there, and the daily remote rebuild has passed.  It is then deleted, about a day after it was written.
+  - The reference pair is ~10% of the chunk: ~99.9% of backup payloads are byte-identical to the main's.
+  - What remains on Drive, ~0.4 GB/day, is the backup's own content (residual payloads, spot, ctrl).  This is what
+    the union and the restore test need.
+  - Dropping more of it saves at most ~0.3 GB/day and breaks the union's re-verification.  Not proposed.
+- **F-b The main raw stream dominates Drive (~80%) and cannot be recompressed on this box.**
+  - zstd -19 saves 27% but costs ~8 CPU-minutes per chunk.  At ~90 chunks/day that is ~12 CPU-hours a day on a
+    t3.small.  gzip -9 saves 5%.
+  - Not proposed.  The long-run remedy for Drive is a retention or archive policy, which is a separate design before
+    Drive fills (~late January).
+- **F-c The box loses margin to quality files that only grow, and to the old-format log.**  D1-D3 address these.
+
+## Proposal
+**D1. Labels stored gzip-compressed, with an unchanged identity.**
+- A label's identity stays its LOGICAL name eligibility_<H>_v<k>.json plus the sha256 of its JSON content (the
+  decompressed bytes).  For every existing label that equals today's file sha256, so the supersession chain,
+  summaries' pins (historical reads) and exports keep matching.
+- Storage form: eligibility_<H>_v<k>.json.gz, gzip with mtime 0.
+- eligibility.py writes .json.gz.  versions() / LABEL_RE in eligibility.py and rv4_research.py accept both forms.
+  If one version exists in both forms, it is `invalid` unless the content sha256 is equal.
+- sha256() of a label, everywhere (supersedes, label_for, as_of pins), is the content hash.  valid_label compares
+  supersedes.file with the logical name.  eligibility_run.sh uploads *.json.gz (--immutable).
+- One-time conversion (convert_labels.py), under the eligibility flock:
+  1. Per file: write .json.gz.tmp, decompress it and require sha256 equal to the .json's file sha256, rename it.
+  2. Upload the .gz files and md5-check them on Drive.
+  3. Only then delete the .json (box and Drive, permanently), one ledger line per file.
+- Effect: box 3.5 -> ~0.15 GB; Drive 3.7 -> ~0.15 GB; growth ~0.23 -> ~0.01 GB/day.  F1's rebuild churn still costs
+  CPU but ~1 MB per version instead of ~25 MB.
+
+**D2. Local pm_chain RPC evidence pruned once on Drive.**
+- Nightly: a pm_chain_<W>_rpc_<attempt>.jsonl.gz older than 7 days is deleted from the box when its Drive copy
+  (quality/pm_chain) is md5-equal.  One ledger line per file.
+- Reports (pm_chain_<W>.json, which labels bind) and coverage labels stay local.  Nothing reads an rpc file after its
+  report is written: pm_chain_check.py writes it once and the report names it.
+- Effect: box -1.1 GB now, -0.08 GB/day.
+
+**D3. The old-format log's closed files deleted daily** (operator decision 2026-11-01: Task 7 data not used is deleted).
+- Nightly at 03:00: every /var/lib/polybot_recorder/raw_v4/recorder_*.jsonl.gz that no process holds open is deleted
+  as its owner, with a ledger line (name, size, sha256).
+- The live file is never touched.  Ending the writer itself is a main-recorder change, so it waits for the next
+  recorder upgrade.
+
+**D4. Operator actions, outside this build.**
+- Grow the EBS volume by 20 GB (~$2/month; growpart + resize2fs online).
+- On the operator's yes, delete obsolete box files: old VS Code server copies (~3 GB), Docker images (Docker
+  disabled, 1.9 GB) and the 10-10 recorder test runs /srv/rv4 (1.2 GB).
+- A new service_check baseline, after trades_sidecar was stopped and disabled on 11-01.
+
+**Net effect.**
+- Box: ~+4.7 GB now, and growth of the quality tree drops from ~0.4 to ~0.1 GB/day.  With D4: ~+30 GB.
+- Drive: -3.6 GB now and ~-0.22 GiB/day (~92 days of room).
+
+**Install** (the install_labels_p3 pattern):
+- pinned files, the eligibility flock held, a verified restore of the old files on failure;
+- conversion dry-run first;
+- harness: both label forms, the conversion's equality check, the supersession chain across the conversion,
+  historical pins from an existing summary resolved after conversion.
+
+## Questions for Astra (#178)
+- Q1 Is F-a right: does stage 3 already implement "keep a day, check, delete" for the backup?  Is any further backup
+  reduction admissible or worth it?
+- Q2 D1's identity rule and conversion: does anything (pins, supersession, exports, summaries, the .stats cache)
+  break or reuse stale evidence?
+- Q3 D2 and D3: safe as specified?
+- Q4 Anything here that could lose or mislabel data, or endanger the recorders or the restore?
