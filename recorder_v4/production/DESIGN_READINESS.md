@@ -239,3 +239,31 @@ CLAIM_SCOPE becomes per use.  Binance exports say "only messages Binance sent an
   capacity remedy and proof?
 - Q3 Is the resize procedure safe?
 - Q4 Anything that could lose or mislabel data, or endanger the recorders or the restore?
+
+**#179r1: APPROVE WITH CHANGES** (Astra, header-verified, commit 32f99b8).  R1, R2, R4 and R5 are answered.  One
+required change, 179r1-R1, to the resize gate (R3), adopted:
+- Before the console stop, for BOTH old sessions, these must hold and be persisted:
+  - the unit is inactive with no remaining unit processes;
+  - the main exit succeeded (status 0);
+  - the final manifest has clean: true and empty cleanup_errors;
+  - the full clean-sink predicate holds (raw_capture.py:637-644): no failures or loss; accounting closed; no queued,
+    inflight, pending or compression work; no live sink workers.
+- Anything missing or failed HALTS the resize and is recorded as an incident.  Sink counters never stand in for a
+  producer stop.
+**Consequence (measured 11-01).**
+- The running main recorder (rev6e, /home/ubuntu/rv4, bc2d6058) cannot pass this gate.  Its own stop record on 10-22
+  says producers_stopped {"stop BIN_TRADE": false}, exit 3, clean: false.  Its feed-stop timeout is 2 s.
+- The rev 7 package (/home/ubuntu/rv4_7b), which the aux runs, carries a main recorder with STOP_FEED_S 10 s within
+  SHUTDOWN_TOTAL_S 170 s (the unit's TimeoutStopSec is already 180).  All 11 stopped aux sessions on rev 7 ended
+  clean: true.
+- So a main-recorder upgrade to rev 7 comes first, as its own planned transition whose rev6e stop is recorded as a
+  known incident with its sink evidence.  It is designed and reviewed in #180.  The resize gate and S4 apply only to
+  rev 7 stops.
+Non-blocking, adopted:
+- "Common gap" means the conservative interruption envelope.  Each recorder's interval is kept, and their
+  intersection is reported separately.
+- "No 2 GiB remedy" is withdrawn as an impossibility claim.  F3 stays open without A or another reviewed remedy, and
+  the raised caps install only with A.
+- peak_mib is planned instrumentation.  A missing reading is never a peak below the cap.  Signal 9 alone is not an
+  OOM cause.
+- R5's tests also cover an unchecked day row against a checked report, and evidence that appears late.
