@@ -1,4 +1,4 @@
-# Main recorder on rev 7, stop evidence, resize, and the declared seven-day soak (design revision 1, QMS #180r1)
+# Main recorder on rev 7, stop evidence, resize, and the declared seven-day soak (revision 2, approved at #180r1)
 
 Revision 1 answers #180 (REVISE, 180-R1..R7).  Your rulings: #176 R1/R2; #177 Q2 (one common interval, declared in
 advance; S4 on day 4; safe closure; R2 finalization) and Q4 (the S6 contents); #179r1 (the resize gate, 179r1-R1,
@@ -42,16 +42,26 @@ pins).
    - L (below) installed and observing both units;
    - both units active, and the main's current session S2 (1792650853_838b93e3) with its sources_sha256 equal to the
      rev6e pins (recorder_v4_proposed.py bc2d6058, raw_capture.py fc16fd6a, book_poller.py f35ec39e,
-     ref_meta_outcome.py 72b08394).  S2 is the ONLY session the known-incident rule of step 4 may apply to;
+     ref_meta_outcome.py 72b08394).  S2 is the ONLY session the known-incident rule of step 6 may apply to;
    - the aux's current session observed by session_boot, capturing (pmb and spot envelopes within 60 s), and its last
      coverage hour ok;
    - outside 00:00-03:30 UTC, and between minutes 4 and 9 of a 15-minute window;
    - box free space above the aux guard plus 2 GB;
    - the six source files in rv4_7b at their pins.
-2. Back up the six files and SHA256SUMS, install the pinned bytes, write the manifest, and check it.  Then an import
+2. Take aux_mem_watch's lock (/var/lib/rv4_auxwatch/.lock, waiting up to 10 min; 180r1-R2).  It is held until the
+   new main session is observed capturing, and released on every exit path (trap).  Without it there is no change.
+3. Back up the six files and SHA256SUMS, install the pinned bytes, write the manifest, and check it.  Then an import
    check with the unit's interpreter.  Any failure restores and verifies the backups, and nothing is restarted.
-3. `systemctl restart recorder_v4`.
-4. Evidence (transition_<ts>.json):
+4. Immediately before the restart, under the lock, recheck:
+   - the aux's current session is the one observed in step 1, and it is capturing (pmb and spot envelopes within
+     60 s);
+   - outside 00:00-03:30 and minute 4-9 of a window;
+   - the disk margin.
+   If any fails: restore and verify the backups, do not restart, release the lock, and report.
+5. `systemctl restart recorder_v4`.  Then wait until session_boot observes the new main session and it is capturing
+   (pm and spot envelopes within 60 s); release the lock.  On a timeout (10 min): report, and keep the lock until the
+   report is written.
+6. Evidence (transition_<ts>.json):
    - S2's stop through G.  The known-incident rule ("rev6e stop", #179r1) is an ALLOWLIST of exactly three failed G
      items, waived only for S2:
      - the exit status is 3 (not 0);
@@ -70,7 +80,8 @@ pins).
      coverage hour ok;
    - the gap per stream: S2's last envelope to the new session's first, by m (the same boot, so the same
      CLOCK_MONOTONIC) and by wall time.
-5. Rollback: restore the backups and restart.  That stop is a rev 7 stop, gated as in E3.
+7. Rollback and recover: restore the backups and restart, under the same watch lock and the same step-4 rechecks.
+   That stop is a rev 7 stop, gated as in E3.
 F2: this restart also resets the main's memory headroom (62 MiB on 11-01; the trigger is 40 MiB).
 
 ## L. Lifecycle and stop evidence (stop_evidence.py; root, cron every minute)
@@ -78,8 +89,9 @@ F2: this restart also resets the main's memory headroom (62 MiB on 11-01; the tr
   - the boot id;
   - MainPID and InvocationID (`systemctl show`);
   - the process start ticks (/proc/PID/stat field 22).
-  A record is appended to lifecycle_<YYYYMMDD>.jsonl when the observation changes, and at least hourly.  A unit
-  without a process is `inactive`.
+  Each record also keeps the unit's ActiveState and SubState: no MainPID is not taken to mean inactive (a unit can be
+  activating, deactivating or failed).  A record is appended to lifecycle_<YYYYMMDD>.jsonl when the observation
+  changes, and at least hourly.
 - **Stop collection**, in the run that first sees a stopped session (its manifest has stopped_wall) without a stop
   record.  It copies into /home/ubuntu/rv4prod_records/stops/<namespace>/<session>/:
   - session_manifest.json;
@@ -95,7 +107,8 @@ F2: this restart also resets the main's memory headroom (62 MiB on 11-01; the tr
 1. **Attribution.**  session_boot's observed records list the session under exactly one (boot, unit, PID, start
    ticks), with no conflict.  Missing or ambiguous attribution fails.
 2. **Lifecycle.**
-   - Exactly one L record has that (boot, unit, PID, start ticks), and it gives the invocation X.
+   - The L records with that (boot, unit, PID, start ticks) give exactly one distinct invocation X.  Repeated
+     identical observations are allowed; a conflict fails, and so does a lifecycle L never observed.
    - In that boot's journal there is exactly one "Main process exited" record of the unit with INVOCATION_ID X,
      EXIT_CODE exited, and EXIT_STATUS 0.
    - The old lifecycle has ended: X's stop record is present, and no process with that PID and start ticks exists.
@@ -186,21 +199,40 @@ E0, with both recorders on rev 7 (resize_outage.sh):
   - a recorder, unit, capture-configuration or retention change: the soak fails and is declared again.
 
 ## E2. Daily criteria (soak_check.py), per soak day D
-It runs twice: at 04:30 the next day (after seals, sync and stage 3), and again after D's last deadline (D + 2 days).
-It writes soak/day_<D>.json: per criterion pass, fail or pending, with its evidence files and sha256.  A failure is
-never later turned into a pass.
+It runs at 04:30 the next day (after seals, sync and stage 3), and again after each later deadline of D's evidence:
+the labels of D's last hour are due at D 00:00 + 52 h, and union criteria are due 24 h after their sessions close
+(revisited until resolved).  It writes soak/day_<D>.json: per criterion pass, fail or pending, with its evidence
+files and sha256.  A failure is never later turned into a pass.
 - **Capture, reconciled per namespace and expected hour H against EVERY session (180-R4).**
   - The sessions of H are every session whose capture span intersects H, together with every lifecycle in L or
     session_boot that was alive in H.  A lifecycle without a session, or a session without coverage for an hour it
     intersects, fails.
   - Every session-hour has coverage with status `ok`.
-  - Per required feed, the captured time is the union of the sessions' connection epochs (coverage feeds: open to
-    term, within the sink span).  For the Polymarket feeds the epochs are per registered market of each window.
-  - The uncovered spans of H (and of each window) are what that union leaves out, plus any absent window.
-  - Every uncovered span must lie inside the MEASURED gap of a planned restart: from the old session's last envelope
-    to the new session's first, per stream, bound to a restart record whose old session passed G.  Anything else
-    fails as a recorder or data fault.  No whole hour is exempt.
-  - Every window and leg touched by any uncovered span, planned or not, is listed as affected exposure.
+  - Each stream maps to the coverage feeds that give its availability evidence (180r1-R1):
+    - dev: pm -> PM:<market> of each registered window; spot -> BIN, BIN_TRADE and CB; ref -> POLYBOLT.  These are
+      websocket feeds with heartbeat-tracked connection epochs and timelines;
+    - dev: book -> BOOK (REST poll and http records); meta -> clob, clob_markets and gamma (http records); outcome
+      -> ledger (http and status records).  These are acquisition feeds: their evidence is the attempts at their
+      cadence;
+    - second: pmb -> PMB:<market>; spot -> BIN_TRADE;
+    - ctrl: the session's own lifetime (sink span).
+    Silence alone is neither a disconnect nor proof of complete capture.  This availability evidence is kept
+    separate from the readers' data predicates (eligibility), which it never replaces.
+  - Per required feed, the available time is the union of the sessions' connection epochs (websocket feeds) or of
+    the spans between consecutive acquisition attempts within the cadence (acquisition feeds), inside the sink span.
+    The uncovered spans of H (and of each window) are what that union leaves out, plus any absent window.
+  - The only waiver is a planned restart's OWN interruption, per namespace, feed (per market) and old/new lifecycle:
+    from the end of the old session's terminal epoch (or last attempt) to the start of the new session's initial
+    epoch (or first attempt).  Both must be bound to the restart record:
+    - the terminal epoch ends at or after the recorded stop command and before the old lifecycle's exit record;
+    - the initial epoch opens after the new lifecycle starts and within 120 s of it, or for a Polymarket market,
+      within 120 s of its registration;
+    - the old session passed G.
+    Any other uncovered span fails as a recorder or data fault, even one inside the restart's envelope interval.  So
+    does an unknown epoch or attribution.  No whole hour is exempt.
+  - The envelope intervals (each stream's last old envelope to its first new one) are kept for the conservative
+    exposure report.  Every window and leg touched by any uncovered span or envelope interval is listed as affected
+    exposure.
   - aux_mem_watch's own interruption records are reconciled with the restart records: the same old and new sessions,
     and its envelope gap as a cross-check.  Its record of an E3 aux restart (kind `unplanned`, since the watch did not
     restart it) is matched to restart_<ts>.json, not counted as a fault.
@@ -310,7 +342,8 @@ The closing restart closes both soak sessions; capture goes on in new sessions.
 1. Review of this revision (#180r1).  Then build L, G and E0, with tests and a harness; code review; install L; run
    E0.
 2. RZ if the operator approves A.  Without A, F3 stays open: the soak can run, but the certificate needs F3(a)'s pass
-   rule on the 2 GiB host (300/500 MiB caps).
+   rule on the 2 GiB host (300/500 MiB caps).  This Order governs the no-A case; the older categorical sentence in
+   DESIGN_READINESS.md F3(a) ("the capacity proof cannot pass") was withdrawn at #179r1.
 3. Build E1-E5 (code review), declare, run the soak, finalize, report.
 
 ## Questions for Astra (#180r1)
@@ -320,3 +353,21 @@ The closing restart closes both soak sessions; capture goes on in new sessions.
 - Q3 Is the E2 capture reconciliation (connection epochs per feed, uncovered spans only inside measured planned gaps)
   the right granularity, given that some streams are sparse (outcome, meta) and have no message-level presence rule?
 - Q4 Anything that could let a soak pass with missing evidence, or lose or mislabel data?
+
+**#180: REVISE** (Astra, header-verified, commit 828a896): 180-R1..R7, answered in revision 1 (b849e79).
+**#180r1: APPROVE WITH CHANGES** (Astra, header-verified, commit b849e79).  R1, R2, R5, R6 and R7 are answered;
+R3 and R4 needed the two changes below, both incorporated above:
+- 180r1-R1 (E2): the planned-restart waiver is only the restart's own connection interruption, per feed, market and
+  lifecycle, bound to the stop and start operations.  An unrelated hole inside a broad envelope interval fails, and
+  sparse streams map to their acquisition evidence.
+- 180r1-R2 (E0): the main outage, rollback and recovery included, is serialized against aux_mem_watch through its
+  lock, with the aux, timing and disk rechecked under the lock immediately before the restart.
+Non-blocking, adopted:
+- G needs one distinct invocation per lifecycle tuple (repeated identical L rows allowed).
+- L keeps ActiveState and SubState: no MainPID is not inactive.
+- E2's later runs follow the actual deadlines: labels of D's last hour at D + 52 h, union after closure.
+- Connection epochs prove availability, not message completeness; they stay separate from the data predicates.
+- Minute polling may miss a very short invocation; a missing observation fails G.
+- Option A remains the operator's; no resize approval is implied.
+Next: build L, G and E0 (stop_evidence.py, install_main_rev7.sh, tests, a harness), then code review before
+operating any of them.
