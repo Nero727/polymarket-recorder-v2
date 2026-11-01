@@ -493,3 +493,18 @@ Corrections to my #181r3 framing, adopted:
 - R1d, R2 and R2b support their claims partly through control-flow inspection: the recovery stub does not inspect
   the package, R2 checks existence rather than byte identity, and R2b orders its queue with sleeps;
 - the harness header's "not put back" means rev6e is preserved and rev 7 is not put back after a possible stop.
+
+**L installed 2026-11-01T21:02Z** (install_stop_evidence.sh; stop_evidence.py e0714e83; rollback:
+`sudo bash /home/ubuntu/rv4_se_incoming/install_stop_evidence.sh --rollback`).
+**E0 run 2026-11-01T21:04:04Z-21:05:05Z** (install_main_rev7.sh 3633f197, slot minute 4 of the 21:00 window), exit 0,
+PENDING its verification:
+- S2's stop was CLEAN.  The stop record has the invocation e373d377, ExecMainCode 1, ExecMainStatus 0 and Result
+  success, and G passed with NO waiver (waived []; every item passes).  The installer's message "(waived: rev6e
+  stop)" is hard-coded text and was wrong for this run; the gate record is authoritative.
+- The new main session 1793567054_06dca8d3 runs rev 7: its manifest names recorder_v4_proposed.py dd6d8726,
+  raw_capture.py 94afcf9b, book_poller.py 63bae580 and ref_meta_outcome.py 72b08394.  /home/ubuntu/rv4 verifies
+  against its manifest.
+- session_boot first observed it 47.2 s after the start reference.
+- Gaps by wall time, from the old session's last envelope to the new one's first: spot 3.3 s, ctrl 4.4 s, ref 8.3 s,
+  book 9.2 s, pm 12.9 s (the aux's backup connection was capturing), meta 29.5 s.  Outcome had no new envelope yet.
+- The health copies of S2's evidence are written.  MemAvailable went from 866 to 1246 MiB (F2's headroom reset).
