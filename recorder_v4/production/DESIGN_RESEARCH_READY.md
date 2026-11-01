@@ -1692,3 +1692,12 @@ on a read-only extract of the box, qms177_review/README.md c9446741..., opinion.
   - the stopping-rule text was not in the prompt.
 - Astra on the 10-27 Drive deletions: removing the sole copies of v4 sessions 2d18ab6e and b24e1484 violates R1's
   no-sole-copy principle.  They are recorded as irrecoverable and archive claims exclude them.
+**2026-11-01: Task 7 collection retired; unused Task 7 data deleted (operator decision: "Delete any data we haven't
+used for task 7").**  Task 7 used 2026-09-16 10:30Z .. 2026-10-04 16:15Z; its frozen archive is on the operator's PC.
+trades_sidecar stopped and disabled; the sync_task7.sh cron lines retired.  Deleted permanently, each file listed with
+its hash first (box /home/ubuntu/drive_cleanup/manifest_20261101.jsonl): Drive "Task 7 GM Data" files dated 10-05 or
+later (42) and "trades_raw" before 09-16 (54), 1.92 GiB; box sidecar day files (23) and closed old-format logs (7),
+1.22 GB.  Irrecoverable (the last copies of that market data, per #177 F5): recorder_1790836080 10-05..10-08 and the
+old-format logs of sessions 1791637022 (10-11) and 1791733632 (10-15); archive claims exclude 10-05..10-15.
+The main recorder still writes its old-format log (raw_v4, gzipped at midnight); retiring it is a recorder change for
+the next planned restart.
