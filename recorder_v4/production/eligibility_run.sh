@@ -25,6 +25,7 @@ rc=$?
 [ ! -s "$OUT/.summary.out" ] || { cat "$OUT/.summary.out"; echo "$(date -u +%FT%TZ) summary exit $rc"; }
 if grep -q ": v[0-9]" "$OUT/.run.out" || grep -q ": written" "$OUT/.summary.out" || [ -e "$OUT/.upload_failed" ]; then
   if timeout 300 rclone copy "$OUT" "drive:Recorder v4 quality/labels" --immutable --include "eligibility_*.json" \
+      --include "eligibility_*.json.gz" \
       --include "summary_*.json" -q; then
     rm -f "$OUT/.upload_failed"
   else

@@ -89,13 +89,14 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Optional
+import zlib
 
 RULE = "r2"
 USES = ("book_m", "trades_tape_main", "binance_trades", "trades_tape_union")
 REFUSED = {"trades_tape_backup": "not supported: the union tape of H1 (trades_tape_union) replaces it"}
 LEGLESS = ("binance_trades",)
 WINDOW_S, PRE_S = 900, 120
-LABEL_RE = re.compile(r"^eligibility_(?P<hour>\d{10})_v(?P<k>[1-9]\d*)\.json$")
+LABEL_RE = re.compile(r"^eligibility_(?P<hour>\d{10})_v(?P<k>[1-9]\d*)\.json(?P<gz>\.gz)?$")   # #178: both forms
 SHA_RE = re.compile(r"[0-9a-f]{64}")
 STATE_OF_INPUT = {"invalid": "invalid", "missing": "unknown", "failed": "not_eligible", "passed": "eligible"}
 PRECEDENCE = ("invalid", "unknown", "stale", "not_eligible", "eligible")
@@ -159,6 +160,66 @@ def resolve(roots: dict, key: str) -> Path:
     return Path(roots[name]) / rel
 
 
+class LabelError(Exception):
+    """A label version whose stored form is unreadable or whose forms differ (QMS #178 R1): fail closed."""
+
+
+class Label:
+    """One logical label version (QMS #178 D1, R1): eligibility_<H>_v<k>.json, stored as that file, as <name>.gz (gzip),
+    or in both forms while a conversion runs.  Its identity is the sha256 of its JSON content (the decompressed bytes);
+    for a plain .json that is the file's own sha256, so pins and supersession chains made before compression keep
+    matching.  Only labels are hashed decompressed: every other evidence keeps its byte hash."""
+
+    def __init__(self, k: int, paths: list):
+        self.k = k
+        self.paths = sorted(paths, key=lambda p: p.name.endswith(".gz"))          # the plain form first
+        first = self.paths[0].name
+        self.name = first[:-3] if first.endswith(".gz") else first               # the logical name
+
+    @staticmethod
+    def _open(p: Path):
+        return gzip.open(p, "rb") if p.name.endswith(".gz") else open(p, "rb")
+
+    def digest(self) -> str:
+        """The content sha256 of every stored form, streamed; LabelError when one is unreadable or they differ."""
+        hs = set()
+        for p in self.paths:
+            h = hashlib.sha256()
+            try:
+                with self._open(p) as fh:
+                    for b in iter(lambda: fh.read(1 << 20), b""):
+                        h.update(b)
+            except (OSError, EOFError, zlib.error) as e:
+                raise LabelError(f"{p.name}: unreadable ({type(e).__name__})") from None
+            hs.add(h.hexdigest())
+        if len(hs) != 1:
+            raise LabelError(f"{self.name}: its stored forms differ")
+        return hs.pop()
+
+    def read(self) -> tuple:
+        """(content bytes, their sha256): the bytes that are parsed are the bytes that are hashed (R1); every other
+        stored form must have the same digest.  LabelError otherwise."""
+        try:
+            with self._open(self.paths[0]) as fh:
+                data = fh.read()
+        except (OSError, EOFError, zlib.error) as e:
+            raise LabelError(f"{self.paths[0].name}: unreadable ({type(e).__name__})") from None
+        h = hashlib.sha256(data).hexdigest()
+        if len(self.paths) > 1 and Label(self.k, self.paths[1:]).digest() != h:
+            raise LabelError(f"{self.name}: its stored forms differ")
+        return data, h
+
+
+def label_versions(label_dir: Path, hour: str) -> list:
+    """[(k, Label)] oldest first: ONE logical version per k, whatever its stored forms (#178 R1)."""
+    found: dict = {}
+    for p in Path(label_dir).glob(f"eligibility_{hour}_v*.json*"):
+        m = LABEL_RE.match(p.name)
+        if m:
+            found.setdefault(int(m.group("k")), []).append(p)
+    return [(k, Label(k, ps)) for k, ps in sorted(found.items())]
+
+
 def windows_between(start_ts: float, end_ts: float) -> list:
     w = int(math.ceil(start_ts / WINDOW_S)) * WINDOW_S
     out = []
@@ -173,15 +234,17 @@ def hour_of(w: int) -> str:
 
 
 def versions(label_dir: Path, hour: str) -> list:
-    out = []
-    for p in Path(label_dir).glob(f"eligibility_{hour}_v*.json"):
-        m = LABEL_RE.match(p.name)
-        if m:
-            out.append((int(m.group("k")), p))
-    return sorted(out)
+    return label_versions(label_dir, hour)
 
 
-def valid_label(doc, hour: str, k: int, prev: Optional[Path]) -> Optional[str]:
+def _digest_or_none(lab) -> Optional[str]:
+    try:
+        return lab.digest()
+    except LabelError:
+        return None
+
+
+def valid_label(doc, hour: str, k: int, prev: Optional["Label"]) -> Optional[str]:
     """None, or why the label is invalid."""
     if not isinstance(doc, dict):
         return "not an object"
@@ -195,32 +258,42 @@ def valid_label(doc, hour: str, k: int, prev: Optional[Path]) -> Optional[str]:
     if k == 1:
         if sup is not None:
             return "v1 supersedes something"
-    elif prev is None or not isinstance(sup, dict) or sup.get("file") != prev.name or sup.get("sha256") != sha256(prev):
+    elif prev is None or not isinstance(sup, dict) or sup.get("file") != prev.name \
+            or sup.get("sha256") != _digest_or_none(prev):          # #178 R1: logical name, content identity
         return "the supersession chain does not match the previous version"
     return None
 
 
 def label_for(label_dir: Path, hour: str, as_of: Optional[str] = None) -> tuple:
-    """(state, doc, path, sha256): state ok, absent or invalid (with the reason in doc)."""
+    """(state, doc, label, sha256): state ok, absent or invalid (with the reason in doc).  `label` is a Label: its
+    .name is the logical eligibility_<H>_v<k>.json whatever the stored form, its sha256 the content identity (#178).
+    An unreadable or conflicting stored form of a version this lookup needs is `invalid`, never an older one (R1)."""
     vs = versions(label_dir, hour)
-    if as_of is not None:
-        for i, (k, p) in enumerate(vs):
-            if sha256(p) == as_of:
-                vs = vs[:i + 1]
-                break
-        else:
-            return "absent", {"reason": "no label with that sha256"}, None, None
-    if not vs:
-        return "absent", None, None, None
-    k, p = vs[-1]
     try:
-        doc = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
-        return "invalid", {"reason": f"unreadable ({type(e).__name__})"}, p, None
+        if as_of is not None:
+            for i, (k, lab) in enumerate(vs):
+                if lab.digest() == as_of:
+                    vs = vs[:i + 1]
+                    break
+            else:
+                return "absent", {"reason": "no label with that sha256"}, None, None
+        if not vs:
+            return "absent", None, None, None
+        k, lab = vs[-1]
+        data, h = lab.read()
+    except LabelError as e:
+        return "invalid", {"reason": str(e)}, None, None
+    try:
+        text = data.decode("utf-8")
+        data = None
+        doc = json.loads(text)
+        text = None
+    except ValueError as e:
+        return "invalid", {"reason": f"unreadable ({type(e).__name__})"}, lab, None
     why = valid_label(doc, hour, k, vs[-2][1] if len(vs) > 1 else None)
     if why:
-        return "invalid", {"reason": why}, p, sha256(p)
-    return "ok", doc, p, sha256(p)
+        return "invalid", {"reason": why}, lab, h
+    return "ok", doc, lab, h
 
 
 def stale_keys(doc: dict, roots: dict, hour: str, use: str = "book_m") -> list:

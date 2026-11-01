@@ -2,9 +2,10 @@
 part 2 `trades_tape_main` (QMS #143r1), part 3 `binance_trades` (DESIGN_RESEARCH_READY.md H4; QMS #150r1/#150r2,
 evidence by bin_windows.py, QMS #153r1/#154r1).
 
-One label per UTC hour H (labels/eligibility_<H>_v<k>.json, written once; a later version names the sha256 of the one
-it supersedes).  It covers every window starting in H, for every main (dev) session with chunks in H (found in the raw
-namespace directory and in the day seals); a window no session captured is `not_captured`.  Publication is best effort
+One label per UTC hour H (labels/eligibility_<H>_v<k>.json, stored gzip as <name>.gz since QMS #178; written once in
+either form; a later version names the logical name and content sha256 of the one it supersedes).  It covers every
+window starting in H, for every main (dev) session with chunks in H (found in the raw namespace directory and in the
+day seals); a window no session captured is `not_captured`.  Publication is best effort
 (E1): an hour is built only once its deadline (H end + DEADLINE_S) has passed, deadline-first and at most MAX_BUILDS per
 run; missing inputs are recorded as `missing`.  A built hour is rebuilt as v(k+1) when an evidence file of its
 generation changed (size or mtime) or a new relevant file appeared -- a best-effort trigger only: the reader
@@ -102,6 +103,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Optional
+import zlib
 
 RULE = "r2"
 LABEL_FORMAT = 4
@@ -111,7 +113,7 @@ DEADLINE_S = 22 * 3600                    # after the end of H (20 h validation 
 MAX_BUILDS = 12
 WINDOW_S, PRE_S = 900, 120
 FILE_RE = re.compile(r"^(?P<stream>[a-z]+)_(?P<session>.+)_(?P<hour>\d{10})_(?P<part>\d{3})\.(?P<rest>.+)$")
-LABEL_RE = re.compile(r"^eligibility_(?P<hour>\d{10})_v(?P<k>[1-9]\d*)\.json$")
+LABEL_RE = re.compile(r"^eligibility_(?P<hour>\d{10})_v(?P<k>[1-9]\d*)\.json(?P<gz>\.gz)?$")   # #178: both forms
 BOOK_ONLY = re.compile(r"^(no G10 evidence|G10 |ledger \.\.|\d+ book-stream records cannot be attributed to a window$)")
 CHAIN = {"NO_CERTAIN_MISS": ("passed", "checked_no_certain_misses_main"),         # main outcome -> (state, statement)
          "MISSING": ("failed", "checked_certain_misses_main"), "INCONCLUSIVE": ("passed", "not_checked")}
@@ -138,6 +140,66 @@ def sha256(p: Path) -> str:
         for b in iter(lambda: fh.read(1 << 20), b""):
             h.update(b)
     return h.hexdigest()
+
+
+class LabelError(Exception):
+    """A label version whose stored form is unreadable or whose forms differ (QMS #178 R1): fail closed."""
+
+
+class Label:
+    """One logical label version (QMS #178 D1, R1): eligibility_<H>_v<k>.json, stored as that file, as <name>.gz (gzip),
+    or in both forms while a conversion runs.  Its identity is the sha256 of its JSON content (the decompressed bytes);
+    for a plain .json that is the file's own sha256, so pins and supersession chains made before compression keep
+    matching.  Only labels are hashed decompressed: every other evidence keeps its byte hash."""
+
+    def __init__(self, k: int, paths: list):
+        self.k = k
+        self.paths = sorted(paths, key=lambda p: p.name.endswith(".gz"))          # the plain form first
+        first = self.paths[0].name
+        self.name = first[:-3] if first.endswith(".gz") else first               # the logical name
+
+    @staticmethod
+    def _open(p: Path):
+        return gzip.open(p, "rb") if p.name.endswith(".gz") else open(p, "rb")
+
+    def digest(self) -> str:
+        """The content sha256 of every stored form, streamed; LabelError when one is unreadable or they differ."""
+        hs = set()
+        for p in self.paths:
+            h = hashlib.sha256()
+            try:
+                with self._open(p) as fh:
+                    for b in iter(lambda: fh.read(1 << 20), b""):
+                        h.update(b)
+            except (OSError, EOFError, zlib.error) as e:
+                raise LabelError(f"{p.name}: unreadable ({type(e).__name__})") from None
+            hs.add(h.hexdigest())
+        if len(hs) != 1:
+            raise LabelError(f"{self.name}: its stored forms differ")
+        return hs.pop()
+
+    def read(self) -> tuple:
+        """(content bytes, their sha256): the bytes that are parsed are the bytes that are hashed (R1); every other
+        stored form must have the same digest.  LabelError otherwise."""
+        try:
+            with self._open(self.paths[0]) as fh:
+                data = fh.read()
+        except (OSError, EOFError, zlib.error) as e:
+            raise LabelError(f"{self.paths[0].name}: unreadable ({type(e).__name__})") from None
+        h = hashlib.sha256(data).hexdigest()
+        if len(self.paths) > 1 and Label(self.k, self.paths[1:]).digest() != h:
+            raise LabelError(f"{self.name}: its stored forms differ")
+        return data, h
+
+
+def label_versions(label_dir: Path, hour: str) -> list:
+    """[(k, Label)] oldest first: ONE logical version per k, whatever its stored forms (#178 R1)."""
+    found: dict = {}
+    for p in Path(label_dir).glob(f"eligibility_{hour}_v*.json*"):
+        m = LABEL_RE.match(p.name)
+        if m:
+            found.setdefault(int(m.group("k")), []).append(p)
+    return [(k, Label(k, ps)) for k, ps in sorted(found.items())]
 
 
 def hstart(hour: str) -> int:
@@ -736,19 +798,14 @@ def build(st: Store, hour: str, prev: Optional[tuple], now: float) -> dict:
     return {"tool": "eligibility.py", "tool_sha256": sha256(Path(__file__)), "rule_version": RULE,
             "label_format": LABEL_FORMAT, "design": "DESIGN_RESEARCH_READY.md C1-C5, E1-E3 (QMS #139r2); H1-H3, #174",
             "uses_supported": USES, "hour": hour, "version": (prev[0] + 1) if prev else 1,
-            "supersedes": {"file": prev[1].name, "sha256": sha256(prev[1])} if prev else None,
+            "supersedes": {"file": prev[1], "sha256": prev[2]} if prev else None,     # (k, logical name, content sha)
             "made_at": now, "deadline": h0 + 3600 + DEADLINE_S, "sessions": sids,
             "roots": {k: str(v) for k, v in st.roots.items()},
             "windows": wins, "not_captured_windows": nc, "evidence_generation": st.g}
 
 
 def versions(label_dir: Path, hour: str) -> list:
-    out = []
-    for p in label_dir.glob(f"eligibility_{hour}_v*.json"):
-        m = LABEL_RE.match(p.name)
-        if m:
-            out.append((int(m.group("k")), p))
-    return sorted(out)
+    return label_versions(label_dir, hour)
 
 
 def digest(gen: dict) -> dict:
@@ -783,6 +840,27 @@ def write_once(p: Path, doc: dict) -> None:
         os.fsync(fh.fileno())
     os.link(tmp, p)
     tmp.unlink()
+
+
+def write_label(label_dir: Path, hour: str, k: int, doc: dict) -> Path:
+    """Publish version k of H once as eligibility_<H>_v<k>.json.gz (gzip, mtime 0, no name in the header; QMS #178 D1).
+    Refused when that version exists in EITHER form (write-once across both names, R1).  The JSON text is streamed as
+    write_once streams it (the same encoder and arguments, newline \\n): its content is the bytes write_once wrote."""
+    name = f"eligibility_{hour}_v{k}.json"
+    label_dir.mkdir(parents=True, exist_ok=True)
+    p = label_dir / f"{name}.gz"
+    if (label_dir / name).exists() or p.exists():
+        raise FileExistsError(f"{name} exists (either form)")
+    tmp = label_dir / f".{p.name}.tmp{os.getpid()}"
+    with open(tmp, "wb") as raw:
+        with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=6) as gz:
+            with io.TextIOWrapper(gz, encoding="utf-8", newline="\n") as fh:
+                json.dump(doc, fh, indent=1, default=str)
+        raw.flush()
+        os.fsync(raw.fileno())
+    os.link(tmp, p)
+    tmp.unlink()
+    return p
 
 
 def drive_listing(remote: str, run=subprocess.run) -> Optional[dict]:
@@ -830,13 +908,22 @@ def run(label_dir: Path, st: Store, now: Optional[float] = None, max_builds: int
         vs = versions(label_dir, hour)
         prev, prev_digest, prev_uses = None, None, None
         if vs:
-            prev = vs[-1]
+            k_prev, lab = vs[-1]
             try:
-                pdoc = json.loads(prev[1].read_text(encoding="utf-8"))
+                data, prev_sha = lab.read()           # #178 R1: the parsed bytes are the hashed bytes
+            except LabelError as e:                   # unreadable or conflicting forms: never superseded blindly
+                out.append((hour, f"refused: {e}"))
+                continue
+            prev = (k_prev, lab.name, prev_sha)
+            try:
+                text = data.decode("utf-8")
+                data = None
+                pdoc = json.loads(text)
+                text = None
                 prev_digest, prev_uses = digest(pdoc["evidence_generation"]), pdoc.get("uses_supported")
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            except (ValueError, KeyError, TypeError, AttributeError):
                 prev_digest = None                                    # an invalid newest version: supersede it
-            pdoc = None                    # only its digest and uses are kept: never alive during the build (#161)
+            pdoc = data = text = None      # only its digest and uses are kept: never alive during the build (#161)
             try:
                 stats = json.loads((cache / f"{hour}.json").read_text())
             except (OSError, ValueError):
@@ -852,7 +939,7 @@ def run(label_dir: Path, st: Store, now: Optional[float] = None, max_builds: int
         if prev_digest is not None and prev_uses == USES and digest(doc["evidence_generation"]) == prev_digest:
             out.append((hour, "unchanged"))
         else:
-            write_once(label_dir / f"eligibility_{hour}_v{doc['version']}.json", doc)
+            write_label(label_dir, hour, doc["version"], doc)
             out.append((hour, f"v{doc['version']}"))
         cache.mkdir(parents=True, exist_ok=True)
         tmp = cache / f".{hour}.json.tmp{os.getpid()}"

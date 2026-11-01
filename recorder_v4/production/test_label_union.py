@@ -71,7 +71,7 @@ class LW:
 
     def label(self, **kw):
         vs = E.versions(self.labels, H)
-        prev = vs[-1] if vs else None
+        prev = (vs[-1][0], vs[-1][1].name, vs[-1][1].digest()) if vs else None   # (k, name, content sha)
         doc = E.build(self.store(**kw), H, prev, T0 + 10 ** 6)
         E.write_once(self.labels / f"eligibility_{H}_v{doc['version']}.json", doc)
         return doc
@@ -384,7 +384,7 @@ def test_bounded_label_runs_advance_and_then_skip_with_drive2_entries(lw, monkey
     now = T0 + 3600 + E.DEADLINE_S + 60
     first = E.run(lw.labels, lw.store(), now=now, max_builds=2)
     assert [h for h, _ in first] == [U.hour_add(H, -2), U.hour_add(H, -1), H] and first[-1][1].startswith("deferred")
-    doc = json.loads(sorted(lw.labels.glob(f"eligibility_{U.hour_add(H, -2)}_v*.json"))[-1].read_text())
+    doc = json.loads(E.versions(lw.labels, U.hour_add(H, -2))[-1][1].read()[0])
     second = E.run(lw.labels, lw.store(), now=now, max_builds=2)
     assert [h for h, _ in second] == [H]                            # the built hours are skipped, the last is built
     assert E.run(lw.labels, lw.store(), now=now, max_builds=2) == []
@@ -486,11 +486,11 @@ def test_retained_union_versions_do_not_consume_the_build_budget_and_a_new_one_d
     for _ in range(3):                                             # budget 1: every hour is reached
         acted += [h for h, what in E.run(lw.labels, lw.store(), now=now, max_builds=1) if not what.startswith("def")]
     assert acted == [U.hour_add(H, -2), U.hour_add(H, -1), H]
-    rec = rec_of(json.loads(sorted(lw.labels.glob(f"eligibility_{H}_v*.json"))[-1].read_text()), "union_record")
+    rec = rec_of(json.loads(E.versions(lw.labels, H)[-1][1].read()[0]), "union_record")
     assert rec["file"].endswith("_v2.json")
     for _ in range(3):                                             # unchanged: nothing is rebuilt, v1 retained
         assert E.run(lw.labels, lw.store(), now=now, max_builds=1) == []
     (lw.w.out / f"session_{lw.w.S[1]}" / f"union_{lw.w.S[1]}_{H}_v3.json").write_text("{broken")
     assert [h for h, _ in E.run(lw.labels, lw.store(), now=now, max_builds=1)] == [H]
-    rec = rec_of(json.loads(sorted(lw.labels.glob(f"eligibility_{H}_v*.json"))[-1].read_text()), "union_record")
+    rec = rec_of(json.loads(E.versions(lw.labels, H)[-1][1].read()[0]), "union_record")
     assert rec["file"].endswith("_v3.json") and rec["state"] == "invalid"     # no fallback to v2

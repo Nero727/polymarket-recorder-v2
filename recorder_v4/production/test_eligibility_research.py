@@ -151,7 +151,7 @@ def produce(tmp, roots, drive, now=NOW):
 
 
 def label(tmp, k=1):
-    return json.loads((tmp / "labels" / f"eligibility_{H}_v{k}.json").read_text())
+    return json.loads(dict(E.versions(tmp / "labels", H))[k].read()[0])         # either stored form (#178)
 
 
 # ---------------------------------------------------------------- producer
@@ -197,8 +197,10 @@ def test_changed_evidence_gives_a_new_version_that_names_the_old_one(tmp_path):
     assert produce(tmp_path, roots, drive) == [(H, "unchanged")]
     cov.write_text(json.dumps({"sessions": {f"session_{SID}": {"status": "unknown", "problems": ["x"]}}}))
     assert produce(tmp_path, roots, drive) == [(H, "v2")]
-    v1 = tmp_path / "labels" / f"eligibility_{H}_v1.json"
-    assert label(tmp_path, 2)["supersedes"] == {"file": v1.name, "sha256": hashlib.sha256(v1.read_bytes()).hexdigest()}
+    v1 = tmp_path / "labels" / f"eligibility_{H}_v1.json.gz"                   # stored gzip, named logically (#178)
+    assert v1.is_file() and not v1.with_suffix("").exists()
+    assert label(tmp_path, 2)["supersedes"] == {"file": f"eligibility_{H}_v1.json",
+                                                "sha256": hashlib.sha256(gzip.decompress(v1.read_bytes())).hexdigest()}
 
 
 def test_a_window_without_a_session_is_not_captured(tmp_path):
@@ -494,8 +496,10 @@ def test_unknown_time_on_one_leg_fails_only_that_legs_tape(tmp_path):
 def test_an_older_format_label_is_superseded_and_reads_unknown_meanwhile(tmp_path):
     roots, drive = world(tmp_path)
     produce(tmp_path, roots, drive)
-    p = tmp_path / "labels" / f"eligibility_{H}_v1.json"
-    d = json.loads(p.read_text())
+    gz = tmp_path / "labels" / f"eligibility_{H}_v1.json.gz"
+    p = gz.with_suffix("")                                                 # plain .json, as part 1 wrote it
+    d = json.loads(gzip.decompress(gz.read_bytes()))
+    gz.unlink()
     for x in d["windows"]:
         x.pop("trades_tape_main")
     d["uses_supported"] = ["book_m"]

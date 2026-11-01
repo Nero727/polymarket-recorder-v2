@@ -96,3 +96,82 @@ it if not?", then "Have Astra look at it as well, and then build a solution that
   break or reuse stale evidence?
 - Q3 D2 and D3: safe as specified?
 - Q4 Anything here that could lose or mislabel data, or endanger the recorders or the restore?
+
+## Revision 1, the build (after #178: APPROVE WITH CHANGES, R1-R4)
+**My error at #178.**  D2 said nothing reads an rpc file after its report is written.  That is false:
+chain_recovered.py (run by pm_chain_hourly.sh) reads and verifies it, and writes `input_failed` once, and finally, when
+it is missing.  My search for `_rpc` missed it because the file is found through the report's rpc_evidence.  F-b is
+corrected too: zstd -19 is rejected under this box's CPU budget, not "impossible".
+
+**R1 (eligibility.py, rv4_research.py: identical Label, LabelError, label_versions; a test checks the source is
+identical).**
+- One logical version per H and k, whatever its stored forms; the forms are collapsed before ordering and predecessor
+  selection.
+- Label.read() returns the content bytes and their sha256: the bytes parsed are the bytes hashed.  Every other stored
+  form must have the same streamed digest.
+- An unreadable or conflicting form raises LabelError:
+  - the reader returns `invalid` for the newest version and for a historical lookup that must pass it, never an older
+    version;
+  - the producer reports "refused: ..." and supersedes nothing.
+- supersedes.file and select's label_file stay the logical .json name, and label_sha256 is the content sha256.  For
+  every existing plain label that equals its file sha256.
+- write_label publishes eligibility_<H>_v<k>.json.gz (gzip, mtime 0, no name in the header) only when neither form
+  exists.  Its content is the bytes write_once wrote (tested).
+- Only labels are hashed decompressed.  The .stats cache and every evidence hash are unchanged.
+
+**R2 (convert_labels.py).**
+- It is separate from the install, which only adds the readers and the .gz producer.
+- It holds the eligibility lock (busy: exit 3).
+- It runs per-version steps, each in a fsynced ledger: gz (written, decompressed and checked, linked; an existing .gz
+  is checked, never replaced); upload (immutable) and one md5 listing; local deletion (intent, unlink, done); remote
+  deletion (intent, deletefile, done).
+- A failed check, remote call or ledger write deletes nothing more.  Restart is idempotent; open intents are
+  reconciled; stale temporary files are cleared under the lock.
+- --rollback writes the plain .json of every version stored only as .gz (write-once, sha256 checked), so code that
+  reads .json only sees every version again.
+- It keeps a 7 GB free-disk reserve and runs in a capped scope (200 MB, half a core).
+- eligibility_run.sh uploads both forms with --immutable; the summary upload is unchanged.
+
+**R3 (prune_rpc.py, prune_rpc.sh, 03:20 ubuntu cron).**
+- It runs under the pm_chain lock.
+- A report-bound evidence file is deleted only when:
+  - the report names it with an equal sha256;
+  - chain_recovered_<W>.jsonl exists with status recovered, no_certain_miss or inconclusive, bound to the report's
+    current sha256 and to that evidence;
+  - the evidence, the report and the chain_recovered output are md5-equal on Drive;
+  - the report is older than 7 days.
+- Unnamed attempts and anything uncertain are kept.
+- A test with the real chain_recovered.py checks that a consumer delayed 30 days keeps its evidence and gets the same
+  disposition.
+
+**R4 (prune_rpc.py; legacy_prune.py, root, /etc/cron.d/rv4-legacy-prune, 03:00).**
+- Both tools fsync an intent (path, size, sha256, identity) before the unlink and a done line after it.  Open intents
+  are reconciled at the next start; a failed ledger write deletes nothing.
+- legacy_prune.py deletes a file only when all of these hold:
+  - it is a regular file with one link, directly in raw_v4, named recorder_<s>_<day>.jsonl.gz;
+  - its day is after 20261004 (the Task 7 exclusion) and before today, and it is at least 6 h old;
+  - no /proc fd holds it.  Any inspection error stops the run; run as ubuntu on the box it stopped with exit 2 and the
+    file kept.
+  - its identity is unchanged after re-inspection and again before the unlink through the directory's descriptor.
+- Its records say "intentional irreversible discard".
+
+**Evidence.**
+- PC: 210 passed, 7 Linux-only skipped.  The suites: test_label_gz 19, test_prune_rpc 13, and test_eligibility_research,
+  test_label_union, test_rv4_summary, test_union_windows, test_chain_recovered, test_pm_chain_check and
+  test_service_check updated for the .gz producer.
+- Box: test_legacy_prune 7 passed (as root, in a temporary directory); test_install_disk178.sh A-J ALL PASS.
+- Real data, read-only:
+  - the new reader (f7d4da97), in historical mode on each summary's pins, reproduces every item count of all 8 daily
+    summaries 10-22..10-29;
+  - prune_rpc --dry-run: 231 evidence files would be deleted, the rest kept;
+  - legacy_prune --dry-run: nothing to discard (only the live file).
+
+**Install, conversion, rollback.**
+1. install_disk178.sh, under both locks: pinned files; on failure every change is undone and verified.
+2. After a few eligibility runs, check that new labels are .json.gz and that the reader and the summary run ok.
+3. convert_labels.py --dry-run, then the real run in a capped scope.  The ledger is
+   /home/ubuntu/rv4_quality/label_convert/ledger.jsonl.
+4. Rollback after the conversion, under the eligibility lock: first `convert_labels.py --rollback`, verified, then the
+   installer's backups (rv4prod_records/install_disk178/*.before) back in place.  Never the old code over .gz-only
+   labels.
+5. The prune jobs run nightly from the next 03:00/03:20.
