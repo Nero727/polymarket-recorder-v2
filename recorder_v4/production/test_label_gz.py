@@ -312,3 +312,79 @@ def test_a_busy_lock_does_nothing(tmp_path):
     finally:
         held.close()
     assert C.main([str(lab), str(tmp_path / "l.jsonl"), str(lk)], remote=remote_as_uploaded(lab)) == 0
+
+
+# ---------------------------------------------------------------- #178r1
+@pytest.mark.parametrize("bad", ["corrupt", "conflicting"])
+@pytest.mark.parametrize("sup_sha", ["missing", "null"])
+def test_an_unreadable_predecessor_never_validates_whatever_the_successor_says(tmp_path, bad, sup_sha):   # r1-1
+    roots, drive, lab = old_world(tmp_path)
+    v1, v2 = (lab / f"eligibility_{H}_v{k}.json" for k in (1, 2))
+    doc = json.loads(v2.read_text())
+    if sup_sha == "missing":
+        doc["supersedes"].pop("sha256")
+    else:
+        doc["supersedes"]["sha256"] = None
+    v2.write_text(json.dumps(doc))
+    if bad == "corrupt":
+        Path(f"{v1}.gz").write_bytes(b"\x1f\x8b broken")
+    else:
+        Path(f"{v1}.gz").write_bytes(gzip.compress(v1.read_bytes() + b" ", mtime=0))
+    assert R.label_for(lab, H)[0] == "invalid"
+    assert {x["state"] for x in items(tmp_path, roots)} == {"invalid"}
+
+
+def test_a_successor_naming_a_good_predecessor_without_a_valid_sha_is_invalid(tmp_path):
+    roots, drive, lab = old_world(tmp_path)
+    v2 = lab / f"eligibility_{H}_v2.json"
+    doc = json.loads(v2.read_text())
+    doc["supersedes"]["sha256"] = "XYZ"
+    v2.write_text(json.dumps(doc))
+    assert R.label_for(lab, H)[0] == "invalid"
+
+
+def test_rollback_preflights_the_whole_expansion_and_then_verifies(tmp_path):              # r1-4
+    roots, drive, lab = old_world(tmp_path)
+    pins = {k: sha(lab / f"eligibility_{H}_v{k}.json") for k in (1, 2)}
+    assert conv(lab, tmp_path / "l.jsonl", remote_as_uploaded(lab)).run() == 0
+    assert names(lab) == [f"eligibility_{H}_v1.json.gz", f"eligibility_{H}_v2.json.gz"]
+    with pytest.raises(C.Stop, match="rollback needs"):
+        C.Converter(lab, C.Ledger(tmp_path / "l.jsonl"), None, reserve_b=10 ** 18, say=lambda *_: None).rollback()
+    assert names(lab) == [f"eligibility_{H}_v1.json.gz", f"eligibility_{H}_v2.json.gz"]   # nothing written
+    assert conv(lab, tmp_path / "l.jsonl", None).rollback() == 0
+    assert {k: sha(lab / f"eligibility_{H}_v{k}.json") for k in (1, 2)} == pins
+    assert R.label_for(lab, H, as_of=pins[1])[0] == "ok" and R.label_for(lab, H)[0] == "ok"
+
+
+def test_a_failed_directory_sync_prevents_every_deletion(tmp_path, monkeypatch):            # r1-5
+    roots, drive, lab = old_world(tmp_path)
+
+    def broken(d):
+        raise OSError("fsync of the directory failed")
+
+    monkeypatch.setattr(C, "fsync_dir", broken)
+    with pytest.raises(OSError):
+        conv(lab, tmp_path / "new" / "l.jsonl", remote_as_uploaded(lab)).run()
+    assert all((lab / f"eligibility_{H}_v{k}.json").exists() for k in (1, 2))
+
+
+def test_the_dry_run_creates_no_ledger(tmp_path):
+    roots, drive, lab = old_world(tmp_path)
+    assert conv(lab, tmp_path / "d" / "l.jsonl", remote_as_uploaded(lab), dry=True).run() == 0
+    assert not (tmp_path / "d").exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="an inherited flock descriptor: Linux")
+def test_an_inherited_lock_is_accepted_only_when_it_is_the_lock_and_ours(tmp_path):     # r1-3
+    import fcntl
+    roots, drive, lab = old_world(tmp_path)
+    lk, other = tmp_path / ".eligibility.lock", tmp_path / "other"
+    other.write_text("")
+    with open(lk, "a+") as mine:
+        fcntl.flock(mine, fcntl.LOCK_EX)
+        args = [str(lab), str(tmp_path / "l.jsonl"), str(lk), "--rollback"]
+        assert C.main(args + ["--lock-fd", str(mine.fileno())], remote=None) == 0      # the held lock itself
+        with open(other) as o:
+            assert C.main(args + ["--lock-fd", str(o.fileno())], remote=None) == 3     # another file
+        with open(lk, "a+") as second:                                                  # the file, not our lock
+            assert C.main(args + ["--lock-fd", str(second.fileno())], remote=None) == 3

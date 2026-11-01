@@ -148,3 +148,14 @@ def test_dry_run_and_a_busy_lock_do_nothing(tmp_path):
         assert P.main(args, listing=drive(chain, rec)) == 3 and (chain / EV).exists()
     finally:
         held.close()
+
+
+def test_a_failed_directory_sync_deletes_nothing_and_dry_runs_write_nothing(tmp_path, monkeypatch):   # #178r1-5
+    chain, rec = world(tmp_path)
+    led = P.Ledger(tmp_path / "new" / "l.jsonl")
+    assert P.run(chain, rec, led, listing=drive(chain, rec), now=NOW, dry=True, say=lambda *_: None) == 0
+    assert not (tmp_path / "new").exists() and (chain / EV).exists()
+    monkeypatch.setattr(P, "fsync_dir", lambda d: (_ for _ in ()).throw(OSError("dir fsync")))
+    with pytest.raises(OSError):
+        P.run(chain, rec, led, listing=drive(chain, rec), now=NOW, say=lambda *_: None)
+    assert (chain / EV).exists()

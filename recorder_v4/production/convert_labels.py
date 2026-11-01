@@ -21,10 +21,19 @@ read again from the files, the remote listing and the ledger; an intent without 
 (the file gone -> done "reconciled"; still there -> the step is redone with all its checks).
 
 --rollback: for every version stored only as .gz, the plain .json is written from its content (write-once, sha256
-checked, the .gz's mtime) so that code reading .json only sees every version again; the .gz files stay.
---dry-run: what each phase would do; nothing written, nothing deleted.
-Usage: convert_labels.py LABEL_DIR LEDGER LOCK [--remote R] [--rollback] [--dry-run] [--reserve-gb G]
-Exit 0 = done or nothing to do; 2 = stopped (a conflict or a failed check, reported); 3 = the lock is busy.
+checked, the .gz's mtime) so that code reading .json only sees every version again; the .gz files stay.  Before any
+write the whole expansion is checked against the free space and RESERVE (#178r1-4); each new name is made durable
+(directory fsync), and at the end every logical version must have a plain .json equal to its content.  Only then may
+older code be restored (install_disk178.sh --rollback does all of it under one lock owner).
+Disk: every write is checked against free space minus its own size minus RESERVE before it starts.
+Durability (#178r1-5): a new ledger, its directory and every newly published label name are fsynced into their
+directories before anything is deleted or declared restorable.
+--lock-fd N: the caller already holds the lock on descriptor N (inherited).  It is accepted only when N is the LOCK
+file itself (same device and inode) and an exclusive non-blocking flock on N succeeds -- i.e. this process tree owns
+the lock; otherwise exit 3.  There is no option to run without the lock.
+--dry-run: what each phase would do; nothing written, nothing deleted, no ledger created.
+Usage: convert_labels.py LABEL_DIR LEDGER LOCK [--remote R] [--rollback] [--dry-run] [--reserve-gb G] [--lock-fd N]
+Exit 0 = done or nothing to do; 2 = stopped (a conflict or a failed check, reported); 3 = the lock is not ours.
 """
 from __future__ import annotations
 
@@ -53,18 +62,44 @@ def sha_md5(data: bytes) -> tuple:
     return hashlib.sha256(data).hexdigest(), hashlib.md5(data).hexdigest()
 
 
+def fsync_dir(d: Path) -> None:
+    """Make the directory's entries durable (#178r1-5); failures raise.  Windows (the tests) cannot open a directory."""
+    if os.name == "nt":
+        return
+    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def make_dirs_durable(d: Path) -> None:
+    missing = []
+    while not d.exists():
+        missing.append(d)
+        d = d.parent
+    for q in reversed(missing):
+        q.mkdir()
+        fsync_dir(q.parent)
+
+
 class Ledger:
     def __init__(self, path: Path):
         self.path = path
-        path.parent.mkdir(parents=True, exist_ok=True)
 
     def add(self, rec: dict) -> None:
-        """One durable line; any failure raises (and so prevents the deletion that would follow)."""
+        """One durable line, its file and directories included; any failure raises (and so prevents the deletion that
+        would follow)."""
         rec = {"t": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **rec}
+        new = not self.path.exists()
+        if new:
+            make_dirs_durable(self.path.parent)
         with open(self.path, "a") as fh:
             fh.write(json.dumps(rec, sort_keys=True) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
+        if new:
+            fsync_dir(self.path.parent)
 
     def lines(self) -> list:
         if not self.path.exists():
@@ -112,6 +147,22 @@ def lock(path: Path):
     return fh
 
 
+def inherited_lock(fd: int, path: Path) -> None:
+    """Accept an inherited lock only if fd IS the lock file and this process tree owns its exclusive flock."""
+    import fcntl                                         # Linux only: the box
+    a, b = os.fstat(fd), os.stat(path)
+    if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino):
+        raise OSError(f"descriptor {fd} is not {path}")
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)       # succeeds only when the lock is (or can be) ours
+
+
+def gz_isize(p: Path) -> int:
+    """The uncompressed size recorded in a single-member gzip's trailer (labels are far below 4 GiB)."""
+    with open(p, "rb") as fh:
+        fh.seek(-4, os.SEEK_END)
+        return int.from_bytes(fh.read(4), "little")
+
+
 def plain_versions(label_dir: Path) -> dict:
     """logical name -> (has .json, has .gz)."""
     out: dict = {}
@@ -152,8 +203,9 @@ class Converter:
         self.dir, self.ledger, self.remote, self.reserve, self.dry, self.say = label_dir, ledger, remote, reserve_b, \
             dry, say
 
-    def free_ok(self) -> bool:
-        return shutil.disk_usage(self.dir).free >= self.reserve
+    def room_for(self, size: int) -> bool:
+        """Room for a write of `size` bytes that still leaves the reserve free (#178r1-4)."""
+        return shutil.disk_usage(self.dir).free - size >= self.reserve
 
     # ---------------------------------------------------------------- gz
     def make_gz(self, name: str) -> None:
@@ -167,8 +219,8 @@ class Converter:
         if self.dry:
             self.say(f"would write {g.name}")
             return
-        if not self.free_ok():
-            raise Stop(f"free space below the reserve ({self.reserve} bytes) before {g.name}")
+        if not self.room_for(len(data) + (1 << 20)):    # a gzip is never larger than its input plus its framing
+            raise Stop(f"the write of {g.name} would leave less than the reserve ({self.reserve} bytes) free")
         tmp = self.dir / f".{g.name}.tmp{os.getpid()}"
         with open(tmp, "wb") as fh:
             fh.write(gzip.compress(data, compresslevel=6, mtime=0))
@@ -178,6 +230,7 @@ class Converter:
             tmp.unlink()
             raise Stop(f"{g.name}: the written gzip does not decompress to the .json")
         link_once(tmp, g)
+        fsync_dir(self.dir)                              # the .gz name is durable before its .json can go (#178r1-5)
         self.ledger.add({"phase": "gz", "step": "done", "name": name, "sha256": sha,
                          "gz_md5": hashlib.md5(g.read_bytes()).hexdigest()})
 
@@ -264,14 +317,19 @@ class Converter:
         n = 0
         if not self.dry:
             clear_tmp(self.dir)
-        for name, (j, g) in sorted(plain_versions(self.dir).items()):
-            if j or not g:
-                continue
+        todo = [name for name, (j, g) in sorted(plain_versions(self.dir).items()) if g and not j]
+        need = sum(gz_isize(self.dir / f"{name}.gz") for name in todo)
+        if not self.room_for(need):                      # preflight of the whole expansion, before any write
+            raise Stop(f"rollback needs {need} bytes for {len(todo)} plain labels; free space minus the reserve "
+                       f"({self.reserve}) is {shutil.disk_usage(self.dir).free - self.reserve}: nothing written")
+        for name in todo:
             src = self.dir / f"{name}.gz"
             data = gz_content(src)
             if self.dry:
                 self.say(f"would write {name}")
                 continue
+            if not self.room_for(len(data)):
+                raise Stop(f"the write of {name} would leave less than the reserve free; stopped")
             tmp = self.dir / f".{name}.tmp{os.getpid()}"
             with open(tmp, "wb") as fh:
                 fh.write(data)
@@ -283,11 +341,23 @@ class Converter:
             st = src.stat()
             os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
             link_once(tmp, self.dir / name)
+            fsync_dir(self.dir)                          # the plain name is durable (#178r1-5)
             self.ledger.add({"phase": "rollback", "step": "done", "name": name,
                              "sha256": hashlib.sha256(data).hexdigest()})
             n += 1
-        self.say(f"rollback: {n} plain .json written")
+        if not self.dry:
+            self.verify_plain()
+        self.say(f"rollback: {n} plain .json written; every version has its plain form")
         return 0
+
+    def verify_plain(self) -> None:
+        """Every logical version has a plain .json, equal to its .gz where both exist: what older code needs."""
+        for name, (j, g) in sorted(plain_versions(self.dir).items()):
+            if not j:
+                raise Stop(f"{name}: no plain form after the rollback")
+            if g and hashlib.sha256((self.dir / name).read_bytes()).hexdigest() != \
+                    hashlib.sha256(gz_content(self.dir / f"{name}.gz")).hexdigest():
+                raise Stop(f"{name}: its plain and gzip forms differ")
 
 
 def main(argv=None, remote=None) -> int:
@@ -299,11 +369,16 @@ def main(argv=None, remote=None) -> int:
     ap.add_argument("--rollback", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--reserve-gb", type=float, default=RESERVE_B / 1e9)
+    ap.add_argument("--lock-fd", type=int, default=None)
     a = ap.parse_args(argv)
     try:
-        held = lock(Path(a.lock))
-    except OSError:
-        print("convert_labels: the eligibility lock is busy; nothing done")
+        if a.lock_fd is None:
+            held = lock(Path(a.lock))
+        else:
+            inherited_lock(a.lock_fd, Path(a.lock))
+            held = None
+    except (OSError, ImportError) as e:
+        print(f"convert_labels: the eligibility lock is not ours ({type(e).__name__}: {e}); nothing done")
         return 3
     try:
         c = Converter(Path(a.label_dir), Ledger(Path(a.ledger)), remote or Remote(a.remote),
@@ -313,7 +388,8 @@ def main(argv=None, remote=None) -> int:
         print(f"convert_labels: STOPPED: {type(e).__name__}: {e}")
         return 2
     finally:
-        held.close()
+        if held is not None:
+            held.close()
 
 
 if __name__ == "__main__":

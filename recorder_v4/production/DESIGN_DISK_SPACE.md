@@ -175,3 +175,48 @@ identical).**
    installer's backups (rv4prod_records/install_disk178/*.before) back in place.  Never the old code over .gz-only
    labels.
 5. The prune jobs run nightly from the next 03:00/03:20.
+
+## Revision 2 (after #178r1: REVISE, five blocking items)
+- **178r1-1 (rv4_research.valid_label).**
+  - An unreadable or conflicting predecessor is `invalid` unconditionally.
+  - supersedes.sha256 must be a 64-hex string before it is compared.
+  - No stand-in value exists that input could also contain.
+  - Tested: a corrupt or conflicting v1, crossed with a missing or null sha in v2, is invalid in label_for and in
+    select; a non-hex sha is invalid.
+- **178r1-2 (install_disk178.sh).**
+  - The supervising process opens both locks on fds 8 and 9 and holds them from before the first change until it
+    exits.
+  - The worker (--locked, which checks that it holds them) and the recovery (--recover) inherit them, so a killed
+    worker releases nothing.
+  - Every restore first materializes the .gz-only labels.  If that fails, the restore is REFUSED and the new code,
+    which reads both forms, stays.  This covers a recovery after a genuinely lost lock.
+  - The harness uses the real flock with a competing lock client (flock -n every few ms):
+    - G and H: no competitor holds the lock between the installer's lock and its exit;
+    - the same check against the e01f97a installer fails.  This is supporting evidence only: on that installer the
+      mark is taken just before its flock wait.
+- **178r1-3 (one rollback entry point).**
+  - `install_disk178.sh --rollback`, before or after the bulk conversion, under one lock owner, in this order: take
+    the locks; materialize through the pinned convert_labels.py --rollback --lock-fd 8; verify every logical version;
+    then restore the old files and remove the new ones, our crontab line (only ours, checked absent) and the cron.d
+    file.
+  - --lock-fd is accepted only when the fd is the lock file (same device and inode) and an exclusive non-blocking
+    flock on it succeeds.  There is no skip-lock option.
+- **178r1-4 (disk).**
+  - Before any write, rollback checks its whole expansion (gzip ISIZE) against free space minus RESERVE, and checks
+    each write again before it starts.
+  - The forward conversion checks free space minus the write's own bound (input + 1 MiB) minus RESERVE.
+  - Materialization runs with ulimit -v 1 GiB, nice 19 and ionice idle.
+  - Insufficient space: nothing is written and the new code stays (harness L; test_label_gz).
+- **178r1-5 (durability).**
+  - Each ledger's new directories and its first file entry are fsynced into their parents before the first deletion
+    can follow.  Every new .gz is directory-fsynced before its .json can be deleted, and every materialized .json
+    before a restore is declared.  A failure stops everything (tests inject a failing dir fsync).
+  - Dry runs create no ledger and reconcile nothing.
+- **Evidence.**
+  - PC: 219 passed, 10 Linux-only skipped.
+  - Box, as root: test_legacy_prune 9 and the inherited-lock test 1 passed.
+  - Box harness test_install_disk178.sh, real flock, A-N ALL PASS:
+    - K: rollback before any bulk conversion, a .gz-only label materialized;
+    - L: rollback refused for lack of space;
+    - M: rollback with a competitor;
+    - N: --recover after a lost lock.

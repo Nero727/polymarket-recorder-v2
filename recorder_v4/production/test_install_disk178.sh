@@ -1,9 +1,15 @@
 #!/bin/bash
-# Offline harness for install_disk178.sh (QMS #178) in a sandbox (paths and pins set by sed; sudo, root ownership and
-# crontab stubbed): success; a new file does not import (every change undone); not the reviewed file; an installed
-# file not the expected version; a file changes during the lock wait; the lock not obtained; the locked phase killed
-# after its changes; die() killed inside its restore; a new file exists already; the crontab write fails.
-# Linux (the box): bash test_install_disk178.sh, from a directory holding the seven files and this harness.
+# Offline harness for install_disk178.sh (QMS #178r1) in a sandbox, with the REAL flock (#178r1-2): paths and pins set
+# by sed; sudo and root ownership stripped; crontab stubbed (reads all input first, like crontab); python3 and cp
+# stubbed only to kill at a chosen point.  Cases:
+#   A success;  B a new file does not import (every change undone);  C not the reviewed file;  D an installed file not
+#   the expected version;  E a file changes while another process holds the lock;  F the lock not obtained in time;
+#   G the worker killed after its changes, a competing lock client spinning;  H die() killed inside its restore, the
+#   same competitor;  I a new file exists already;  J the crontab write fails;  K --rollback after the new producer
+#   published a .gz-only label (before any bulk conversion);  L --rollback refused for lack of space (the new code
+#   stays);  M --rollback with a competing lock client;  N --recover after a lost lock and a .gz-only label.
+# G/H/M: the competitor (flock -n on the label lock, every few ms) must never hold the lock between the installer
+# taking it and its exit.  Linux (the box): bash test_install_disk178.sh, beside the seven files and the installer.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 FILES="eligibility.py rv4_research.py eligibility_run.sh"
@@ -14,19 +20,11 @@ sha() { sha256sum "$1" | cut -c1-64; }
 setup() {                               # $1: an alternative rv4_research.py to install (default: the real one)
   SB=$(mktemp -d); export SB
   Q=$SB/home/rv4_quality; I=$SB/home/rv4_disk178_incoming
-  mkdir -p $SB/bin $Q $I $SB/home/rv4prod_records $SB/rl $SB/cron.d
+  mkdir -p $SB/bin $Q/labels $I $SB/home/rv4prod_records $SB/rl $SB/cron.d
   for f in $FILES; do echo "x = 'old $f'" > $Q/$f; cp $HERE/$f $I/; done
   for f in $ADDED legacy_prune.py; do cp $HERE/$f $I/; done
   [ -n "${1:-}" ] && cp $1 $I/rv4_research.py
   printf '30 1 * * * /home/ubuntu/.config/gdrive/prune_csv.sh\n' > $SB/crontab
-  cat > $SB/bin/flock <<'EOF'
-#!/bin/bash
-[ -e $SB/no_lock ] && exit 1
-[ -e $SB/change_in_wait ] && echo "x = 'changed'" > $SB/home/rv4_quality/rv4_research.py
-[ "$1" = -w ] && shift 2
-shift
-exec "$@"
-EOF
   cat > $SB/bin/python3 <<'EOF'
 #!/bin/bash
 if [ -e $SB/kill_child ] && [[ "$*" == *write_label* ]]; then kill -9 $PPID; exit 1; fi
@@ -41,8 +39,8 @@ EOF
 #!/bin/bash
 case "${1:-}" in
   -l) [ -e $SB/crontab ] && cat $SB/crontab || { echo "no crontab" >&2; exit 1; };;
-  -) [ -e $SB/crontab_fail ] && exit 1; t=$(mktemp); cat > $t; mv $t $SB/crontab;;   # all input read first
-  *) [ -e $SB/crontab_fail ] && rm -f $SB/crontab_fail; cat "$1" > $SB/crontab;;
+  -) [ -e $SB/crontab_fail ] && { rm -f $SB/crontab_fail; exit 1; }; t=$(mktemp); cat > $t; mv $t $SB/crontab;;
+  *) cat "$1" > $SB/crontab;;
 esac
 EOF
   chmod +x $SB/bin/*
@@ -67,7 +65,7 @@ p.write_text(s)
 EOF
   CRON0=$(cat $SB/crontab)
 }
-inst() { PATH=$SB/bin:$PATH bash $SB/install.sh > $SB/out.txt 2>&1; echo $?; }
+inst() { PATH=$SB/bin:$PATH LOCK_WAIT=${LW:-20} RESERVE_GB=${RG:-0} bash $SB/install.sh "$@" > $SB/out.txt 2>&1; echo $?; }
 L() { echo $SB/home/rv4prod_records/install_disk178; }
 olds() { for f in $FILES; do [ "$(cat $Q/$f)" = "x = 'old $f'" ] || return 1; done
          for f in $ADDED; do [ ! -e $Q/$f ] || return 1; done
@@ -75,6 +73,22 @@ olds() { for f in $FILES; do [ "$(cat $Q/$f)" = "x = 'old $f'" ] || return 1; do
 news() { for f in $FILES $ADDED; do cmp -s $I/$f $Q/$f || return 1; done
          cmp -s $I/legacy_prune.py $SB/rl/legacy_prune.py && grep -q legacy_prune.py $SB/cron.d/rv4-legacy-prune \
            && grep -q prune_rpc.sh $SB/crontab && grep -q prune_csv $SB/crontab; }
+competitor() {                          # a producer's lock client: flock -n on the label lock, every few ms
+  ( while [ ! -e $SB/stop_comp ]; do flock -n $Q/.eligibility.lock -c "date +%s%N >> $SB/comp"; sleep 0.005; done ) &
+  CP=$!
+}
+no_gap() {                              # $1: the file holding the installer's lock time; END: after the installer exited
+  local a; a=$(cat $1)
+  [ -s $SB/comp ] && awk -v a=$a -v e=$END '($1 > a && $1 < e) {bad=1} ($1 > e) {late=1} END {exit !(late && !bad)}' $SB/comp
+}
+gz_label() {                            # a label the NEW producer publishes as .gz only
+  /usr/bin/python3 -I -c "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import eligibility as E
+E.write_label(Path(sys.argv[1]) / 'labels', '2026110100', 1, {'x': 1})" $Q
+}
+plain_equal() {
+  local g=$Q/labels/eligibility_2026110100_v1.json.gz j=$Q/labels/eligibility_2026110100_v1.json
+  [ -f $g ] && [ -f $j ] && [ "$(gzip -dc $g | sha256sum | cut -c1-64)" = "$(sha $j)" ]
+}
 
 echo "A: success"
 setup; rc=$(inst)
@@ -97,25 +111,29 @@ setup; echo "x = 'other'" > $Q/eligibility.py; rc=$(inst)
 check "exit 1, no mutation" '[ "$rc" = 1 ] && [ ! -e $(L)/mutated ]'
 rm -rf $SB
 
-echo "E: a file changes during the lock wait -> STOP inside the lock"
-setup; touch $SB/change_in_wait; rc=$(inst)
+echo "E: a file changes while another process holds the lock -> STOP inside the lock"
+setup; ( flock 7; sleep 3 ) 7>>$Q/.eligibility.lock & H1=$!
+( sleep 1; echo "x = 'changed'" > $Q/rv4_research.py ) & sleep 0.2; rc=$(inst); wait
 check "exit 1, nothing installed, stopped inside the lock" '[ "$rc" = 1 ] && [ ! -e $(L)/mutated ] && grep -q "inside the lock" $(L)/stopped.txt'
 rm -rf $SB
 
-echo "F: the lock is not obtained -> STOP"
-setup; touch $SB/no_lock; rc=$(inst)
+echo "F: the lock is not obtained in time -> STOP"
+setup; ( flock 7; sleep 6 ) 7>>$Q/.eligibility.lock & sleep 0.2; rc=$(LW=1 inst); wait
 check "exit 1, the old state, nothing changed" '[ "$rc" = 1 ] && olds && grep -q "nothing changed" $SB/out.txt'
 rm -rf $SB
 
-echo "G: the locked phase is killed after its changes -> restored and verified by the parent"
-setup; touch $SB/kill_child; rc=$(inst)
-check "exit 1, the old state, restored.ok" '[ "$rc" = 1 ] && olds && [ -e $(L)/restored.ok ] && grep -q "without a verified restore" $(L)/stopped.txt'
+echo "G: the worker is killed after its changes -> restored under the same locks, no competitor in between"
+setup; touch $SB/kill_child; competitor; sleep 0.3; rc=$(inst); END=$(date +%s%N); sleep 0.3; touch $SB/stop_comp; wait $CP
+check "exit 1, the old state, restored.ok, recovered by the parent" '[ "$rc" = 1 ] && olds && [ -e $(L)/restored.ok ] && grep -q "without a verified restore" $(L)/stopped.txt'
+check "the competitor never held the lock between the lock and the exit" 'no_gap $(L)/locked_at'
 rm -rf $SB
 
-echo "H: die() is killed inside its restore -> the parent still restores and verifies"
+echo "H: die() is killed inside its restore -> the parent still restores, no competitor in between"
 T=$(mktemp -d); printf 'raise SystemExit(3)\n' > $T/rv4_research.py
-setup $T/rv4_research.py; touch $SB/kill_in_restore; rc=$(inst); rm -rf $T
+setup $T/rv4_research.py; touch $SB/kill_in_restore; competitor; sleep 0.3; rc=$(inst); END=$(date +%s%N); sleep 0.3
+touch $SB/stop_comp; wait $CP; rm -rf $T
 check "exit 1, the old state, restored.ok" '[ "$rc" = 1 ] && olds && [ -e $(L)/restored.ok ] && grep -q "without a verified restore" $(L)/stopped.txt'
+check "the competitor never held the lock between the lock and the exit" 'no_gap $(L)/locked_at'
 rm -rf $SB
 
 echo "I: a new file exists already -> STOP before any change"
@@ -126,6 +144,28 @@ rm -rf $SB
 echo "J: the crontab write fails -> every change undone"
 setup; touch $SB/crontab_fail; rc=$(inst)
 check "exit 1, the old state, restored.ok" '[ "$rc" = 1 ] && olds && [ -e $(L)/restored.ok ] && grep -q "crontab line" $(L)/stopped.txt'
+rm -rf $SB
+
+echo "K: --rollback after the new producer published a .gz-only label (no bulk conversion yet)"
+setup; rc=$(inst); gz_label; echo '{}' > $Q/labels/eligibility_2026110101_v1.json; rc2=$(inst --rollback)
+check "installed, then rolled back: the old state, the label materialized and equal" '[ "$rc" = 0 ] && [ "$rc2" = 0 ] && [ -e $(L)/rolled_back.ok ] && olds && plain_equal && [ "$(cat $Q/labels/eligibility_2026110101_v1.json)" = "{}" ]'
+rm -rf $SB
+
+echo "L: --rollback without the space to materialize -> REFUSED, the new code stays"
+setup; rc=$(inst); gz_label; rc2=$(RG=1000000 inst --rollback)
+check "refused: the new code and the .gz label stay, no plain form written" '[ "$rc" = 0 ] && [ "$rc2" = 1 ] && news && [ ! -e $(L)/rolled_back.ok ] && [ ! -e $Q/labels/eligibility_2026110100_v1.json ] && grep -q "RESTORE REFUSED" $(L)/stopped.txt'
+rm -rf $SB
+
+echo "M: --rollback with a competing lock client -> no competitor between the lock and the exit"
+setup; rc=$(inst); gz_label; competitor; sleep 0.3; rc2=$(inst --rollback); END=$(date +%s%N); sleep 0.3
+touch $SB/stop_comp; wait $CP
+check "rolled back, materialized" '[ "$rc2" = 0 ] && olds && plain_equal'
+check "the competitor never held the lock during the rollback" 'no_gap $(L)/rollback_locked_at'
+rm -rf $SB
+
+echo "N: --recover after a lost lock and a .gz-only label -> materialized before the old code returns"
+setup; rc=$(inst); rm -f $(L)/done; gz_label; rc2=$(inst --recover)
+check "recovered: the old state and the label's plain form" '[ "$rc2" = 0 ] && [ -e $(L)/restored.ok ] && olds && plain_equal'
 rm -rf $SB
 
 [ $fail = 0 ] && echo "ALL PASS" || { echo "FAILURES"; exit 1; }

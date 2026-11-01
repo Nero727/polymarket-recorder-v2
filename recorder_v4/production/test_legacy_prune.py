@@ -111,3 +111,18 @@ def test_an_intent_without_its_done_line_is_reconciled(box):
 def test_dry_run_discards_nothing(box):
     d, f, led = box
     assert go(d, led, dry=True) == 0 and f["closed"].exists() and led.lines() == []
+
+
+def test_a_failed_directory_sync_discards_nothing(box, monkeypatch):                      # #178r1-5
+    d, f, _ = box
+    led = L.Ledger(d.parent / "fresh" / "ledger.jsonl")
+    monkeypatch.setattr(L, "fsync_dir", lambda p: (_ for _ in ()).throw(OSError("dir fsync")))
+    with pytest.raises(OSError):
+        go(d, led)
+    assert f["closed"].exists()
+
+
+def test_a_dry_run_creates_no_ledger(box):
+    d, f, _ = box
+    led = L.Ledger(d.parent / "dry" / "ledger.jsonl")
+    assert go(d, led, dry=True) == 0 and not (d.parent / "dry").exists()

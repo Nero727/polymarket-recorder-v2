@@ -237,13 +237,6 @@ def versions(label_dir: Path, hour: str) -> list:
     return label_versions(label_dir, hour)
 
 
-def _digest_or_none(lab) -> Optional[str]:
-    try:
-        return lab.digest()
-    except LabelError:
-        return None
-
-
 def valid_label(doc, hour: str, k: int, prev: Optional["Label"]) -> Optional[str]:
     """None, or why the label is invalid."""
     if not isinstance(doc, dict):
@@ -258,9 +251,18 @@ def valid_label(doc, hour: str, k: int, prev: Optional["Label"]) -> Optional[str
     if k == 1:
         if sup is not None:
             return "v1 supersedes something"
-    elif prev is None or not isinstance(sup, dict) or sup.get("file") != prev.name \
-            or sup.get("sha256") != _digest_or_none(prev):          # #178 R1: logical name, content identity
+    elif prev is None or not isinstance(sup, dict) or sup.get("file") != prev.name:     # #178 R1: the logical name
         return "the supersession chain does not match the previous version"
+    else:
+        h = sup.get("sha256")
+        if not (isinstance(h, str) and SHA_RE.fullmatch(h)):          # #178r1-1: a real sha256, never a stand-in
+            return "the supersession chain has no valid sha256"
+        try:
+            d = prev.digest()                                          # the content identity
+        except LabelError as e:                                        # an unreadable predecessor: always invalid
+            return f"the previous version is unreadable or its forms differ ({e})"
+        if d != h:
+            return "the supersession chain does not match the previous version"
     return None
 
 

@@ -40,17 +40,44 @@ class Stop(Exception):
     pass
 
 
+def fsync_dir(d: Path) -> None:
+    """Make the directory's entries durable (#178r1-5); failures raise.  Windows (the tests) cannot open a directory."""
+    if os.name == "nt":
+        return
+    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def make_dirs_durable(d: Path) -> None:
+    missing = []
+    while not d.exists():
+        missing.append(d)
+        d = d.parent
+    for q in reversed(missing):
+        q.mkdir()
+        fsync_dir(q.parent)
+
+
 class Ledger:
     def __init__(self, path: Path):
         self.path = path
-        path.parent.mkdir(parents=True, exist_ok=True)
 
     def add(self, rec: dict) -> None:
+        """One durable line, its file and directories included (#178r1-5); any failure raises, so the deletion that
+        would follow never happens."""
         rec = {"t": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **rec}
+        new = not self.path.exists()
+        if new:
+            make_dirs_durable(self.path.parent)
         with open(self.path, "a") as fh:
             fh.write(json.dumps(rec, sort_keys=True) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
+        if new:
+            fsync_dir(self.path.parent)
 
     def lines(self) -> list:
         return [json.loads(x) for x in self.path.read_text().splitlines() if x.strip()] if self.path.exists() else []
@@ -94,7 +121,7 @@ def ident(s) -> tuple:
 def run(d: Path, ledger: Ledger, opened=open_files, now=None, dry=False, say=print) -> int:
     now = time.time() if now is None else now
     today = time.strftime("%Y%m%d", time.gmtime(now))
-    for r in ledger.open_intents():
+    for r in ([] if dry else ledger.open_intents()):                # reconcile an interrupted deletion (never dry)
         if not Path(r["path"]).exists():
             ledger.add({"step": "done", "path": r["path"], "reconciled": True})
     dfd = os.open(d, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0))
