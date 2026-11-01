@@ -171,7 +171,7 @@ identical).**
 2. After a few eligibility runs, check that new labels are .json.gz and that the reader and the summary run ok.
 3. convert_labels.py --dry-run, then the real run in a capped scope.  The ledger is
    /home/ubuntu/rv4_quality/label_convert/ledger.jsonl.
-4. Rollback after the conversion, under the eligibility lock: first `convert_labels.py --rollback`, verified, then the
+4. [OBSOLETE since revision 2: use `install_disk178.sh --rollback`, the one entry point.]  Rollback after the conversion, under the eligibility lock: first `convert_labels.py --rollback`, verified, then the
    installer's backups (rv4prod_records/install_disk178/*.before) back in place.  Never the old code over .gz-only
    labels.
 5. The prune jobs run nightly from the next 03:00/03:20.
@@ -206,7 +206,9 @@ identical).**
     each write again before it starts.
   - The forward conversion checks free space minus the write's own bound (input + 1 MiB) minus RESERVE.
   - Materialization runs with ulimit -v 1 GiB, nice 19 and ionice idle.
-  - Insufficient space: nothing is written and the new code stays (harness L; test_label_gz).
+  - Insufficient space at the preflight: nothing is written and the new code stays (harness L; test_label_gz).  A
+    refusal at a later per-write check can leave earlier labels already materialized (harmless: they equal their .gz),
+    and old code stays gated: the restore is refused.  The reserve is a check, not an atomic reservation.
 - **178r1-5 (durability).**
   - Each ledger's new directories and its first file entry are fsynced into their parents before the first deletion
     can follow.  Every new .gz is directory-fsynced before its .json can be deleted, and every materialized .json
@@ -220,3 +222,36 @@ identical).**
     - L: rollback refused for lack of space;
     - M: rollback with a competitor;
     - N: --recover after a lost lock.
+
+## Revision 3 (after #178r2: REVISE; 178r1-1..4 closed, two blockers)
+- **178r2-1 (retries never take existence for durability).**
+  - Each Ledger fsyncs its directory and every ancestor directory before THIS process's first line counts, whether a
+    previous failed run created them or not.  The line itself is fsynced every time.  An intent always precedes its
+    deletion, so a failed sync stops the deletion.
+  - convert_labels.py fsyncs the label directory right before every local deletion (the .gz entry, whoever made it)
+    and before a rollback is declared complete (every plain name, including names a failed earlier attempt linked).
+  - Tests: the first attempt and a retry on the same state, with the sync still failing, delete and restore nothing:
+    - conversion with every directory sync failing;
+    - conversion with only the ledger directory's sync failing;
+    - rollback;
+    - prune_rpc;
+    - legacy_prune (on the box).
+  - With the sync restored, the label directory and the ledger directory with its parent are fsynced before the
+    first unlink.
+- **178r2-2 (crontab).**
+  - cron_remove reads the whole crontab first; a failed read changes nothing.  A filter error is told apart from an
+    intentionally empty result.
+  - It writes only when our line is present, then reads back and requires the result to equal the old crontab without
+    our line.  Every failure leaves no restored.ok or rolled_back.ok.
+  - cron_add likewise requires the result to be exactly the old crontab plus our line.
+  - Harness O, with three unrelated jobs:
+    - a failing read: the crontab is unchanged, no restored.ok and no rolled_back.ok;
+    - a partial read (the first line, then exit 1): the same;
+    - a failing read-back: no restored.ok, and the crontab holds every unrelated job with only ours removed.
+- **Line endings.**  Revision 2's patch scripts wrote convert_labels.py, prune_rpc.py and legacy_prune.py with CRLF
+  (Python's write_text on Windows).  They stay CRLF, uniformly, so this diff is small.  The harness is LF, as bash
+  needs.
+- **Evidence.**
+  - PC: 223 passed, 11 Linux-only skipped.
+  - Box, as root: test_legacy_prune 10 and the inherited-lock test 1 passed.
+  - Box harness, real flock: A-N and O (read, partial, verify), 23 checks, ALL PASS.

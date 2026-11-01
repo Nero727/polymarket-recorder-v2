@@ -51,33 +51,26 @@ def fsync_dir(d: Path) -> None:
         os.close(fd)
 
 
-def make_dirs_durable(d: Path) -> None:
-    missing = []
-    while not d.exists():
-        missing.append(d)
-        d = d.parent
-    for q in reversed(missing):
-        q.mkdir()
-        fsync_dir(q.parent)
-
-
 class Ledger:
     def __init__(self, path: Path):
         self.path = path
+        self.durable = False             # this process has fsynced the ledger's entry and every ancestor directory
 
     def add(self, rec: dict) -> None:
-        """One durable line, its file and directories included (#178r1-5); any failure raises, so the deletion that
-        would follow never happens."""
+        """One durable line (#178r1-5, #178r2-1): the line is fsynced, and before THIS process's first line counts,
+        the ledger's directory and every ancestor directory are fsynced too, whether this run created them or an
+        earlier, failed one did: existence is never taken for durability.  Any failure raises, so the deletion that
+        would follow never happens (the intent is always written before its deletion)."""
         rec = {"t": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **rec}
-        new = not self.path.exists()
-        if new:
-            make_dirs_durable(self.path.parent)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.path, "a") as fh:
             fh.write(json.dumps(rec, sort_keys=True) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
-        if new:
-            fsync_dir(self.path.parent)
+        if not self.durable:
+            for d in (self.path.parent, *self.path.parent.parents):
+                fsync_dir(d)
+            self.durable = True
 
     def lines(self) -> list:
         return [json.loads(x) for x in self.path.read_text().splitlines() if x.strip()] if self.path.exists() else []

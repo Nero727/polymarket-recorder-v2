@@ -7,7 +7,8 @@
 #   G the worker killed after its changes, a competing lock client spinning;  H die() killed inside its restore, the
 #   same competitor;  I a new file exists already;  J the crontab write fails;  K --rollback after the new producer
 #   published a .gz-only label (before any bulk conversion);  L --rollback refused for lack of space (the new code
-#   stays);  M --rollback with a competing lock client;  N --recover after a lost lock and a .gz-only label.
+#   stays);  M --rollback with a competing lock client;  N --recover after a lost lock and a .gz-only label;
+#   O --rollback with a crontab read failing, read partially, or its read-back failing (#178r2-2).
 # G/H/M: the competitor (flock -n on the label lock, every few ms) must never hold the lock between the installer
 # taking it and its exit.  Linux (the box): bash test_install_disk178.sh, beside the seven files and the installer.
 set -u
@@ -24,7 +25,7 @@ setup() {                               # $1: an alternative rv4_research.py to 
   for f in $FILES; do echo "x = 'old $f'" > $Q/$f; cp $HERE/$f $I/; done
   for f in $ADDED legacy_prune.py; do cp $HERE/$f $I/; done
   [ -n "${1:-}" ] && cp $1 $I/rv4_research.py
-  printf '30 1 * * * /home/ubuntu/.config/gdrive/prune_csv.sh\n' > $SB/crontab
+  printf '30 1 * * * /home/ubuntu/.config/gdrive/prune_csv.sh\n35 0 * * * /home/ubuntu/.config/gdrive/sync_rv4raw.sh\n*/10 * * * * /home/ubuntu/rv4_quality/eligibility_run.sh\n' > $SB/crontab
   cat > $SB/bin/python3 <<'EOF'
 #!/bin/bash
 if [ -e $SB/kill_child ] && [[ "$*" == *write_label* ]]; then kill -9 $PPID; exit 1; fi
@@ -38,7 +39,10 @@ EOF
   cat > $SB/bin/crontab <<'EOF'
 #!/bin/bash
 case "${1:-}" in
-  -l) [ -e $SB/crontab ] && cat $SB/crontab || { echo "no crontab" >&2; exit 1; };;
+  -l) n=$(( $(cat $SB/cron_n 2>/dev/null || echo 0) + 1 )); echo $n > $SB/cron_n
+      if [ -e $SB/cron_fail ] && grep -qx $n $SB/cron_fail; then         # a chosen read fails (#178r2-2)
+        [ -e $SB/cron_partial ] && head -1 $SB/crontab; echo "read error" >&2; exit 1; fi
+      [ -e $SB/crontab ] && cat $SB/crontab || { echo "no crontab" >&2; exit 1; };;
   -) [ -e $SB/crontab_fail ] && { rm -f $SB/crontab_fail; exit 1; }; t=$(mktemp); cat > $t; mv $t $SB/crontab;;
   *) cat "$1" > $SB/crontab;;
 esac
@@ -167,5 +171,20 @@ echo "N: --recover after a lost lock and a .gz-only label -> materialized before
 setup; rc=$(inst); rm -f $(L)/done; gz_label; rc2=$(inst --recover)
 check "recovered: the old state and the label's plain form" '[ "$rc2" = 0 ] && [ -e $(L)/restored.ok ] && olds && plain_equal'
 rm -rf $SB
+
+for mode in read partial verify; do
+  echo "O-$mode: --rollback with a crontab read failing ($mode) -> no restored.ok, unrelated jobs kept"
+  setup; rc=$(inst); CRON1=$(cat $SB/crontab); echo 0 > $SB/cron_n
+  case $mode in read) echo 1 > $SB/cron_fail;; partial) echo 1 > $SB/cron_fail; touch $SB/cron_partial;;
+                verify) echo 2 > $SB/cron_fail;; esac
+  rc2=$(inst --rollback)
+  check "no restored.ok, no rolled_back.ok" '[ "$rc" = 0 ] && [ "$rc2" = 1 ] && [ ! -e $(L)/restored.ok ] && [ ! -e $(L)/rolled_back.ok ]'
+  if [ $mode = verify ]; then
+    check "every unrelated job kept, only ours removed" '[ "$(cat $SB/crontab)" = "$CRON0" ]'
+  else
+    check "the crontab unchanged" '[ "$(cat $SB/crontab)" = "$CRON1" ]'
+  fi
+  rm -rf $SB
+done
 
 [ $fail = 0 ] && echo "ALL PASS" || { echo "FAILURES"; exit 1; }

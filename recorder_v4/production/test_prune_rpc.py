@@ -159,3 +159,13 @@ def test_a_failed_directory_sync_deletes_nothing_and_dry_runs_write_nothing(tmp_
     with pytest.raises(OSError):
         P.run(chain, rec, led, listing=drive(chain, rec), now=NOW, say=lambda *_: None)
     assert (chain / EV).exists()
+
+
+def test_a_retry_after_a_failed_ledger_sync_deletes_nothing(tmp_path, monkeypatch):        # #178r2-1
+    chain, rec = world(tmp_path)
+    monkeypatch.setattr(P, "fsync_dir", lambda d: (_ for _ in ()).throw(OSError("dir fsync")))
+    for _ in range(2):
+        with pytest.raises(OSError):
+            P.run(chain, rec, P.Ledger(tmp_path / "led" / "l.jsonl"), listing=drive(chain, rec), now=NOW,
+                  say=lambda *_: None)
+        assert (chain / EV).exists()

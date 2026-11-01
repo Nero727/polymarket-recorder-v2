@@ -126,3 +126,12 @@ def test_a_dry_run_creates_no_ledger(box):
     d, f, _ = box
     led = L.Ledger(d.parent / "dry" / "ledger.jsonl")
     assert go(d, led, dry=True) == 0 and not (d.parent / "dry").exists()
+
+
+def test_a_retry_after_a_failed_ledger_sync_discards_nothing(box, monkeypatch):           # #178r2-1
+    d, f, _ = box
+    monkeypatch.setattr(L, "fsync_dir", lambda p: (_ for _ in ()).throw(OSError("dir fsync")))
+    for _ in range(2):
+        with pytest.raises(OSError):
+            go(d, L.Ledger(d.parent / "led" / "ledger.jsonl"))
+        assert f["closed"].exists()

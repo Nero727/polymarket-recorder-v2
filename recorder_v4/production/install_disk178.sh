@@ -14,7 +14,8 @@
 # as .gz first gets its plain .json, verified, by the pinned convert_labels.py on the inherited lock (--lock-fd 8, with
 # a whole-expansion disk preflight and RESERVE_GB kept free).  If that is not possible, the restore is REFUSED and the
 # new code, which reads both forms, stays.  Then the old files are put back and checked, every new file is removed,
-# our crontab line removed and checked absent, the cron.d file removed.
+# our crontab line removed (the crontab read in full first; a failed read or check changes nothing and gives no
+# restored.ok; the result must equal the old crontab without our line, #178r2-2), the cron.d file removed.
 # --rollback (#178r1-3): the one rollback entry point, before or after the bulk label conversion, under one lock owner.
 # --recover: the same restore after a failed run, also after a lost lock (it materializes before restoring).
 # The workstation first copies the seven files and this script into /home/ubuntu/rv4_disk178_incoming/.
@@ -37,10 +38,10 @@ new() { case $1 in
   eligibility.py) echo 2822a05d466f1bda58639e53267758f5b814511fc02430a7523783189c1cff6d;;
   rv4_research.py) echo b13eef2d9f0f093e91c7162f9cd1b0f50018f30399398a624c91283f318f7019;;
   eligibility_run.sh) echo c1c0a170e9f9f4813427433267f69f3040cc527363d8f5f33b827d1c2ae9e510;;
-  convert_labels.py) echo 1a7ad99bd58108a8b287b0053c1080102339851f521b14080039614d04b4d3ce;;
-  prune_rpc.py) echo 5aef56a34a4fc1a6732b0cc49d5fb89bd79be8e2c40a89a409f0035af403333e;;
+  convert_labels.py) echo ab587e0f6b4dc9658e7d529249e9993cadf868ef5e6e9f95be3ea57eae053ed6;;
+  prune_rpc.py) echo 657fff4225f92ae7e42dd0e9b6d3dc4e6f50eb2d40f2d85b230db41b9723719c;;
   prune_rpc.sh) echo 6485db4a324fd6350e8eab7c3988806078f13456aa158a016d373fdc3ce4fb81;;
-  legacy_prune.py) echo b0a9362d145f9003c8c7d0167fc37cf810bdee03816f95ec5385a1bd1b904b77;;
+  legacy_prune.py) echo d3ba2efcd84beefa492712f4dc44a1161634fe2deee30835e11924218edae3a1;;
   esac; }
 
 take_locks() {          # fd 8: the label runner's lock, fd 9: the chain runner's lock; inherited ones are re-checked
@@ -59,6 +60,24 @@ materialize() {         # every version stored only as .gz gets its verified pla
   ( ulimit -v 1048576; nice -n 19 ionice -c3 python3 -I $c $Q/labels $Q/label_convert/ledger.jsonl \
       $Q/.eligibility.lock --rollback --lock-fd 8 --reserve-gb $RESERVE_GB ) >> $L/materialize.txt 2>&1
 }
+cron_remove() {         # only our line goes; every other job stays (#178r2-2).  A failed read changes nothing.
+  local cur want got r
+  cur=$(crontab -l) || { echo "restore: the crontab could not be read; left unchanged" >> $L/stopped.txt; return 1; }
+  want=$(printf '%s\n' "$cur" | grep -vxF -- "$CRON"); r=$?
+  [ $r -le 1 ] || { echo "restore: filtering the crontab failed; left unchanged" >> $L/stopped.txt; return 1; }
+  if [ "$want" != "$cur" ]; then
+    printf '%s\n' "$want" | crontab - || { echo "restore: the crontab write failed" >> $L/stopped.txt; return 1; }
+  fi
+  got=$(crontab -l) || { echo "restore: the crontab could not be read back" >> $L/stopped.txt; return 1; }
+  [ "$got" = "$want" ] || { echo "restore: the crontab is not the intended one" >> $L/stopped.txt; return 1; }
+}
+cron_add() {            # the whole crontab read first; the result must be exactly the old one plus our line
+  local cur got
+  cur=$(crontab -l) || return 1
+  printf '%s\n%s\n' "$cur" "$CRON" | crontab - || return 1
+  got=$(crontab -l) || return 1
+  [ "$got" = "$cur"$'\n'"$CRON" ]
+}
 restore() {
   local ok=1 f
   if [ -e $L/mutated ]; then
@@ -69,8 +88,7 @@ restore() {
     fi
     for f in $(tac $L/mutated); do
       case $f in
-        crontab) { crontab -l 2>/dev/null | grep -vxF "$CRON" || true; } | crontab - \
-                   && ! crontab -l 2>/dev/null | grep -qxF "$CRON" || ok=0;;
+        crontab) cron_remove || ok=0;;
         cron.d) sudo -n rm -f $CD; [ ! -e $CD ] || ok=0;;
         legacy_prune.py) sudo -n rm -f $RL/legacy_prune.py; [ ! -e $RL/legacy_prune.py ] || ok=0;;
         added:*) rm -f $Q/${f#added:}; [ ! -e $Q/${f#added:} ] || ok=0;;
@@ -137,7 +155,7 @@ assert callable(E.write_label) and callable(R.Label.digest)" $Q ) || die "the ne
   ( cd /tmp && python3 -I -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" $RL/legacy_prune.py ) \
     || die "the installed legacy_prune.py does not parse"
   echo crontab >> $L/mutated || die "record of the crontab"
-  { crontab -l; echo "$CRON"; } | crontab - && crontab -l | grep -qxF "$CRON" || die "adding the crontab line"
+  cron_add || die "adding the crontab line"
   echo cron.d >> $L/mutated || die "record of $CD"
   printf '# rv4: daily discard of the closed old-format log files (QMS #178 D3)\n%s\n' "$CDLINE" > $L/cron.d.new \
     && sudo -n install -m 644 -o root -g root $L/cron.d.new $CD && sudo -n cmp -s $L/cron.d.new $CD || die "adding $CD"

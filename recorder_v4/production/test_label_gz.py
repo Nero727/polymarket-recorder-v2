@@ -388,3 +388,70 @@ def test_an_inherited_lock_is_accepted_only_when_it_is_the_lock_and_ours(tmp_pat
             assert C.main(args + ["--lock-fd", str(o.fileno())], remote=None) == 3     # another file
         with open(lk, "a+") as second:                                                  # the file, not our lock
             assert C.main(args + ["--lock-fd", str(second.fileno())], remote=None) == 3
+
+
+# ---------------------------------------------------------------- #178r2-1: retries never take existence for durability
+def test_a_retry_after_a_failed_sync_syncs_again_before_any_deletion(tmp_path, monkeypatch):
+    roots, drive, lab = old_world(tmp_path)
+    calls, state = [], {"fail": True}
+
+    def fs(d):
+        calls.append(("fsync", str(d)))
+        if state["fail"]:
+            raise OSError("dir fsync")
+
+    monkeypatch.setattr(C, "fsync_dir", fs)
+    remote, led = remote_as_uploaded(lab), tmp_path / "led" / "l.jsonl"
+    for _ in range(2):                                              # the first attempt, then a retry on that state
+        with pytest.raises(OSError):
+            conv(lab, led, remote).run()
+        assert all((lab / f"eligibility_{H}_v{k}.json").exists() for k in (1, 2))
+        assert all(f"eligibility_{H}_v{k}.json" in remote.files for k in (1, 2))
+    state["fail"] = False
+    real = pathlib.Path.unlink
+
+    def ul(self, *a, **k):
+        calls.append(("unlink", self.name))
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(pathlib.Path, "unlink", ul)
+    calls.clear()
+    assert conv(lab, led, remote).run() == 0
+    first = calls.index(("unlink", f"eligibility_{H}_v1.json"))
+    synced = {d for k, d in calls[:first] if k == "fsync"}
+    assert {str(lab), str(led.parent), str(led.parent.parent)} <= synced
+
+
+def test_a_ledger_whose_directory_sync_failed_is_synced_again_by_the_next_process(tmp_path, monkeypatch):
+    roots, drive, lab = old_world(tmp_path)
+    led = tmp_path / "led" / "l.jsonl"
+
+    def fs(d):
+        if Path(d) == led.parent:
+            raise OSError("ledger dir fsync")
+
+    monkeypatch.setattr(C, "fsync_dir", fs)
+    remote = remote_as_uploaded(lab)
+    for _ in range(2):
+        with pytest.raises(OSError):
+            conv(lab, led, remote).run()
+        assert all((lab / f"eligibility_{H}_v{k}.json").exists() for k in (1, 2))
+
+
+def test_a_rollback_retry_syncs_before_it_declares_success(tmp_path, monkeypatch):
+    roots, drive, lab = old_world(tmp_path)
+    assert conv(lab, tmp_path / "l.jsonl", remote_as_uploaded(lab)).run() == 0
+    calls, state = [], {"fail": True}
+
+    def fs(d):
+        calls.append(str(d))
+        if state["fail"]:
+            raise OSError("dir fsync")
+
+    monkeypatch.setattr(C, "fsync_dir", fs)
+    for _ in range(2):                                              # the plain names exist after the first attempt
+        with pytest.raises(OSError):
+            conv(lab, tmp_path / "l.jsonl", None).rollback()
+    state["fail"] = False
+    calls.clear()
+    assert conv(lab, tmp_path / "l.jsonl", None).rollback() == 0 and str(lab) in calls

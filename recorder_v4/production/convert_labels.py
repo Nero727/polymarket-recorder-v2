@@ -26,8 +26,9 @@ write the whole expansion is checked against the free space and RESERVE (#178r1-
 (directory fsync), and at the end every logical version must have a plain .json equal to its content.  Only then may
 older code be restored (install_disk178.sh --rollback does all of it under one lock owner).
 Disk: every write is checked against free space minus its own size minus RESERVE before it starts.
-Durability (#178r1-5): a new ledger, its directory and every newly published label name are fsynced into their
-directories before anything is deleted or declared restorable.
+Durability (#178r1-5, #178r2-1): every process fsyncs its ledger's directory and all ancestors before its first
+line counts; the label directory is fsynced before every local deletion and before a rollback is declared complete.
+Existence is never taken for durability, so a retry after a failed sync syncs again before it deletes or restores.
 --lock-fd N: the caller already holds the lock on descriptor N (inherited).  It is accepted only when N is the LOCK
 file itself (same device and inode) and an exclusive non-blocking flock on N succeeds -- i.e. this process tree owns
 the lock; otherwise exit 3.  There is no option to run without the lock.
@@ -73,33 +74,26 @@ def fsync_dir(d: Path) -> None:
         os.close(fd)
 
 
-def make_dirs_durable(d: Path) -> None:
-    missing = []
-    while not d.exists():
-        missing.append(d)
-        d = d.parent
-    for q in reversed(missing):
-        q.mkdir()
-        fsync_dir(q.parent)
-
-
 class Ledger:
     def __init__(self, path: Path):
         self.path = path
+        self.durable = False             # this process has fsynced the ledger's entry and every ancestor directory
 
     def add(self, rec: dict) -> None:
-        """One durable line, its file and directories included; any failure raises (and so prevents the deletion that
-        would follow)."""
+        """One durable line (#178r1-5, #178r2-1): the line is fsynced, and before THIS process's first line counts,
+        the ledger's directory and every ancestor directory are fsynced too, whether this run created them or an
+        earlier, failed one did: existence is never taken for durability.  Any failure raises, so the deletion that
+        would follow never happens (the intent is always written before its deletion)."""
         rec = {"t": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **rec}
-        new = not self.path.exists()
-        if new:
-            make_dirs_durable(self.path.parent)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.path, "a") as fh:
             fh.write(json.dumps(rec, sort_keys=True) + "\n")
             fh.flush()
             os.fsync(fh.fileno())
-        if new:
-            fsync_dir(self.path.parent)
+        if not self.durable:
+            for d in (self.path.parent, *self.path.parent.parents):
+                fsync_dir(d)
+            self.durable = True
 
     def lines(self) -> list:
         if not self.path.exists():
@@ -248,6 +242,7 @@ class Converter:
         if self.dry:
             self.say(f"would delete {name} (local)")
             return
+        fsync_dir(self.dir)                              # the .gz entry is durable, made now or by an earlier run (r2-1)
         st = j.stat()
         self.ledger.add({"phase": "local", "step": "intent", "name": name, "path": str(j), "size": st.st_size,
                          "sha256": sha, "md5": md5, "gz_md5": gz_md5, "remote_gz_md5": listing[g.name],
@@ -346,6 +341,7 @@ class Converter:
                              "sha256": hashlib.sha256(data).hexdigest()})
             n += 1
         if not self.dry:
+            fsync_dir(self.dir)                          # every plain name, also those an earlier failed run linked (r2-1)
             self.verify_plain()
         self.say(f"rollback: {n} plain .json written; every version has its plain form")
         return 0
