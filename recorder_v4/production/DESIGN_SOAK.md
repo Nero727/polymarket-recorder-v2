@@ -99,7 +99,8 @@ F2: this restart also resets the main's memory headroom (62 MiB on 11-01; the tr
   - the journal of its invocation (every entry whose INVOCATION_ID or _SYSTEMD_INVOCATION_ID is that invocation, as
     JSON).
   It then evaluates G over these copies and writes gate.json.  The directory is outside /srv, so no cleanup removes
-  it, and it is copied to Drive (Recorder v4 quality/stops) after md5 verification.
+  it.  A flat copy (stop_<ns>_session_<id>.tar.gz and gate_<ns>_session_<id>.json) goes to the health folder, which
+  health_upload.py keeps current on Drive with its md5 checks (build note B4).
 - This covers every stop, whether planned (E0, E3, RZ, aux_mem_watch) or not.  The restart tools call
   `stop_evidence.py --session S --wait 600` and proceed only on a gate.json.
 
@@ -109,8 +110,10 @@ F2: this restart also resets the main's memory headroom (62 MiB on 11-01; the tr
 2. **Lifecycle.**
    - The L records with that (boot, unit, PID, start ticks) give exactly one distinct invocation X.  Repeated
      identical observations are allowed; a conflict fails, and so does a lifecycle L never observed.
-   - In that boot's journal there is exactly one "Main process exited" record of the unit with INVOCATION_ID X,
-     EXIT_CODE exited, and EXIT_STATUS 0.
+   - The exit (corrected at the build, note B1): X's journal has exactly one "Deactivated successfully" record and
+     no "Main process exited" or "Failed with result" record.  When a restart operation stopped the unit, its stop
+     record (read between `systemctl stop` and `systemctl start`) also names X with ExecMainCode 1 (exited),
+     ExecMainStatus 0 and Result success.
    - The old lifecycle has ended: X's stop record is present, and no process with that PID and start ticks exists.
 3. **Manifest.**
    - clean is true, and cleanup_errors is empty.
@@ -371,3 +374,29 @@ Non-blocking, adopted:
 - Option A remains the operator's; no resize approval is implied.
 Next: build L, G and E0 (stop_evidence.py, install_main_rev7.sh, tests, a harness), then code review before
 operating any of them.
+
+**Build notes (for the code review #181).**  Facts found on the box while building L, G and E0, and what the build
+does about them:
+- B1 systemd 255 (255.4-1ubuntu8.18) writes NO "Main process exited" record for a successful exit.  The 21 clean aux
+  stops each have "Stopping" (de5b426a), "Deactivated successfully" (7ad2d189), "Stopped" (9d1aaa27) and "Consumed"
+  (ae8f7b86), and no EXIT_STATUS.  Only failures carry "Main process exited" (98e32220, EXIT_CODE and EXIT_STATUS)
+  and "Failed with result" (d9b373ed): the two rev6e stops (status 3) and the 10-18 OOM kill (status 9).  So G item
+  2's exit is "Deactivated successfully" with no exit or failure record.  For systemd that "success" also admits a
+  death by a clean signal (SIGTERM, SIGHUP, SIGINT, SIGPIPE), which only items 6-9 exclude: a clean final manifest
+  and session_stop are written by the recorder's shutdown path alone.  Therefore the restart operation runs
+  `systemctl stop`, reads `systemctl show` (InvocationID, ExecMainCode, ExecMainStatus, Result: they persist while
+  the unit is inactive), and only then `systemctl start`.  Its stop record makes exit status 0 itself evidence for
+  E0, E3 and RZ.  Watch restarts and unplanned stops have the journal only.
+- B2 The restart operation issues the start in a `finally` once a stop was issued, records both systemctl return
+  codes (a failure fails the operation), and releases the collector's lock before waiting for the new session.
+- B3 A stop whose attribution or lifecycle is missing, or whose end is not yet visible, is retried for SETTLE_S
+  (30 min) and then judged: a failure.
+- B4 The Drive copy goes through the health folder (flat files), not a new uploader.
+- B5 The envelope readers read the tail of a part file and stream a chunk: a pm part reaches about 100 MB within ten
+  minutes, so nothing is decompressed whole.
+- B6 Real data, read-only:
+  - L's observation works on both live units, and both are capturing;
+  - session_boot attributes S1 (10-22);
+  - the journal query of S1's invocation returns exactly one "RAW SESSION NOT CLEAN" record (producers_stopped:
+    only "stop BIN_TRADE" false, "producers" true, errors {}) and the exit-3 and failed records;
+  - S1's sink predicate holds.

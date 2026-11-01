@@ -1,0 +1,180 @@
+#!/bin/bash
+# E0 (DESIGN_SOAK.md, QMS #180r1): the main recorder to rev 7, in place.  /home/ubuntu/rv4 is the main recorder's
+# runtime only (the readers use /home/ubuntu/rv4_7b).  It becomes rv4_7b without the two aux files: six files take
+# rv4_7b's pinned bytes, and SHA256SUMS becomes rv4_7b's manifest without rv4_aux.py and test_rv4_aux.py.  No unit,
+# argument, session_boot ENTRY or schedule change.  Then ONE planned restart of recorder_v4 through
+# stop_evidence.py --restart (L, G): S2's stop is gated with the rev6e allowlist (E0 step 6), and the new session must
+# be observed capturing.
+# Serialized against aux_mem_watch (180r1-R2): its lock (/var/lib/rv4_auxwatch/.lock, fd 5) is held from before the
+# first change until this process exits.  The E0 step-4 rechecks (the aux's session and capture, the window minute,
+# the night hours, the disk margin) run under it, inside --restart, immediately before the stop.
+# Exit: 0 transition done; 1 STOP (nothing changed, or the files restored without a restart); 2 G failed or the new
+# session's code is not rev 7 (after the restart: a recorder fault, reported; the files stay rev 7); 4 the new session
+# was not observed capturing (reported).
+# --rollback: rev6e's files back and one gated restart (a rev 7 stop: the full G, no waiver); a failed precheck puts
+# rev 7 back and restarts nothing.  --recover: after a run that ended between its first change and its restart, the
+# old files back (no restart).
+# The workstation first copies this script into /home/ubuntu/rv4_e0_incoming/.
+# Run as root: bash /home/ubuntu/rv4_e0_incoming/install_main_rev7.sh [--rollback | --recover]
+set -u -o pipefail
+umask 022
+R=/home/ubuntu/rv4; P=/home/ubuntu/rv4_7b; L=/home/ubuntu/rv4prod_records/install_main_rev7
+SE=/usr/local/lib/rv4prod/stop_evidence.py; WL=/var/lib/rv4_auxwatch/.lock; SBD=/var/lib/rv4_sessionboot
+ST=/var/lib/rv4_stopev; RAW=/srv/rv4prod/raw; CRON=/etc/cron.d/rv4-stop-evidence
+S2=1792650853_838b93e3
+LOCK_WAIT=${LOCK_WAIT:-600}
+FILES="make_v4.py raw_replay.py test_recorder_v4.py book_poller.py raw_capture.py recorder_v4_proposed.py"
+SE_PIN=df62efc45f9e6e091f8165b466e63ec7ea5e79065c638cad12f982f0a44ca502
+P_SUMS=567e8c36d894cf81e821c2594a9aeb395b11ffdcfd81fddc51fcfe83c82c86d1
+REF=72b08394b764673dcf0366f8fa3865e78b3a03fa1eab2665301404a60234810c
+PRE="--window-min 4-9 --avoid 00:00-03:30 --min-free-bytes 8000000000"
+old() { case $1 in
+  recorder_v4_proposed.py) echo bc2d6058d7dc657a716fb73ef1e292cd6feafcff2cfc571c027896bf53cfb30b;;
+  raw_capture.py) echo fc16fd6a9a948cbc724f9494ab1c1370c5d02293623f75b237425a547aea02fa;;
+  book_poller.py) echo f35ec39ee9ca4a941d55f9e9dfc3964acce3139107e8e1f9305157e2f3497dfc;;
+  make_v4.py) echo af796343f7c0f21c99d0ca28d06224c8721ee105910580653f4b1a15263f2348;;
+  raw_replay.py) echo b2f67714bfef12b193e4be9bc7a420f65b33f8a0c62b18672ba0b1e0906972fc;;
+  test_recorder_v4.py) echo 7bd8a87bd5627e22c32ad2d9ce71b5146d703f19ed59dd2285859f076b1a0a20;;
+  SHA256SUMS) echo 09b5e4378097f11acc9ba2dcc38dc6f8b642e1fc8160967501eb50579a0fa94a;;
+  esac; }
+new() { case $1 in
+  recorder_v4_proposed.py) echo dd6d87260615e4fbbbd17fbe494001c5e53aa7b4f87ddd532ca806b05cba762b;;
+  raw_capture.py) echo 94afcf9b4c7ae31955cc2c51e617add3323c9035ba642bf855c59f290bd7ba12;;
+  book_poller.py) echo 63bae580e56bff69e0768cc95919036ab4fc9aba3099a36b21f8ef509fac3e6a;;
+  make_v4.py) echo 5aa44d4fcd783cb73147e8e1dbf58677361561d13e00be858357fa6a125b394d;;
+  raw_replay.py) echo 3c2aa9d58dd531cebead3d1db83d3e230bc194f119fc0cabf67c2e944b8ef284;;
+  test_recorder_v4.py) echo 07cd939575d7063231e7ce14290f1b205f876d2cd69e3b8159308ccccbf080db;;
+  SHA256SUMS) echo 761704717659dc60ff884bcf1fccab4f560bfb06ee0fdc53a0766ff58198e054;;
+  esac; }
+[ "$(id -u)" = 0 ] || { echo "STOP: run as root" >&2; exit 1; }
+sha() { sha256sum "$1" | cut -c1-64; }
+ts() { date -u +%Y%m%dT%H%M%SZ; }
+at() {                                  # $1 old|new: every file and SHA256SUMS of $R at those pins
+  local f; for f in $FILES SHA256SUMS; do [ "$(sha $R/$f)" = "$($1 $f)" ] || return 1; done
+}
+put() {                                 # $1 old|new; $2 source dir of the files (backups or $P): atomic per file
+  local f src
+  for f in $FILES; do
+    src=$2/$f; [ "$2" = "$L" ] && src=$L/$f.before
+    install -m 644 -o ubuntu -g ubuntu $src $R/.$f.new && mv -f $R/.$f.new $R/$f || return 1
+  done
+  if [ "$1" = new ]; then
+    grep -v ' \*rv4_aux.py$' $P/SHA256SUMS | grep -v ' \*test_rv4_aux.py$' > $R/.SHA256SUMS.new || return 1
+  else
+    cp $L/SHA256SUMS.before $R/.SHA256SUMS.new || return 1
+  fi
+  chown ubuntu:ubuntu $R/.SHA256SUMS.new && chmod 644 $R/.SHA256SUMS.new && mv -f $R/.SHA256SUMS.new $R/SHA256SUMS \
+    && at $1 && (cd $R && sha256sum -c --strict --quiet SHA256SUMS) > /dev/null
+}
+imports() {                             # the unit's interpreter loads the package ($1 old|new)
+  local want=2.0; [ "$1" = new ] && want=10.0
+  ( cd /tmp && $R/.venv/bin/python -B -I -c "import sys; sys.path.insert(0, sys.argv[1])
+import raw_capture, book_poller, ref_meta_outcome, recorder_v4_proposed as m
+assert float(getattr(m, 'STOP_FEED_S', 2.0)) == float(sys.argv[2])" $R $want )
+}
+aux_session() {                         # the aux's one observed session in session_boot's newest record
+  python3 -I -c "import json, sys, glob
+f = sorted(glob.glob(sys.argv[1] + '/session_boot_*.jsonl'))[-1]
+rec = json.loads(open(f, 'rb').read().split(b'\n')[:-1][-1])
+u = rec['units']['recorder_v4_aux']; s = u.get('sessions') or []
+assert u['status'] == 'observed' and len(s) == 1 and s[0].startswith('second/session_')
+print(s[0][len('second/session_'):])" $SBD
+}
+sources() {                             # $1 session, $2 old|new: its manifest's sources_sha256 are those pins
+  python3 -I -c "import json, sys
+m = json.load(open(sys.argv[1] + '/dev/session_' + sys.argv[2] + '/session_manifest.json'))
+want = dict(zip(['recorder_v4_proposed.py', 'raw_capture.py', 'book_poller.py', 'ref_meta_outcome.py'], sys.argv[3:]))
+sys.exit(0 if m.get('sources_sha256') == want else 1)" $RAW $1 $($2 recorder_v4_proposed.py) $($2 raw_capture.py) \
+    $($2 book_poller.py) $REF
+}
+l_running() {                           # L installed at its pin and observing (a lifecycle record within 3 min)
+  [ "$(sha $SE)" = "$SE_PIN" ] && [ -e $CRON ] && python3 -I -c "import glob, sys, time
+f = sorted(glob.glob(sys.argv[1] + '/lifecycle_*.jsonl'))
+import os; sys.exit(0 if f and time.time() - os.path.getmtime(f[-1]) < 3700 else 1)" $ST
+}
+take_watch_lock() { exec 5>>$WL || return 1; flock -w $LOCK_WAIT 5; }
+restore() {                             # the backups back, verified (no restart)
+  [ -e $L/mutated ] || { date -u +%FT%TZ > $L/restored.ok; return 0; }
+  put old $L && imports old && date -u +%FT%TZ > $L/restored.ok
+}
+
+if [ "${1:-}" = --recover ]; then
+  [ -e $L/mutated ] && [ ! -e $L/restart_started ] && [ ! -e $L/restored.ok ] \
+    || { echo "STOP: nothing to recover in $L (no change, a restart already ran, or already restored)" >&2; exit 1; }
+  take_watch_lock || { echo "STOP: aux_mem_watch's lock not obtained; nothing changed" >&2; exit 1; }
+  restore && { echo "recovered: rev6e's files are back (no restart)"; exit 0; }
+  echo "RECOVERY INCOMPLETE: see $L" >&2; exit 1
+fi
+
+if [ "${1:-}" = --rollback ]; then
+  [ -e $L/done ] && [ ! -e $L/rolled_back.ok ] || { echo "STOP: no completed transition in $L to roll back" >&2; exit 1; }
+  at new && l_running || { echo "STOP: the package is not rev 7 at its pins, or L is not running" >&2; exit 1; }
+  AUX=$(aux_session) || { echo "STOP: the aux is not observed in one session" >&2; exit 1; }
+  take_watch_lock || { echo "STOP: aux_mem_watch's lock not obtained; nothing changed" >&2; exit 1; }
+  put old $L && imports old || { put new $P; echo "ROLLBACK STOPPED: the old files did not install; rev 7 is back" >&2
+                                 exit 1; }
+  python3 -I $SE --restart recorder_v4 --aux-session $AUX $PRE --report $L/rollback_restart.json > /dev/null; rc=$?
+  if [ $rc = 3 ]; then
+    put new $P && imports new && echo "ROLLBACK NOT RUN: a precheck failed (see $L/rollback_restart.json); rev 7 is back" >&2
+    exit 1
+  fi
+  [ $rc = 0 ] && sources "$(python3 -I -c "import json, sys; print(json.load(open(sys.argv[1]))['new_session'])" \
+                 $L/rollback_restart.json)" old || { echo "ROLLBACK: G or the new session failed (exit $rc); see $L" >&2
+                                                     exit 2; }
+  date -u +%FT%TZ > $L/rolled_back.ok; echo "rolled back: the main runs rev6e again"; exit 0
+fi
+
+# ---- the transition
+if [ -e $L ]; then
+  [ -e $L/restored.ok ] && [ ! -e $L/done ] || { echo "STOP: $L exists and is not a restored failed run" >&2; exit 1; }
+  mv $L $L.failed_$(ts) || exit 1
+fi
+mkdir -p -m 700 $L || exit 1
+stop() { echo "STOP: $*" >&2; echo "$*" >> $L/stopped.txt; date -u +%FT%TZ > $L/restored.ok; exit 1; }   # no change
+at old || stop "the main's package is not rev6e at its pins"
+for f in $FILES; do [ "$(sha $P/$f)" = "$(new $f)" ] || stop "$P/$f is not at its rev 7 pin"; done
+[ "$(sha $P/SHA256SUMS)" = $P_SUMS ] || stop "$P/SHA256SUMS is not at its pin"
+l_running || stop "L (stop_evidence.py at its pin, with its cron line and a recent lifecycle record) is not running"
+systemctl is-active --quiet recorder_v4 && systemctl is-active --quiet recorder_v4_aux || stop "a recorder is not active"
+sources $S2 old || stop "S2's manifest does not name the rev6e code"
+AUX=$(aux_session) || stop "the aux is not observed in one session"
+echo "$AUX" > $L/aux_session
+take_watch_lock || stop "aux_mem_watch's lock not obtained within $LOCK_WAIT s"
+systemctl show -p InvocationID --value recorder_v4 > $L/invocation_before
+die() {                                 # before the restart: the old files back, verified; never a restart
+  echo "STOP: $*" >&2; echo "$*" >> $L/stopped.txt
+  restore || echo "RESTORE INCOMPLETE: see $L" >&2
+  [ -e $L/restored.ok ] && echo "the old files are back; nothing was restarted" >&2
+  exit 1
+}
+trap 'die "interrupted by a signal"' INT TERM HUP
+for f in $FILES SHA256SUMS; do
+  cp -p $R/$f $L/$f.tmp && cmp -s $R/$f $L/$f.tmp && mv $L/$f.tmp $L/$f.before || die "backup of $f"
+done
+echo all > $L/mutated || die "the change record"
+put new $P || die "installing the rev 7 files"
+imports new || die "the rev 7 package does not import"
+trap - INT TERM HUP                     # from here a signal must not restore: the restart may have begun
+date -u +%FT%TZ > $L/restart_started
+python3 -I $SE --restart recorder_v4 --waiver dev/$S2 --expect-session dev/$S2 --aux-session $AUX $PRE \
+  --report $L/restart.json > /dev/null
+rc=$?
+case $rc in
+  0) NEW=$(python3 -I -c "import json, sys; print(json.load(open(sys.argv[1]))['new_session'])" $L/restart.json)
+     sources "$NEW" new || { echo "the new session $NEW does not name the rev 7 code" >> $L/stopped.txt
+                             echo "FAULT: the new session's code is not rev 7 (see $L)" >&2; exit 2; }
+     date -u +%FT%TZ > $L/done
+     echo "E0 done: S2 gated (waived: rev6e stop), new main session $NEW on rev 7; records in $L"; exit 0;;
+  3) rm -f $L/restart_started
+     restore && { echo "STOP: a precheck failed under the lock (see $L/restart.json); nothing was restarted; the old" \
+                       "files are back" >&2; exit 1; }
+     echo "RESTORE INCOMPLETE after a failed precheck: see $L" >&2; exit 1;;
+  2) echo "FAULT: S2's stop failed G beyond the allowlist, or a systemctl step failed (see $L/restart.json); the main" \
+          "runs rev 7" >&2; exit 2;;
+  4) echo "FAULT: the new main session was not observed capturing within the wait (see $L/restart.json)" >&2; exit 4;;
+  *) if [ "$(systemctl show -p InvocationID --value recorder_v4)" = "$(cat $L/invocation_before)" ]; then
+       rm -f $L/restart_started
+       restore && { echo "STOP: stop_evidence.py failed before a restart (exit $rc); the old files are back" >&2; exit 1; }
+     fi
+     echo "FAULT: stop_evidence.py exit $rc and the restart state is not known to be unchanged; see $L" >&2; exit 1;;
+esac
