@@ -17,9 +17,12 @@
 # is started by stop_evidence.py --recover if it is not active, and the run is reported.
 # --verify: after the new main session's first coverage hour is written (its hour + 1 h 12 min), the transition is
 # done only when that hour lists the session `ok` (exit 0); 5 = not written yet; 2 = not ok.
-# --rollback (after a successful restart, whether its verification is pending, failed or done; #181r1-R4): rev6e's
-# files back and one gated restart (a rev 7 stop: the full G, no waiver); E0 is never marked done to enable it, and the
-# failure evidence stays; a failed precheck puts rev 7 back and restarts nothing.  --recover: after a run that ended between its first change and
+# --rollback (after a successfully gated transition, transition_pending, whether its verification is pending, failed
+# or done; #181r1-R4): rev6e's files back and one gated restart (a rev 7 stop: the full G, no waiver).  E0 is never
+# marked done to enable it, and the failure evidence stays.  The attempt is recorded (rollback_started) under the
+# watch lock before any change (#181r2-R1).  It is resolved only as rolled_back.ok, or as rollback_resolved_nostop
+# when no stop was issued and rev 7 is verified back with the main's lifecycle unchanged; any other outcome leaves it
+# unresolved, and --verify (which takes the same lock) then refuses for good.  --recover: after a run that ended between its first change and
 # its restart, the old files back (no restart).
 # The workstation first copies this script into /home/ubuntu/rv4_e0_incoming/.
 # Run as root: bash /home/ubuntu/rv4_e0_incoming/install_main_rev7.sh [--verify | --rollback | --recover]
@@ -111,22 +114,34 @@ except OSError:
     ticks = '-'
 print(boot, pid, ticks)" "$(systemctl show -p MainPID --value recorder_v4)" $PROC
 }
-stop_issued() {                         # the operation record says a stop was issued (or cannot be read: assume so)
-  [ -e $L/restart.json ] || return 1
+stop_issued() {                         # $1 (default restart.json): its operation record says a stop was issued, or
+  local r=${1:-$L/restart.json}         # it cannot be read (assume so)
+  [ -e $r ] || return 1
   python3 -I -c "import json, sys
-sys.exit(0 if any(s.get('stage') == 'stop_issued' for s in json.load(open(sys.argv[1]))['stages']) else 3)" \
-    $L/restart.json
+sys.exit(0 if any(s.get('stage') == 'stop_issued' for s in json.load(open(sys.argv[1]))['stages']) else 3)" $r
   case $? in 3) return 1;; *) return 0;; esac         # an unreadable record counts as issued
 }
 field() { python3 -I -c "import json, sys; print(json.load(open(sys.argv[1])).get(sys.argv[2]))" "$1" "$2"; }
+recover_main() {                        # a stop was (or may have been) issued: never restore; start the main if needed
+  echo "a stop may have been issued: no restore; stop_evidence.py --recover" >> $L/stopped.txt
+  python3 -I $SE --recover > $L/recover.json 2>&1
+  systemctl is-active --quiet recorder_v4 && echo "the main is active" >> $L/stopped.txt \
+    || echo "RECOVERY NEEDED: the main is not active" >> $L/stopped.txt
+}
 restore() {                             # the backups back, verified (no restart)
   [ -e $L/mutated ] || { date -u +%FT%TZ > $L/restored.ok; return 0; }
   put old $L && imports old && date -u +%FT%TZ > $L/restored.ok
 }
 
 if [ "${1:-}" = --verify ]; then         # #181-R1: done only after the new session's first coverage hour is ok
+  take_watch_lock || { echo "STOP: aux_mem_watch's lock not obtained" >&2; exit 1; }   # never inside a rollback
   [ -e $L/transition_pending ] && [ ! -e $L/done ] && [ ! -e $L/rolled_back.ok ] \
     || { echo "STOP: no pending transition in $L" >&2; exit 1; }
+  if [ -e $L/rollback_started ] && [ ! -e $L/rollback_resolved_nostop ]; then          # #181r2-R1
+    echo "STOP: a rollback was attempted and is not resolved as stopping nothing (see $L); E0 cannot be verified" >&2
+    exit 1
+  fi
+  at new || { echo "STOP: the main's package is not rev 7 at its pins" >&2; exit 1; }
   NEW=$(field $L/restart.json new_session) && [ -n "$NEW" ] || { echo "STOP: no new session in $L" >&2; exit 1; }
   H=$(python3 -I -c "import sys, time
 print(time.strftime('%Y%m%d%H', time.gmtime(int(sys.argv[1].split('_')[0]))))" $NEW)
@@ -154,17 +169,35 @@ if [ "${1:-}" = --rollback ]; then
   at new && l_running || { echo "STOP: the package is not rev 7 at its pins, or L is not running" >&2; exit 1; }
   AUX=$(aux_session) || { echo "STOP: the aux is not observed in one session" >&2; exit 1; }
   take_watch_lock || { echo "STOP: aux_mem_watch's lock not obtained; nothing changed" >&2; exit 1; }
-  put old $L && imports old || { put new $P; echo "ROLLBACK STOPPED: the old files did not install; rev 7 is back" >&2
-                                 exit 1; }
-  python3 -I $SE --restart recorder_v4 --aux-session $AUX $PRE --report $L/rollback_restart.json > /dev/null; rc=$?
-  if [ $rc = 3 ]; then
-    put new $P && imports new && echo "ROLLBACK NOT RUN: a precheck failed (see $L/rollback_restart.json); rev 7 is back" >&2
+  # #181r2-R1: the attempt is recorded durably before any change, and it blocks --verify until it is resolved as
+  # having stopped nothing (rev 7 back at its pins, the main's lifecycle unchanged and active).
+  lifecycle > $L/rollback_lifecycle_before || { echo "STOP: the main's lifecycle could not be read; nothing changed" >&2
+                                                 exit 1; }
+  rm -f $L/rollback_resolved_nostop $L/rollback_restart.json
+  date -u +%FT%TZ > $L/rollback_started && sync $L/rollback_started \
+    || { echo "STOP: the rollback intent could not be recorded; nothing changed" >&2; exit 1; }
+  nostop() {                            # resolve the attempt as stopping nothing, only after rev 7 is verified back
+    put new $P && imports new && ! stop_issued $L/rollback_restart.json \
+      && [ "$(lifecycle)" = "$(cat $L/rollback_lifecycle_before)" ] && systemctl is-active --quiet recorder_v4 \
+      && { echo "$(date -u +%FT%TZ) $*" > $L/rollback_resolved_nostop; return 0; }
+    echo "ROLLBACK UNRESOLVED: rev 7 not verified back, or the main's lifecycle changed ($*)" >> $L/stopped.txt
+    return 1
+  }
+  if ! { put old $L && imports old; }; then
+    nostop "the old files did not install" && echo "ROLLBACK STOPPED: the old files did not install; rev 7 is back" >&2
     exit 1
   fi
-  [ $rc = 0 ] && sources "$(python3 -I -c "import json, sys; print(json.load(open(sys.argv[1]))['new_session'])" \
-                 $L/rollback_restart.json)" old || { echo "ROLLBACK: G or the new session failed (exit $rc); see $L" >&2
-                                                     exit 2; }
-  date -u +%FT%TZ > $L/rolled_back.ok; echo "rolled back: the main runs rev6e again"; exit 0
+  python3 -I $SE --restart recorder_v4 --aux-session $AUX $PRE --report $L/rollback_restart.json > /dev/null; rc=$?
+  if [ $rc = 0 ] && sources "$(field $L/rollback_restart.json new_session)" old; then
+    date -u +%FT%TZ > $L/rolled_back.ok; echo "rolled back: the main runs rev6e again"; exit 0
+  fi
+  if [ $rc != 0 ] && [ $rc != 2 ] && [ $rc != 4 ] && nostop "the rollback restart did not stop (exit $rc)"; then
+    echo "ROLLBACK NOT RUN: nothing was stopped (exit $rc, see $L/rollback_restart.json); rev 7 is back" >&2; exit 1
+  fi
+  [ $rc = 0 ] || [ $rc = 2 ] || [ $rc = 4 ] || recover_main
+  echo "ROLLBACK FAULT: a stop was issued and the rollback did not complete (exit $rc); the attempt stays unresolved," \
+       "so E0 cannot be verified; see $L" >&2
+  exit 2
 fi
 
 # ---- the transition
@@ -204,12 +237,6 @@ python3 -I $SE --restart recorder_v4 --waiver dev/$S2 --expect-session dev/$S2 -
 rc=$?
 unchanged() {                          # no stop issued (durable stages) AND the same live lifecycle as before
   ! stop_issued && [ "$(lifecycle)" = "$(cat $L/lifecycle_before)" ] && systemctl is-active --quiet recorder_v4
-}
-recover_main() {                        # a stop was (or may have been) issued: never restore; start the main if needed
-  echo "a stop may have been issued: no restore; stop_evidence.py --recover" >> $L/stopped.txt
-  python3 -I $SE --recover > $L/recover.json 2>&1
-  systemctl is-active --quiet recorder_v4 && echo "the main is active" >> $L/stopped.txt \
-    || echo "RECOVERY NEEDED: the main is not active" >> $L/stopped.txt
 }
 case $rc in
   0) NEW=$(field $L/restart.json new_session)

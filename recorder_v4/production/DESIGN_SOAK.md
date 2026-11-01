@@ -452,3 +452,18 @@ Non-blocking, adopted:
 - "every ended lifecycle" means every lifecycle L observed that a later observation no longer shows.  A lifecycle
   that started and ended between two samples is not enumerated: its session, if any, is still queued by its final
   manifest, and G then fails its lifecycle item.
+
+**#181r2 (commit a78e5de): REVISE** (Astra, header-verified).  R1-R3 closed, R4 partial; L has no remaining
+blocker.  One required change, answered in #181r3:
+- 181r2-R1 (install_main_rev7.sh): a rollback is now recorded before any change (rollback_started, synced, under
+  aux_mem_watch's lock), after the main's lifecycle has been read.  It is resolved only:
+  - as rolled_back.ok (G passed and the new session names rev6e); or
+  - as rollback_resolved_nostop: no stop_issued in the rollback's operation record, rev 7 put back and verified at its
+    pins, and the main's lifecycle unchanged and active.
+  Any other outcome (G failed after the rev6e start, a crash or kill after the stop, a systemctl failure) leaves the
+  attempt unresolved; --recover runs where a stop may have been issued.  --verify takes the same lock and refuses for
+  good while an attempt is unresolved, and also when the package is not rev 7.
+Corrections to my #181r2 framing, adopted:
+- "--verify is refused after a rollback" was true only after rolled_back.ok, not after a failed or interrupted one.
+- "Any successful restart" was too broad: rollback eligibility is a successfully gated transition (exit 0, rev 7
+  sources, first observation within 300 s).

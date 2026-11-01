@@ -9,7 +9,8 @@
 # restored; N2 (#181-R4) stop done, start failed, then a crash: no restore, --recover, the record kept; N3 a crash with
 # no record but a changed lifecycle -> no restore; O the new session not naming rev 7; P not observed within 5 min;
 # V --verify (not written yet, ok, not ok); K --rollback after --verify; K2 while it is pending; K3 after it failed;
-# M --rollback with a failed precheck.
+# M --rollback with a failed precheck (resolved, then verified); R1a-R1c (#181r2-R1) a rollback that stopped and did
+# not complete (G failed, killed, crashed): --verify refuses for good.
 # Linux (the box): bash test_install_main_rev7.sh, beside install_main_rev7.sh.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -51,8 +52,10 @@ rc = int(os.environ.get("FAKE_RC", "0"))
 rep = sys.argv[sys.argv.index("--report") + 1]
 full = "stop_issued stopped stop_record start_issued started gated new_session done"
 stages = os.environ.get("FAKE_STAGES", {0: full, 2: full, 4: full, 3: "precheck_failed", 1: ""}[rc]).split()
-if rc in (0, 2, 4) or os.environ.get("FAKE_PID_CHANGE"):
-    open(sb + "/pid", "w").write("800\n")
+if rc in (0, 2, 4) or os.environ.get("FAKE_PID_CHANGE") or os.environ.get("FAKE_KILL_PARENT"):
+    n = int(open(sb + "/restarts").read()) + 1 if os.path.exists(sb + "/restarts") else 1
+    open(sb + "/restarts", "w").write(str(n))
+    open(sb + "/pid", "w").write(f"{800 + n}\n")                   # a new lifecycle each restart
 if os.environ.get("FAKE_DOWN"):
     open(sb + "/pid", "w").write("0\n")
     open(sb + "/inactive", "w").write("")
@@ -63,6 +66,9 @@ if rc == 0:
 if stages:
     json.dump({"new_session": os.environ["NEWS"], "rc": rc, "stages": [{"stage": s} for s in stages],
                "new_observed_after_s": float(os.environ.get("FAKE_OBS", "30"))}, open(rep, "w"))
+if os.environ.get("FAKE_KILL_PARENT"):                             # the installer dies after the stop and start
+    import signal
+    os.kill(os.getppid(), signal.SIGKILL)
 sys.exit(rc)
 EOF
   cat > $SB/bin/systemctl <<'EOF'
@@ -220,9 +226,30 @@ check "verify 2, rollback 0, verify.json kept, no done, --verify refused afterwa
   '[ "$rcv" = 2 ] && [ "$rcn" = 0 ] && olds && [ -e $L/verify.json ] && grep -q unknown $L/verify.json && [ ! -e $L/done ] && [ "$(inst --verify)" = 1 ]'
 rm -rf $SB
 
-echo "M: --rollback with a failed precheck -> rev 7 back, nothing restarted"
-setup; rc=$(inst); rcn=$(FAKE_RC=3 inst --rollback)
-check "exit 1, rev 7, not rolled back" '[ "$rcn" = 1 ] && news && [ ! -e $L/rolled_back.ok ]'
+echo "M: --rollback with a failed precheck -> rev 7 back, nothing restarted, the attempt resolved; --verify allowed"
+setup; rc=$(inst); rcn=$(FAKE_RC=3 inst --rollback); coverage ok; rcv=$(inst --verify)
+check "rollback 1, rev 7, not rolled back, resolved as stopping nothing, then verify 0 and done" \
+  '[ "$rcn" = 1 ] && news && [ ! -e $L/rolled_back.ok ] && [ -e $L/rollback_resolved_nostop ] && [ "$rcv" = 0 ] && [ -e $L/done ]'
+rm -rf $SB
+
+echo "R1a (#181r2-R1): rev6e started but its G failed -> --verify refuses even with ok coverage"
+setup; rc=$(inst); rcn=$(FS="$(cat $SB/sources_old)" FAKE_RC=2 inst --rollback); coverage ok; rcv=$(inst --verify)
+check "rollback 2, the attempt unresolved, verify 1, no done" \
+  '[ "$rc" = 0 ] && [ "$rcn" = 2 ] && [ -e $L/rollback_started ] && [ ! -e $L/rollback_resolved_nostop ] && [ "$rcv" = 1 ] && [ ! -e $L/done ] && grep -q "not resolved" $SB/out.txt'
+rm -rf $SB
+
+echo "R1b (#181r2-R1): the rollback is killed after its stop and start -> --verify refuses"
+setup; rc=$(inst); rcn=$(FAKE_STAGES="stop_issued stopped stop_record start_issued started" FAKE_KILL_PARENT=1 inst --rollback)
+coverage ok; rcv=$(inst --verify)
+check "the rollback killed, the attempt unresolved, verify 1, no done" \
+  '[ "$rc" = 0 ] && [ "$rcn" != 0 ] && [ -e $L/rollback_started ] && [ ! -e $L/rollback_resolved_nostop ] && [ ! -e $L/rolled_back.ok ] && [ "$rcv" = 1 ] && [ ! -e $L/done ]'
+rm -rf $SB
+
+echo "R1c: a rollback that crashes after its stop -> no resolution, --recover, verify refused"
+setup; rc=$(inst); rcn=$(FAKE_RC=1 FAKE_STAGES="stop_issued stopped" FAKE_PID_CHANGE=1 inst --rollback); coverage ok
+rcv=$(inst --verify)
+check "rollback 2, --recover called, the attempt unresolved, verify 1" \
+  '[ "$rcn" = 2 ] && recovered && [ ! -e $L/rollback_resolved_nostop ] && [ "$rcv" = 1 ] && [ ! -e $L/done ]'
 rm -rf $SB
 
 [ $fail = 0 ] && echo "ALL PASS" || { echo "FAILURES"; exit 1; }
