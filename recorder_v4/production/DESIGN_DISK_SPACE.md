@@ -270,3 +270,16 @@ identical).**
 - The eligibility runs since then exited 0.  The installed reader reads the newest real labels (2026103111 v1;
   2026101821 v27 with its chain).
 - The bulk conversion is the separate next step.
+**Label conversion DONE 2026-11-01 11:02-12:26 UTC** (unit rv4-label-convert-202611011102: capped at 200 MB and half a
+core, idle I/O; exit 0; ledger /home/ubuntu/rv4_quality/label_convert/ledger.jsonl).
+- The first label from the new producer, 2026103112 v1 at 11:00:47, read back correctly before the conversion: it is
+  ok in label_for, its logical name and content sha256 hold, select gives all 8 items eligible, and Drive holds it
+  md5-equal.  It is 2,080,710 bytes of JSON in a 101,520-byte gzip.
+- The dry run listed 1,586 versions and created no ledger.
+- The real run: 1,586 .gz made and verified, 1,586 local .json deleted, 1,586 remote .json deleted, each with intent
+  and done lines; 0 open intents.  Its peak of 200.0M is the cgroup cap, page cache included; no OOM kill.
+- Box: labels 3.5 GB -> 173 MB; free 16 -> 19 GB.  Drive: the labels folder 3.74 GB -> 175 MB (1,587 .gz and 15
+  summaries); Drive used 91.65 -> 88.35 GiB.
+- Afterwards, the installed reader (b13eef2d), in historical mode on each summary's pre-conversion pins, reproduced
+  every item count of all 8 daily summaries 10-22..10-29 on the gzip-only labels.
+- The eligibility runner skipped while the conversion held the lock, then resumed at 12:30 (2026103113 v1 .gz, exit 0).
