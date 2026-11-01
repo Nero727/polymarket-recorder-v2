@@ -9,8 +9,10 @@
 # restored; N2 (#181-R4) stop done, start failed, then a crash: no restore, --recover, the record kept; N3 a crash with
 # no record but a changed lifecycle -> no restore; O the new session not naming rev 7; P not observed within 5 min;
 # V --verify (not written yet, ok, not ok); K --rollback after --verify; K2 while it is pending; K3 after it failed;
-# M --rollback with a failed precheck (resolved, then verified); R1a-R1c (#181r2-R1) a rollback that stopped and did
-# not complete (G failed, killed, crashed): --verify refuses for good.
+# M, M2 failed-precheck rollbacks (each attempt resolved as stopping nothing, then verified); R1a, R1b (#181r2-R1) a
+# rollback that stopped and did not complete (G failed, killed): --verify refuses; R1c, R1d (#181r3-R1) exit 1 after a
+# stop with a live or a down main: the rev6e files are not put back; R2, R2b (#181r3-R2) a retry after an unresolved
+# attempt, and a second invocation queued on the lock, are refused without touching the earlier evidence.
 # Linux (the box): bash test_install_main_rev7.sh, beside install_main_rev7.sh.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -43,6 +45,9 @@ setup() {
 import json, os, sys
 sb = os.environ["SB"]
 open(sb + "/calls", "a").write(" ".join(sys.argv[1:]) + "\n")
+if os.environ.get("FAKE_SLEEP"):                                   # a slow operation (a queued second invocation)
+    import time
+    time.sleep(float(os.environ["FAKE_SLEEP"]))
 if "--recover" in sys.argv:
     if os.environ.get("FAKE_RECOVER_STARTS"):
         if os.path.exists(sb + "/inactive"):
@@ -226,30 +231,60 @@ check "verify 2, rollback 0, verify.json kept, no done, --verify refused afterwa
   '[ "$rcv" = 2 ] && [ "$rcn" = 0 ] && olds && [ -e $L/verify.json ] && grep -q unknown $L/verify.json && [ ! -e $L/done ] && [ "$(inst --verify)" = 1 ]'
 rm -rf $SB
 
+RB() { echo $SB/home/rv4prod_records/install_main_rev7/rollbacks; }
+
 echo "M: --rollback with a failed precheck -> rev 7 back, nothing restarted, the attempt resolved; --verify allowed"
 setup; rc=$(inst); rcn=$(FAKE_RC=3 inst --rollback); coverage ok; rcv=$(inst --verify)
-check "rollback 1, rev 7, not rolled back, resolved as stopping nothing, then verify 0 and done" \
-  '[ "$rcn" = 1 ] && news && [ ! -e $L/rolled_back.ok ] && [ -e $L/rollback_resolved_nostop ] && [ "$rcv" = 0 ] && [ -e $L/done ]'
+check "rollback 1, rev 7, attempt 1 nostop, then verify 0 and done" \
+  '[ "$rcn" = 1 ] && news && [ ! -e $L/rolled_back.ok ] && [ -e $(RB)/1/nostop ] && [ "$rcv" = 0 ] && [ -e $L/done ]'
+rm -rf $SB
+
+echo "M2: repeated legitimate no-stop retries -> each its own resolved attempt; --verify allowed"
+setup; rc=$(inst); r1=$(FAKE_RC=3 inst --rollback); r2=$(FAKE_RC=3 inst --rollback); coverage ok; rcv=$(inst --verify)
+check "attempts 1 and 2 nostop, both reports kept, verify 0" \
+  '[ "$r1" = 1 ] && [ "$r2" = 1 ] && [ -e $(RB)/1/nostop ] && [ -e $(RB)/2/nostop ] && [ -e $(RB)/1/restart.json ] && [ -e $(RB)/2/restart.json ] && [ "$rcv" = 0 ] && news'
 rm -rf $SB
 
 echo "R1a (#181r2-R1): rev6e started but its G failed -> --verify refuses even with ok coverage"
 setup; rc=$(inst); rcn=$(FS="$(cat $SB/sources_old)" FAKE_RC=2 inst --rollback); coverage ok; rcv=$(inst --verify)
-check "rollback 2, the attempt unresolved, verify 1, no done" \
-  '[ "$rc" = 0 ] && [ "$rcn" = 2 ] && [ -e $L/rollback_started ] && [ ! -e $L/rollback_resolved_nostop ] && [ "$rcv" = 1 ] && [ ! -e $L/done ] && grep -q "not resolved" $SB/out.txt'
+check "rollback 2, attempt 1 unresolved, verify 1, no done" \
+  '[ "$rc" = 0 ] && [ "$rcn" = 2 ] && [ -e $(RB)/1/unresolved ] && [ ! -e $(RB)/1/nostop ] && [ "$rcv" = 1 ] && [ ! -e $L/done ] && grep -q "not resolved" $SB/out.txt'
 rm -rf $SB
 
 echo "R1b (#181r2-R1): the rollback is killed after its stop and start -> --verify refuses"
 setup; rc=$(inst); rcn=$(FAKE_STAGES="stop_issued stopped stop_record start_issued started" FAKE_KILL_PARENT=1 inst --rollback)
 coverage ok; rcv=$(inst --verify)
-check "the rollback killed, the attempt unresolved, verify 1, no done" \
-  '[ "$rc" = 0 ] && [ "$rcn" != 0 ] && [ -e $L/rollback_started ] && [ ! -e $L/rollback_resolved_nostop ] && [ ! -e $L/rolled_back.ok ] && [ "$rcv" = 1 ] && [ ! -e $L/done ]'
+check "the rollback killed, attempt 1 without nostop, verify 1, no done" \
+  '[ "$rc" = 0 ] && [ "$rcn" != 0 ] && [ -d $(RB)/1 ] && [ ! -e $(RB)/1/nostop ] && [ ! -e $L/rolled_back.ok ] && [ "$rcv" = 1 ] && [ ! -e $L/done ]'
 rm -rf $SB
 
-echo "R1c: a rollback that crashes after its stop -> no resolution, --recover, verify refused"
+echo "R1c (#181r3-R1): exit 1 after a stop, a live replacement main -> rev6e files preserved, verify refused"
 setup; rc=$(inst); rcn=$(FAKE_RC=1 FAKE_STAGES="stop_issued stopped" FAKE_PID_CHANGE=1 inst --rollback); coverage ok
 rcv=$(inst --verify)
-check "rollback 2, --recover called, the attempt unresolved, verify 1" \
-  '[ "$rcn" = 2 ] && recovered && [ ! -e $L/rollback_resolved_nostop ] && [ "$rcv" = 1 ] && [ ! -e $L/done ]'
+check "rollback 2, the rev6e files kept (not put back to rev 7), --recover called, no nostop, verify 1" \
+  '[ "$rcn" = 2 ] && olds && recovered && [ -e $(RB)/1/unresolved ] && [ ! -e $(RB)/1/nostop ] && [ "$rcv" = 1 ] && [ ! -e $L/done ]'
+rm -rf $SB
+
+echo "R1d (#181r3-R1): exit 1 after a stop, the main down -> rev6e files preserved before and after recovery"
+setup; rc=$(inst); rcn=$(FAKE_RC=1 FAKE_STAGES="stop_issued stopped" FAKE_DOWN=1 FAKE_RECOVER_STARTS=1 inst --rollback)
+coverage ok; rcv=$(inst --verify)
+check "rollback 2, rev6e kept, the main started by --recover, no nostop, verify 1" \
+  '[ "$rcn" = 2 ] && olds && recovered && [ ! -e $SB/inactive ] && [ ! -e $(RB)/1/nostop ] && [ "$rcv" = 1 ]'
+rm -rf $SB
+
+echo "R2 (#181r3-R2): a retry after an unresolved attempt is refused; the earlier evidence stays"
+setup; rc=$(inst); rcn=$(FAKE_RC=1 FAKE_STAGES="stop_issued stopped" FAKE_PID_CHANGE=1 inst --rollback)
+r2=$(FAKE_RC=3 inst --rollback); coverage ok; rcv=$(inst --verify)
+check "the retry exit 1 without a new attempt, attempt 1's report kept, verify 1, no done" \
+  '[ "$rcn" = 2 ] && [ "$r2" = 1 ] && [ ! -e $(RB)/2 ] && [ -e $(RB)/1/restart.json ] && [ -e $(RB)/1/lifecycle_before ] && [ "$rcv" = 1 ] && [ ! -e $L/done ] && olds'
+rm -rf $SB
+
+echo "R2b (#181r3-R2): a second --rollback queued on the watch lock -> refused once the first rolled back"
+setup; rc=$(inst)
+( FS="$(cat $SB/sources_old)" FAKE_SLEEP=2 inst --rollback > $SB/rc_first ) & sleep 0.7
+r2=$(FS="$(cat $SB/sources_old)" inst --rollback); wait
+check "the first 0, the queued second 1, one rollback restart only" \
+  '[ "$(cat $SB/rc_first)" = 0 ] && [ "$r2" = 1 ] && [ "$(grep -c -- --restart $SB/calls)" = 2 ] && [ ! -e $(RB)/2 ] && olds'
 rm -rf $SB
 
 [ $fail = 0 ] && echo "ALL PASS" || { echo "FAILURES"; exit 1; }

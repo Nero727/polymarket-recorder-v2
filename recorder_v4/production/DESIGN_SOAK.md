@@ -467,3 +467,19 @@ Corrections to my #181r2 framing, adopted:
 - "--verify is refused after a rollback" was true only after rolled_back.ok, not after a failed or interrupted one.
 - "Any successful restart" was too broad: rollback eligibility is a successfully gated transition (exit 0, rev 7
   sources, first observation within 300 s).
+
+**#181r3 (commit 9895b41): REVISE** (Astra, header-verified).  181r2-R1 was not closed.  Two required changes,
+answered in #181r4 by restructuring the rollback:
+- 181r3-R1: nostop() first establishes that no stop was issued (the attempt's operation record) and that the main's
+  lifecycle is unchanged and active.  Only then does it put rev 7 back, check the pins and the lifecycle again, and
+  record the resolution.  When a stop is not ruled out, the files stay as they are (rev6e); the attempt is marked
+  unresolved and --recover runs where the installer survives.
+- 181r3-R2: each attempt is its own directory rollbacks/<n>, created under the watch lock and never overwritten.
+  Under that lock, before anything is written, --rollback rechecks its eligibility: a gated transition, not rolled
+  back, and every earlier attempt resolved as nostop.  An unresolved attempt therefore blocks both --verify and any
+  later --rollback, and a later no-stop attempt can never clear it.
+Corrections to my #181r3 framing, adopted:
+- "for good" was false across retries with the shared markers;
+- the stop check gated only the resolution marker, not the restoration before it;
+- the installer cannot recover after its own SIGKILL; the stop_evidence cron's recovery of incomplete operations
+  covers that case.
