@@ -8,7 +8,8 @@
 # the install; H a kill during the install, then --recover; N1 a crash before any stage, the lifecycle unchanged ->
 # restored; N2 (#181-R4) stop done, start failed, then a crash: no restore, --recover, the record kept; N3 a crash with
 # no record but a changed lifecycle -> no restore; O the new session not naming rev 7; P not observed within 5 min;
-# V --verify (not written yet, ok, not ok); K --rollback after --verify; M --rollback with a failed precheck.
+# V --verify (not written yet, ok, not ok); K --rollback after --verify; K2 while it is pending; K3 after it failed;
+# M --rollback with a failed precheck.
 # Linux (the box): bash test_install_main_rev7.sh, beside install_main_rev7.sh.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -207,8 +208,20 @@ check "exit 0, the old files, rolled_back.ok, no waiver on the rollback restart"
   '[ "$rc" = 0 ] && [ "$rcv" = 0 ] && [ "$rcn" = 0 ] && olds && [ -e $L/rolled_back.ok ] && [ "$(grep -c -- --restart $SB/calls)" = 2 ] && [ "$(grep -c -- --waiver $SB/calls)" = 1 ]'
 rm -rf $SB
 
+echo "K2: --rollback while the verification is pending (#181r1-R4) -> rolled back, never marked done"
+setup; rc=$(inst); rcn=$(FS="$(cat $SB/sources_old)" inst --rollback)
+check "exit 0, the old files, rolled_back.ok, no done" \
+  '[ "$rc" = 0 ] && [ "$rcn" = 0 ] && olds && [ -e $L/rolled_back.ok ] && [ ! -e $L/done ] && [ -e $L/transition_pending ]'
+rm -rf $SB
+
+echo "K3: --rollback after a failed verification -> rolled back, the failure evidence kept, no done"
+setup; rc=$(inst); coverage unknown; rcv=$(inst --verify); rcn=$(FS="$(cat $SB/sources_old)" inst --rollback)
+check "verify 2, rollback 0, verify.json kept, no done, --verify refused afterwards" \
+  '[ "$rcv" = 2 ] && [ "$rcn" = 0 ] && olds && [ -e $L/verify.json ] && grep -q unknown $L/verify.json && [ ! -e $L/done ] && [ "$(inst --verify)" = 1 ]'
+rm -rf $SB
+
 echo "M: --rollback with a failed precheck -> rev 7 back, nothing restarted"
-setup; rc=$(inst); coverage ok; rcv=$(inst --verify); rcn=$(FAKE_RC=3 inst --rollback)
+setup; rc=$(inst); rcn=$(FAKE_RC=3 inst --rollback)
 check "exit 1, rev 7, not rolled back" '[ "$rcn" = 1 ] && news && [ ! -e $L/rolled_back.ok ]'
 rm -rf $SB
 

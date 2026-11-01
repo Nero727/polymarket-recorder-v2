@@ -17,8 +17,9 @@
 # is started by stop_evidence.py --recover if it is not active, and the run is reported.
 # --verify: after the new main session's first coverage hour is written (its hour + 1 h 12 min), the transition is
 # done only when that hour lists the session `ok` (exit 0); 5 = not written yet; 2 = not ok.
-# --rollback (after --verify): rev6e's files back and one gated restart (a rev 7 stop: the full G, no waiver); a
-# failed precheck puts rev 7 back and restarts nothing.  --recover: after a run that ended between its first change and
+# --rollback (after a successful restart, whether its verification is pending, failed or done; #181r1-R4): rev6e's
+# files back and one gated restart (a rev 7 stop: the full G, no waiver); E0 is never marked done to enable it, and the
+# failure evidence stays; a failed precheck puts rev 7 back and restarts nothing.  --recover: after a run that ended between its first change and
 # its restart, the old files back (no restart).
 # The workstation first copies this script into /home/ubuntu/rv4_e0_incoming/.
 # Run as root: bash /home/ubuntu/rv4_e0_incoming/install_main_rev7.sh [--verify | --rollback | --recover]
@@ -31,7 +32,7 @@ COV=/home/ubuntu/rv4_quality/coverage; PROC=/proc
 S2=1792650853_838b93e3
 LOCK_WAIT=${LOCK_WAIT:-600}
 FILES="make_v4.py raw_replay.py test_recorder_v4.py book_poller.py raw_capture.py recorder_v4_proposed.py"
-SE_PIN=f496e0e4e4e26826d93a57d333a7c44085e159e2d72d4ff267a5380ec4dbdb96
+SE_PIN=e0714e8313b205041fec41ed6576480aecb36221d7243aa154cbcedd9902235b
 P_SUMS=567e8c36d894cf81e821c2594a9aeb395b11ffdcfd81fddc51fcfe83c82c86d1
 REF=72b08394b764673dcf0366f8fa3865e78b3a03fa1eab2665301404a60234810c
 PRE="--coverage-dir $COV --window-min 4-9 --avoid 00:00-03:30 --min-free-bytes 8000000000"
@@ -124,7 +125,8 @@ restore() {                             # the backups back, verified (no restart
 }
 
 if [ "${1:-}" = --verify ]; then         # #181-R1: done only after the new session's first coverage hour is ok
-  [ -e $L/transition_pending ] && [ ! -e $L/done ] || { echo "STOP: no pending transition in $L" >&2; exit 1; }
+  [ -e $L/transition_pending ] && [ ! -e $L/done ] && [ ! -e $L/rolled_back.ok ] \
+    || { echo "STOP: no pending transition in $L" >&2; exit 1; }
   NEW=$(field $L/restart.json new_session) && [ -n "$NEW" ] || { echo "STOP: no new session in $L" >&2; exit 1; }
   H=$(python3 -I -c "import sys, time
 print(time.strftime('%Y%m%d%H', time.gmtime(int(sys.argv[1].split('_')[0]))))" $NEW)
@@ -147,7 +149,8 @@ if [ "${1:-}" = --recover ]; then
 fi
 
 if [ "${1:-}" = --rollback ]; then
-  [ -e $L/done ] && [ ! -e $L/rolled_back.ok ] || { echo "STOP: no verified transition in $L to roll back" >&2; exit 1; }
+  [ -e $L/transition_pending ] && [ ! -e $L/rolled_back.ok ] \
+    || { echo "STOP: no successfully restarted transition in $L to roll back" >&2; exit 1; }
   at new && l_running || { echo "STOP: the package is not rev 7 at its pins, or L is not running" >&2; exit 1; }
   AUX=$(aux_session) || { echo "STOP: the aux is not observed in one session" >&2; exit 1; }
   take_watch_lock || { echo "STOP: aux_mem_watch's lock not obtained; nothing changed" >&2; exit 1; }

@@ -431,3 +431,24 @@ writes.  Direct exit-0 evidence needs the persisted stop status.  Five required 
   is reproducible (fixed times and owners, gzip mtime 0).
 Non-blocking, kept for later reviews: RZ must check both units and cgroups fresh at the handoff; future callers must
 not broaden the waiver beyond the E0 installer's pinned S2.
+
+**#181r1 (commit a57bc00): REVISE** (Astra, header-verified).  R4 and R5 are closed.  Four required changes, answered
+in #181r2:
+- 181r1-R1, timing.  The start reference is persisted before `systemctl start`.  For the session actually returned,
+  the earliest session_boot record listing it under its process and boot is found afterwards, with its own t and
+  identity (file, offset, sha256).  new_observed_after_s is that t minus the reference, independent of the collection
+  and capture waits, and a candidate that is not returned leaves no timing.  My #181r1 claim that this timing was
+  recorded correctly was false: it was measured from entry into the wait, after the collection.
+- 181r1-R2: one advance() queues the ended lifecycles before EVERY move of the observation baseline: the cron's, and
+  the operation's before its stop and after its start.  The queue is written before state.json.
+- 181r1-R3: for an operation that issued a stop, G's exit item requires that operation's own stop record (its
+  invocation, ExecMainCode 1, ExecMainStatus 0 and Result success; 3 for the S2 waiver).  A missing status is an
+  unknown exit, a failure, never the unplanned-stop fallback.
+- 181r1-R4: --rollback is allowed after any successful restart (transition_pending), whether the verification is
+  pending, failed or done; it never writes done, and the failure evidence stays.  --verify is refused after a
+  rollback.
+Non-blocking, adopted:
+- a lifecycle failure record has its own publication marker and is retried like a session's;
+- "every ended lifecycle" means every lifecycle L observed that a later observation no longer shows.  A lifecycle
+  that started and ended between two samples is not enumerated: its session, if any, is still queued by its final
+  manifest, and G then fails its lifecycle item.

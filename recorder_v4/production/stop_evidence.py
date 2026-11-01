@@ -335,11 +335,18 @@ def evaluate(d: Path, ns: str, sid: str, resize: bool = False) -> dict:
         return [j for j in pid1 if j.get("MESSAGE_ID") == mid]
     deact, pexit, failed, stopped = of(MSG_DEACTIVATED), of(MSG_EXIT), of(MSG_FAILED), of(MSG_STOPPED)
     stopping = of(MSG_STOPPING)
-    sr_ok = sr is None or (sr.get("invocation") == X and sr.get("exec_main_code") == 1
-                           and sr.get("exec_main_status") == 0 and sr.get("result") == "success")
-    item("exit", X is not None and len(deact) == 1 and not pexit and not failed and sr_ok,
+    opr = load("operation.json")                               # an operation that stopped the unit (#181r1-R3) ...
+    op_stopped = isinstance(opr, dict) and any(s.get("stage") == "stop_issued" for s in opr.get("stages") or [])
+
+    def sr_is(status):                                         # ... must have its own post-stop, pre-start status
+        if sr is None:
+            return not op_stopped
+        return (sr.get("invocation") == X and sr.get("exec_main_code") == 1 and sr.get("exec_main_status") == status
+                and (status != 0 or sr.get("result") == "success"))
+    item("exit", X is not None and len(deact) == 1 and not pexit and not failed and sr_is(0),
          f"deactivated {len(deact)}, process-exit {[j.get('EXIT_STATUS') for j in pexit]}, failed "
-         f"{[j.get('UNIT_RESULT') for j in failed]}, stop record {sr}")
+         f"{[j.get('UNIT_RESULT') for j in failed]}, stop record {sr}"
+         + (" (the operation's stop status is missing: exit unknown)" if op_stopped and sr is None else ""))
     alive = (now_u or {}).get("old_process_alive")
     item("ended", X is not None and len(stopped) == 1 and alive is False,
          f"stopped records {len(stopped)}, old process alive {alive}")
@@ -378,9 +385,7 @@ def evaluate(d: Path, ns: str, sid: str, resize: bool = False) -> dict:
         cond["errors_empty"] = len(nc) == 1 and nc[0].get("errors") == {}
         cond["exit_3"] = (len(pexit) == 1 and pexit[0].get("EXIT_CODE") == "exited"
                           and pexit[0].get("EXIT_STATUS") == "3" and len(failed) == 1
-                          and failed[0].get("UNIT_RESULT") == "exit-code" and not deact
-                          and (sr is None or (sr.get("invocation") == X and sr.get("exec_main_code") == 1
-                                              and sr.get("exec_main_status") == 3)))
+                          and failed[0].get("UNIT_RESULT") == "exit-code" and not deact and sr_is(3))
         cond["one_matching_ctrl_event"] = (len(pst) == 1 and pst[0].get("stopped") == ps
                                            and pst[0].get("errors") == {})
         if all(cond.values()):
@@ -567,6 +572,14 @@ def queue_ended(c: Ctx, prev: Optional[dict], obs: dict) -> None:
                          tuple=list(tup))
 
 
+def advance(c: Ctx, obs: dict, force: bool = False) -> bool:
+    """EVERY advancement of the observation baseline (cron and both operation-path writes) first queues the
+    lifecycles it ends (#181r1-R2).  The queue is written before state.json moves, so an interruption between the two
+    only repeats the idempotent queueing."""
+    queue_ended(c, (jload(c.state_dir / "state.json", {}) or {}).get("last"), obs)
+    return record_lifecycle(obs, c.state_dir, c.health_dir, c.now(), force=force)
+
+
 def resolve_lifecycle(c: Ctx, key: str, entry: dict) -> Optional[dict]:
     """A queued lifecycle: its sessions once attributed, or after SETTLE_S a durable FAILED record of a lifecycle
     without a session."""
@@ -583,10 +596,22 @@ def resolve_lifecycle(c: Ctx, key: str, entry: dict) -> Optional[dict]:
     rec = {"tool": "stop_evidence.py", "namespace": ns, "lifecycle": tup, "pass": False,
            "why": "an observed lifecycle ended with no session attributed to it within SETTLE_S", "t": c.now()}
     write_atomic(c.records / ns / f"lifecycle_{inv}.json", dumps(rec))
-    if c.health_dir is not None and c.health_dir.is_dir():
-        write_atomic(c.health_dir / f"gate_{ns}_lifecycle_{inv}.json", dumps(rec))
     drop_pending(c, key)
+    publish_lifecycle(c, ns, inv)
     return rec
+
+
+def publish_lifecycle(c: Ctx, ns: str, inv: str) -> bool:
+    """The health copy of a lifecycle failure record, retried every run until done (as publish())."""
+    mark = c.state_dir / "published" / f"{ns}_lifecycle_{inv}"
+    src = c.records / ns / f"lifecycle_{inv}.json"
+    if mark.exists():
+        return True
+    if c.health_dir is None or not c.health_dir.is_dir() or not src.exists():
+        return False
+    write_atomic(c.health_dir / f"gate_{ns}_lifecycle_{inv}.json", src.read_bytes())
+    write_atomic(mark, dumps({"t": c.now()}))
+    return True
 
 
 def pending_stops(c: Ctx) -> list:
@@ -789,7 +814,7 @@ def operate(c: Ctx, a) -> tuple:
     if bad:
         op_stage(c, op, a.report, "precheck_failed", precheck=bad)
         return 3, op
-    record_lifecycle(obs, c.state_dir, c.health_dir, c.now(), force=True)
+    advance(c, obs, force=True)
     if not same_lifecycles(obs, observe(c.run, c.proc)):          # immediately before the stop: nothing changed
         op_stage(c, op, a.report, "precheck_failed", precheck=["a unit's lifecycle changed just before the stop"])
         return 3, op
@@ -809,8 +834,9 @@ def operate(c: Ctx, a) -> tuple:
         if a.restart:                                           # once the stop is issued, --restart always starts
             for s in sigs:
                 signal.signal(s, signal.SIG_IGN)
+            op["start_reference"] = c.now()                    # #181r1-R1: before the start command
             try:
-                op_stage(c, op, a.report, "start_issued")
+                op_stage(c, op, a.report, "start_issued", start_reference=op["start_reference"])
             except Exception:  # noqa: BLE001  (a failed record never prevents the start)
                 pass
             rc = try_run(c, ["systemctl", "start", unit], 120)
@@ -829,7 +855,7 @@ def operate(c: Ctx, a) -> tuple:
         errs.append(f"systemctl start {op['start_rc']!r}")
     o2 = observe(c.run, c.proc)
     if o2 is not None:
-        record_lifecycle(o2, c.state_dir, c.health_dir, c.now())
+        advance(c, o2)
     g = None
     for _ in range(60):
         g = collect(c, ns, old)
@@ -892,21 +918,39 @@ def try_run(c: Ctx, args: list, timeout: float):
         return type(e).__name__
 
 
+def first_observation(c: Ctx, unit: str, sid: str, pid: int, ticks: int, boot: str) -> Optional[dict]:
+    """The earliest session_boot record that lists this session under this unit's process in this boot: its own t
+    and its identity (file, offset, sha256 of the line)."""
+    for p in sorted(c.sb_dir.glob("session_boot_*.jsonl")):
+        off = 0
+        for raw in p.read_bytes().split(b"\n")[:-1]:
+            line_off, off = off, off + len(raw) + 1
+            rec = json.loads(raw)
+            if observed_session(rec, unit, pid, ticks, boot) == sid:
+                return {"t": rec.get("t"), "file": p.name, "offset": line_off, "sha256": sha(raw + b"\n")}
+    return None
+
+
 def wait_new(c: Ctx, unit: str, old: str, wait_s: float, op: dict) -> Optional[str]:
-    """The new session once session_boot observes it in this boot and it is capturing (within wait_s).  The time
-    session_boot first observed it is recorded separately (E0's five-minute criterion, #181-R1)."""
-    t0 = c.now()
-    deadline = t0 + wait_s
+    """The new session once session_boot observes it in this boot and it is capturing (within wait_s).  For the
+    session RETURNED, its first session_boot observation is found afterwards and measured from the start reference
+    persisted before the start command (E0's five-minute criterion, #181r1-R1), independently of the collection and
+    capture waits; a candidate that is not returned leaves no timing."""
+    deadline = c.now() + wait_s
     while c.now() < deadline:
         o3 = observe(c.run, c.proc)
         if o3 is not None:
             v = o3["units"][unit]
             new = observed_session(newest_sb(c.sb_dir), unit, v["pid"], v["start_ticks"], o3["boot_id"])
             if new and new != old:
-                op.setdefault("new_observed_after_s", c.now() - t0)
                 cap = capturing(c, unit, new)
                 if all(x["fresh"] for x in cap.values()):
-                    op.update(new=v, capturing=cap, boundaries=boundaries(c, unit, old, new))
+                    fo = first_observation(c, unit, new, v["pid"], v["start_ticks"], o3["boot_id"])
+                    ref = op.get("start_reference")
+                    op.update(new=v, capturing=cap, boundaries=boundaries(c, unit, old, new),
+                              new_first_observation=fo,
+                              new_observed_after_s=(fo["t"] - ref) if fo and isinstance(fo.get("t"), (int, float))
+                              and isinstance(ref, (int, float)) else None)
                     return new
         c.sleep(10)
     op["new_session_error"] = f"no new session observed capturing within {wait_s} s"
@@ -955,11 +999,9 @@ def main(argv: Optional[list] = None, c: Optional[Ctx] = None) -> int:
         except OSError:
             print("stop_evidence: an operation or a previous run holds the lock; skipped")
             return 0
-        prev = (jload(c.state_dir / "state.json", {}) or {}).get("last")
         obs = observe(c.run, c.proc)
         if obs is not None:
-            queue_ended(c, prev, obs)
-            record_lifecycle(obs, c.state_dir, c.health_dir, c.now())
+            advance(c, obs)
         for op in recover_ops(c):
             print(f"stop_evidence: operation {op['id']}: {op['stages'][-1]}")
         for key, entry in sorted(jload(c.state_dir / "pending.json", {}).items()):
@@ -977,6 +1019,8 @@ def main(argv: Optional[list] = None, c: Optional[Ctx] = None) -> int:
             for d in sorted((c.records / ns).glob("session_*")):
                 if (d / "gate.json").exists():
                     publish(c, ns, d.name[len("session_"):])
+            for f in sorted((c.records / ns).glob("lifecycle_*.json")):
+                publish_lifecycle(c, ns, f.name[len("lifecycle_"):-len(".json")])
     return 0
 
 

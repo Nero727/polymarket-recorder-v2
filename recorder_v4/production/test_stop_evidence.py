@@ -688,7 +688,9 @@ def test_r3_a_failing_show_after_the_stop_still_starts_and_every_stage_persists(
     assert [s["stage"] for s in op["stages"]] == ["stop_issued", "stopped", "start_issued", "started"]
     assert op["start_rc"] == 0 and E.recover_ops(w.c) == []                 # started: nothing to recover
     g = E.collect(w.c, "second", SID)                                       # the queued stop, collected later
-    assert g is not None and g["pass"] and "stop_record.json" not in g["files"]
+    assert g is not None and "stop_record.json" not in g["files"]
+    assert not g["pass"] and not g["items"]["exit"]["pass"]                  # #181r1-R3: exit status unknown
+    assert "stop status is missing" in g["items"]["exit"]["why"]
 
 
 def test_r3_a_delayed_journal_is_collected_later_with_the_operations_stop_record_and_waiver(w):
@@ -764,3 +766,115 @@ def test_r5_a_failed_publication_is_retried_from_the_committed_evidence(w):
     tar = (w.tmp / "health" / f"stop_second_session_{SID}.tar.gz").read_bytes()
     assert json.loads((w.tmp / "health" / f"gate_second_session_{SID}.json").read_text()) == g
     assert E.tar_of(w.tmp / "rec/second" / f"session_{SID}", f"session_{SID}") == tar           # reproducible
+
+
+# ---------------------------------------------------------------- #181r1 regressions
+def test_r1_timing_is_the_returned_sessions_first_observation_from_the_start_reference(w):
+    running(w, "recorder_v4_aux", SID, 513, "inv1", 4126)
+    w.l_record("recorder_v4_aux", 513, "inv1", 4126)
+    wire_restart(w, "recorder_v4_aux", SID, "1793600000_aaaa0001")
+    t_start = {}
+
+    def start_late(u):                                                      # first observed 350 s after the start
+        t_start["t"] = w.t
+        w.t += 10
+        w.units[u].update(MainPID=800, InvocationID="inv2", ActiveState="active", SubState="running", ExecMainCode=0,
+                          ExecMainStatus=0, Result="success")
+        w.proc_up(800, 9000)
+        w.sb_units[u] = {"status": "observed", "pid": 800, "start_ticks": 9000,
+                         "sessions": [f"second/session_1793600000_aaaa0001"]}
+        rec_t = w.t
+        w.t = t_start["t"] + 350
+        w.sb_record()
+        w.t = rec_t
+        for s in E.CAPTURE_STREAMS[u]:
+            w.part("second", "1793600000_aaaa0001", s, w.t + 400)          # capturing whenever we look
+    w.on_start = start_late
+    slow = [0]
+    real_collect = E.collect
+
+    def slow_collect(c, ns, sid):                                           # a collection that takes 120 s
+        if not slow[0]:
+            slow[0] = 1
+            w.t += 120
+        return real_collect(c, ns, sid)
+    E.collect, saved = slow_collect, E.collect
+    try:
+        rc, op = E.operate(w.c, args(restart="recorder_v4_aux"))
+    finally:
+        E.collect = saved
+    assert op["new_session"] == "1793600000_aaaa0001"
+    assert op["new_observed_after_s"] == pytest.approx(350.0)               # not 350 - 120 - 10
+    assert op["start_reference"] == t_start["t"] and op["new_first_observation"]["sha256"]
+
+
+def test_r1_a_candidate_that_is_not_returned_leaves_no_timing(w):
+    running(w, "recorder_v4_aux", SID, 513, "inv1", 4126)
+    w.l_record("recorder_v4_aux", 513, "inv1", 4126)
+    wire_restart(w, "recorder_v4_aux", SID, "unused")
+    A, Bs = "1793600000_aaaa000a", "1793600000_aaaa000b"
+    ref = {}
+
+    def start(u):                                                           # candidate A: observed, not capturing
+        ref["t"] = w.t
+        w.t += 20
+        w.units[u].update(MainPID=800, InvocationID="inv2", ActiveState="active", SubState="running")
+        w.proc_up(800, 9000)
+        w.sb_units[u] = {"status": "observed", "pid": 800, "start_ticks": 9000, "sessions": [f"second/session_{A}"]}
+        w.sb_record()
+    w.on_start = start
+    switched = [0]
+
+    def sleep(s):                                                           # A dies; B observed 40 s later, capturing
+        w.t += s
+        if not switched[0]:
+            switched[0] = 1
+            w.proc_down(800)
+            w.units["recorder_v4_aux"].update(MainPID=801, InvocationID="inv3")
+            w.proc_up(801, 9100)
+            w.sb_units["recorder_v4_aux"] = {"status": "observed", "pid": 801, "start_ticks": 9100,
+                                             "sessions": [f"second/session_{Bs}"]}
+            w.sb_record()
+            for st in E.CAPTURE_STREAMS["recorder_v4_aux"]:
+                w.part("second", Bs, st, w.t)
+    w.c.sleep = sleep
+    rc, op = E.operate(w.c, args(restart="recorder_v4_aux"))
+    assert op["new_session"] == Bs
+    b_rec = op["new_first_observation"]
+    assert op["new_observed_after_s"] == pytest.approx(b_rec["t"] - ref["t"]) and b_rec["t"] > ref["t"] + 20
+
+
+def test_r2_an_aux_dying_during_the_main_operation_is_still_reconciled(w):
+    both_running(w)
+    w.l_record("recorder_v4_aux", 600, "invA", 5000)
+    E.advance(w.c, E.observe(w.run, w.tmp / "proc"))                        # the preceding cron's baseline
+    wire_restart(w, "recorder_v4", SID2, NEW2)
+    orig = w.on_stop
+
+    def stop(u):                                                            # the aux is OOM-killed meanwhile
+        orig(u)
+        w.proc_down(600)
+        w.units["recorder_v4_aux"].update(MainPID=0, ActiveState="failed", SubState="failed", Result="oom-kill")
+        w.pid1("invA", E.MSG_EXIT, "killed", EXIT_CODE="killed", EXIT_STATUS="9")
+    w.on_stop = stop
+    E.operate(w.c, args(restart="recorder_v4"))
+    assert f"second/{SID}" in E.pending_stops(w.c)                          # queued by the operation's own advance
+    w.t += E.SETTLE_S
+    c2 = E.Ctx(raw=w.tmp / "raw", sb_dir=w.tmp / "sb", state_dir=w.tmp / "state", records=w.tmp / "rec",
+               health_dir=w.tmp / "health", proc=w.tmp / "proc", cgroup=w.tmp / "cg", run=w.run, now=lambda: w.t)
+    g = E.collect(c2, "second", SID)
+    assert g is not None and not g["pass"]
+
+
+def test_r2_an_aux_replaced_before_the_operations_first_observation_is_queued(w):
+    both_running(w)
+    E.advance(w.c, E.observe(w.run, w.tmp / "proc"))                        # the preceding cron's baseline
+    w.proc_down(600)                                                        # replaced since: a new aux process
+    w.units["recorder_v4_aux"].update(MainPID=601, InvocationID="invB")
+    w.proc_up(601, 5100)
+    w.sb_units["recorder_v4_aux"] = {"status": "observed", "pid": 601, "start_ticks": 5100,
+                                     "sessions": ["second/session_1793600000_cccc0001"]}
+    w.sb_record()
+    wire_restart(w, "recorder_v4", SID2, NEW2)
+    E.operate(w.c, args(restart="recorder_v4"))
+    assert f"second/{SID}" in E.pending_stops(w.c)
