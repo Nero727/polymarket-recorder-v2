@@ -266,6 +266,34 @@ Non-blocking, adopted:
   the raised caps install only with A.
 - peak_mib is planned instrumentation.  A missing reading is never a peak below the cap.  Signal 9 alone is not an
   OOM cause.
+
+**#183 (PROPOSED, for design review): the peak measure, and the 2 GiB evidence.**  Found on the box on 2026-11-02,
+read-only, while preparing the soak:
+- **peak_mib cannot show headroom.**  It is the scope's memory.peak, which counts page cache charged to the scope.
+  Segments reads three hours of chunks, more than its cap, so the cache fills the cgroup to the limit and the kernel
+  reclaims it.  From 11-01 00:00 to 11-02 14:00, 36 of the 40 segments `result` records give peak_mib 300 = cap,
+  30 of them `validated`.  The rule "recorded peak_mib below each cap" therefore fails nearly every hour, on any host size.
+- **The 2 GiB host does OOM-kill segments.**  rv4-seg scopes failed with result 'oom-kill' on 10-20 (3), 10-21 (2),
+  10-27 (1), 10-30 (6) and 11-01 (2; anon-rss 304,908 and 304,920 kB, i.e. at the 300 MiB cap; hours 2026110114 and
+  2026110115 of S2 ended `unvalidated`, "run failed").  rv4-g10 had 17 OOM kills on 10-20 and none since.  run-r
+  scopes (eligibility, pm_chain_check) hit their runtime limit 1-4 times on most days from 10-23 to 11-01, and
+  rv4-union scopes 3 times (10-25, 10-28).
+Proposal:
+- P1 (instrumentation, segments_unit.py): in the same 2-s poll that reads memory.peak, also read the scope's
+  memory.stat and keep the largest anon + kernel + shmem (the non-reclaimable formula of aux_mem_watch.py and
+  soak_sampler.py), and read memory.events' oom_kill.  Record nonrec_peak_mib and oom_kills beside peak_mib, which
+  stays recorded and is labelled cache-inclusive.  A missing reading stays unknown, never below the cap.
+- P2 (pass rule): "recorded peak_mib below each cap" becomes "recorded nonrec_peak_mib below each cap", with zero
+  OOM kills (journal and memory.events).  A 2-s sample can miss a short spike; the OOM count catches a spike that
+  reached the cap.
+- P3: nothing else changes: the caps, the admission accounting, the guards.  With option A the caps become 600/800
+  automatically (stage_caps).
+Questions: Q1 Is non-reclaimable (anon + kernel + shmem), sampled every 2 s, the right capacity measure?  Should the
+pass rule keep a margin below the cap (for example 90 %) because of the sampling?  Q2 Given the OOM history, can
+F3(a) plausibly pass on the 2 GiB host at 300/500, or should the record say plainly that the capacity certificate
+needs option A?  (Option A remains the operator's decision.)  Q3 Should run-r and union runtime-limit stops count
+against F3(a) like OOM kills?  They are missed work, not memory faults, and the deadlines already catch late
+results.
 - R5's tests also cover an unchecked day row against a checked report, and evidence that appears late.
 
 **#179r2 (code review, commit b8d87c7): REVISE** (Astra, header-verified).  The installer, F1, B3 and the conditional
