@@ -10,7 +10,8 @@ Every run:
   - the m-index status (MINDEX_STATUS, overwritten by every chunk_mindex run) copied to
     OUT/mindex_status/status_<UTC>.json when its sha256 changed.
 Once a day, by the first run at or after 04:20 UTC, for the previous UTC day D (state: OUT/daily/<D>/done):
-  OUT/daily/<D>/ gets segments decisions.jsonl and its rotated .1, the sync log, the stage-3 results supervised in D,
+  OUT/daily/<D>/ gets segments decisions.jsonl and its rotation decisions.1.jsonl, the sync log, the stage-3 results
+  supervised from D up to the snapshot,
   service_check.jsonl, and the journal records of D that are kernel OOM kills, units failed with result 'oom-kill',
   or scopes stopped at their runtime limit (journal.jsonl).
 Every file written is also copied flat into HEALTH_DIR (samples_<D>.jsonl, mindex_status_<UTC>.json,
@@ -138,9 +139,21 @@ def tar_gz(d: Path, prefix: str) -> bytes:
     return gzip.compress(buf.getvalue(), mtime=0)
 
 
-def daily(out: Path, health: Optional[Path], now: float, run: Callable = run_cmd, decisions: Path = DECISIONS,
+def run_proc(args: list) -> tuple:
+    """(exit status, stdout, stderr), never raised: a failure must stay distinguishable from an empty result."""
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=300)
+        return r.returncode, r.stdout, r.stderr
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, "", f"{type(e).__name__}: {e}"
+
+
+def daily(out: Path, health: Optional[Path], now: float, proc: Callable = run_proc, decisions: Path = DECISIONS,
           sync_log: Path = SYNC_LOG, stage3: Path = STAGE3, service_check: Path = SERVICE_CHECK) -> Optional[str]:
-    """The previous UTC day's snapshot, once, at or after 04:20 UTC; its day, or None when not due or done."""
+    """The previous UTC day's snapshot, once, at or after 04:20 UTC; its day, or None when not due or done.  The
+    journal query must succeed: matches (exit 0), or a verified empty result (exit 1 with no output and no error,
+    journalctl's "no entries").  Anything else is recorded in journal_error.txt, `done` is not written, and the next
+    run retries (#182 R4)."""
     day0 = now - now % 86400
     if now - day0 < DAILY_AT_S:
         return None
@@ -149,27 +162,27 @@ def daily(out: Path, health: Optional[Path], now: float, run: Callable = run_cmd
     if (d / "done").exists():
         return None
     d.mkdir(parents=True, exist_ok=True)
-    for src, name in ((decisions, "decisions.jsonl"), (decisions.with_name(decisions.name + ".1"), "decisions.jsonl.1"),
-                      (sync_log, "sync_rv4raw.log"), (service_check, "service_check.jsonl")):
+    for src in (decisions, decisions.with_name("decisions.1.jsonl"), sync_log, service_check):   # the real rotation
         if src.exists():
-            write_atomic(d / name, src.read_bytes())
+            write_atomic(d / src.name, src.read_bytes())
     t0 = calendar.timegm(time.strptime(D, "%Y%m%d"))
-    for p in sorted(stage3.glob("remote_rebuild_*.json")):
+    for p in sorted(stage3.glob("remote_rebuild_*.json")):          # D and the night after it (D + 1 02:15)
         try:
             sup = json.loads(p.read_text()).get("supervised_at")
         except (OSError, ValueError):
             sup = None
-        if isinstance(sup, (int, float)) and t0 <= sup < t0 + 86400:
+        if isinstance(sup, (int, float)) and t0 <= sup <= now:
             write_atomic(d / "stage3" / p.name, p.read_bytes())
     since = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(t0))
     until = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(t0 + 86400))
-    try:
-        j = run(["journalctl", "-o", "json", "--no-pager", "--utc", "--since", since, "--until", until, "-g",
-                 JOURNAL_PATTERN])
-    except Exception as e:  # noqa: BLE001  (journalctl exits 1 when nothing matches)
-        j = getattr(e, "stdout", None) or ""
-    write_atomic(d / "journal.jsonl", j.encode())
-    write_atomic(d / "done", (json.dumps({"t": now}) + "\n").encode())
+    rc, so, se = proc(["journalctl", "-o", "json", "--no-pager", "--utc", "--since", since, "--until", until, "-g",
+                       JOURNAL_PATTERN])
+    if not (rc == 0 or (rc == 1 and not so.strip() and not (se or "").strip())):
+        write_atomic(d / "journal_error.txt", (f"{time.strftime('%FT%TZ', time.gmtime(now))} exit {rc}: "
+                                              f"{(se or '').strip()[:500]}\n").encode())
+        return None
+    write_atomic(d / "journal.jsonl", so.encode())
+    write_atomic(d / "done", (json.dumps({"t": now, "journal_exit": rc}) + "\n").encode())
     if health is not None and health.is_dir():
         write_atomic(health / f"soak_daily_{D}.tar.gz", tar_gz(d, f"soak_daily_{D}"))
     return D

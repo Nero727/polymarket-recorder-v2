@@ -2,7 +2,8 @@
 # Offline harness for install_soak.sh (QMS #182) in a sandbox: every path (also inside the copied tools) set by sed,
 # so nothing real is written; systemctl, sudo and service_check.py stubbed for --prep.
 # Cases: A success; B a tool not the reviewed file; C a cron file already present; D the tools do not import; E --prep
-# resets only the failed pipeline scopes and renews the baseline (the old one kept); F --rollback keeps the records.
+# resets only the failed pipeline scopes and leaves the service baseline alone (#182 note); F --rollback keeps the
+# records.
 # Linux (the box): bash test_install_soak.sh, beside install_soak.sh and the five tools.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -86,11 +87,11 @@ rc=$(inst)
 check "exit 1, restored.ok, no tool, no cron file" '[ "$rc" = 1 ] && [ -e $(L)/restored.ok ] && [ ! -e $SB/lib/soak_declare.py ] && [ -z "$(crons)" ]'
 rm -rf $SB
 
-echo "E: --prep resets only the failed pipeline scopes and renews the baseline"
+echo "E: --prep resets only the failed pipeline scopes and leaves the baseline alone"
 setup; rc=$(inst); rc2=$(inst --prep)
 P=$(ls -d $SB/home/rv4prod_records/soak/prep_* | head -1)
-check "exit 0, the two pipeline scopes reset (not x.service), the old baseline kept, the new one written" \
-  '[ "$rc2" = 0 ] && [ "$(sort $SB/reset_calls | tr "\n" " ")" = "run-rabc123.scope rv4-seg-838b93e3-2026102614-8b48.scope " ] && ls $SB/home/rv4_quality/health/service_baseline.before_soak_*.json > /dev/null && grep -q new $SB/home/rv4_quality/health/service_baseline.json && [ -e $P/done ] && grep -q "exit 2" $P/service_check.txt'
+check "exit 0, the two pipeline scopes reset (not x.service), the units listed before and after, the baseline unchanged" \
+  '[ "$rc2" = 0 ] && [ "$(sort $SB/reset_calls | tr "\n" " ")" = "run-rabc123.scope rv4-seg-838b93e3-2026102614-8b48.scope " ] && [ "$(wc -l < $P/failed_before.txt)" = 3 ] && [ "$(cat $P/failed_after.txt)" = "x.service loaded failed failed X" ] && grep -qx "{\"x\": 1}" $SB/home/rv4_quality/health/service_baseline.json && ! ls $SB/home/rv4_quality/health/service_baseline.before_soak_* > /dev/null 2>&1 && [ -e $P/done ] && grep -q "exit 2" $P/service_check.txt'
 rm -rf $SB
 
 echo "F: --rollback removes the cron files and the tools, keeps the records"

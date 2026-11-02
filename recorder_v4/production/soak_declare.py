@@ -1,7 +1,9 @@
 """soak_declare.py -- the declaration of the prospective seven-day soak (DESIGN_SOAK.md E1; #176 R1/R2, #177 Q2).
 
 Start conditions, each checked and recorded with its value; the declaration is written only when every one passes:
-  e0_done          E0 verified (install_main_rev7 done) and not rolled back;
+  e0_done          (#182 R7) E0 verified and nothing undone, observed under aux_mem_watch's lock: done, no
+                   rolled_back.ok, every rollback attempt resolved as stopping nothing, /home/ubuntu/rv4 at rev 7,
+                   and the live main session's manifest naming the rev 7 code;
   l_running        L's newest lifecycle record at most 3700 s old, its cron line present;
   sampler_running  soak_sampler's newest sample at most 180 s old;
   resize           A approved: RZ's record present; otherwise the recorded operator decision (declined/undecided);
@@ -12,7 +14,8 @@ Start conditions, each checked and recorded with its value; the declaration is w
   memory           the newest sample's MemAvailable >= 300 MiB;
   recorders        both units active;
   mindex           no m-index attention item beyond the declared known ones (the 10-24 absent second seal);
-  readiness_179    the four #179 files installed at their pins.
+  readiness_179    the four #179 files installed at their pins (segments_unit.py with the #182r1 G10 race fix);
+  g10_on           (#182r1) no G10_OFF: F3(a) needs G10 in use from the first hour.
 The declaration (soak_declaration_<T0>.json in OUT, copied to HEALTH_DIR) fixes, before T0:
   the capture interval [T0, T0 + 168 h); the S4 slot [T0 + 84 h 4 min, T0 + 96 h) and the closure from
   T0 + 168 h 4 min; the expected hours per namespace, the windows, and the items per use, enumerated from T0 alone;
@@ -52,7 +55,8 @@ KNOWN_ATTENTION = [{"manifest": "second/seals/20261024.json", "reason": "an expe
 PINS_179 = {"union_windows.py": "a2407f205de2392dce4787abc662790a552a245b4db0c111bc3556f43fa81d86",
             "rv4_research.py": "8165316387a2837b2f857e89bf53f8e5f38f086a6e1d02cf6f957c82b0b9388d",
             "rv4_summary.py": "be31dd8914d685fd0f0344e076585f732de403886c72d811ccd97df00bc7fc06",
-            "segments_unit.py": "835aaaecc04b770ba2fe3c0aef179a954d59cfc91d19998533556df86474a339"}
+            "segments_unit.py": "cff88e65c034326ecf9566d0ae44880b37e9b15c009ab8b116c8dbe39668df28"}   # + the G10 race fix
+G10_OFF = Q / "segments" / "G10_OFF"
 USES = {"book_m": ["UP", "DN"], "trades_tape_main": ["UP", "DN"], "trades_tape_union": ["UP", "DN"],
         "binance_trades": [None]}
 CRITERIA = {
@@ -65,13 +69,33 @@ CRITERIA = {
     "acquisition_max_gap_s": {"BOOK": 30, "clob": 120, "clob_markets": 120, "gamma": 120, "ledger": 960},
     "acquisition_gap_basis": "40 coverage hours 2026-10-30..11-01: max gaps BOOK 15.1 s, clob/clob_markets/gamma "
                              "<= 69.8 s, ledger 843.3 s",
-    "restart_waiver": {"initial_epoch_within_s": 120, "bound_to": "a restart record whose old session passed G"},
+    "restart_waiver": {"initial_epoch_within_s": 120,
+                       "bound_to": "an evidenced planned restart (an operation record: mode restart, started with "
+                                   "exit 0, a new session; or aux_mem_watch's planned and resolved records) whose old "
+                                   "session passed G; the span starts at the OLD session's own last connected moment "
+                                   "(an acquisition feed: last attempt) between the stop command and the old "
+                                   "lifecycle's end, and ends at the NEW session's own first connected moment within "
+                                   "120 s of the new lifecycle's start (an acquisition feed: first attempt within its "
+                                   "maximum gap)"},
+    "exposure_tolerance_s": 30,
+    "capture_classes": {
+        "reconnect": "a maximal uncovered span of a websocket feed wholly `disconnected` in the timelines, <= 30 s, "
+                     "with evidenced resumption (#182d P1)",
+        "terminal_unknown_exposure": "a market feed's span with `unknown` evidence and no part without evidence, "
+                                     "ending at its verified window's end W+900, <= 30 s, the hour's structure intact "
+                                     "(#182d P2(b); geometry does not prove retirement)",
+        "planned_restart": "the restart waiver above",
+        "fault": "anything else, including no_evidence spans, unresumed disconnects, missing or ambiguous windows "
+                 "and sessions without coverage"},
     "f3": {"assessed_by_s_after_hour_end": 72000, "label_by_s_after_hour_end": 100800,
            "chain_by_s_after_window_end": 72000, "union_by_s_after_session_close": 86400,
            "peaks_below_caps": True, "missing_peak": "unknown, never a pass", "zero_pipeline_oom_kills": True},
     "resources": {"min_hours_to_aux_guard": 24, "min_mem_available_mib": 300, "min_main_headroom_mib": 40,
                   "aux_guard_b": AUX_GUARD_B, "sampling": "soak_sampler.py, every minute"},
-    "service_check_allowed_warnings": ["m-index: 1 record(s) need attention (the known 10-24 absent second seal)"],
+    "service_check_allowed_warnings": [
+        {"warning": "m-index: 1 record(s) need attention", "why": "the known 10-24 absent second seal"},
+        {"warning": "expected_not_active: trades_sidecar.service",
+         "why": "the operator retired trades_sidecar on 2026-11-01; service_check.py's EXPECTED still lists it"}],
     "mindex_known_attention": KNOWN_ATTENTION,
 }
 E4_RULE = ("per use and soak day 4-7: the eligible item with the lowest sha256(f'{window_ts}:{leg}') among that day's "
@@ -143,9 +167,59 @@ def disk_margin(samples: list, now: float) -> dict:
             "projected_low_free_b": round(projected), "hours_to_aux_guard_at_low": round(hours, 1)}
 
 
+REV7_SOURCES = {"recorder_v4_proposed.py": "dd6d87260615e4fbbbd17fbe494001c5e53aa7b4f87ddd532ca806b05cba762b",
+                "raw_capture.py": "94afcf9b4c7ae31955cc2c51e617add3323c9035ba642bf855c59f290bd7ba12",
+                "book_poller.py": "63bae580e56bff69e0768cc95919036ab4fc9aba3099a36b21f8ef509fac3e6a",
+                "ref_meta_outcome.py": "72b08394b764673dcf0366f8fa3865e78b3a03fa1eab2665301404a60234810c"}
+RV4_SUMS = "761704717659dc60ff884bcf1fccab4f560bfb06ee0fdc53a0766ff58198e054"
+WATCH_LOCK = Path("/var/lib/rv4_auxwatch/.lock")
+SB_DIR = Path("/var/lib/rv4_sessionboot")
+RAW = Path("/srv/rv4prod/raw")
+
+
+def e0_state(e0: Path = E0, rv4: Path = H / "rv4", sb: Path = SB_DIR, raw: Path = RAW,
+             lock: Optional[Path] = WATCH_LOCK, rv4_sums: str = RV4_SUMS, rev7: Optional[dict] = None) -> dict:
+    """#182 R7: E0 verified and nothing undone since, observed under aux_mem_watch's lock (which every E0 rollback
+    holds): done, no rolled_back.ok, every rollback attempt resolved as stopping nothing, /home/ubuntu/rv4 at rev 7
+    (its manifest's pin and every listed file), and the live main session's manifest naming the rev 7 code."""
+    def observe() -> dict:
+        attempts = sorted(d.name for d in (e0 / "rollbacks").glob("*") if d.is_dir())
+        unresolved = [a for a in attempts if not (e0 / "rollbacks" / a / "nostop").exists()]
+        sums = SI.sha_file(rv4 / "SHA256SUMS")
+        files_ok = sums == rv4_sums
+        if files_ok:
+            for line in (rv4 / "SHA256SUMS").read_text().splitlines():
+                h, n = line.split(None, 1)
+                files_ok = files_ok and SI.sha_file(rv4 / n.lstrip("*")) == h
+        rec = last_line(sorted(sb.glob("session_boot_*.jsonl"))[-1]) if list(sb.glob("session_boot_*.jsonl")) else None
+        u = ((rec or {}).get("units") or {}).get("recorder_v4") or {}
+        ss = u.get("sessions") or []
+        man = jload(raw / ss[0] / "session_manifest.json") if u.get("status") == "observed" and len(ss) == 1 else None
+        sources = (man or {}).get("sources_sha256")
+        out = {"done": (e0 / "done").exists(), "rolled_back": (e0 / "rolled_back.ok").exists(),
+               "rollback_attempts": attempts, "unresolved_attempts": unresolved, "rv4_manifest": sums,
+               "rv4_files_rev7": files_ok, "main_session": ss[0] if len(ss) == 1 else None,
+               "main_sources_rev7": sources == (rev7 or REV7_SOURCES)}
+        out["ok"] = out["done"] and not out["rolled_back"] and not unresolved and files_ok and out["main_sources_rev7"]
+        return out
+    if lock is None:
+        return observe()
+    import fcntl
+    with open(lock, "a") as lk:
+        for _ in range(120):
+            try:
+                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                time.sleep(1)
+        else:
+            return {"ok": False, "why": "aux_mem_watch's lock not obtained within 120 s"}
+        return observe()
+
+
 def conditions(args, now: float, run: Callable = run_cmd) -> dict:
     c = {}
-    c["e0_done"] = {"ok": (E0 / "done").exists() and not (E0 / "rolled_back.ok").exists()}
+    c["e0_done"] = e0_state()
     lf = newest(STOPEV, "lifecycle_*.jsonl")
     lt = (last_line(lf) or {}).get("t") if lf else None
     c["l_running"] = {"ok": bool(lt) and now - lt <= 3700 and Path("/etc/cron.d/rv4-stop-evidence").exists(),
@@ -184,6 +258,13 @@ def conditions(args, now: float, run: Callable = run_cmd) -> dict:
     c["mindex"] = {"ok": isinstance(na, list) and all(k in KNOWN_ATTENTION for k in known), "attention": na}
     got = {f: SI.sha_file(Q / f) for f in PINS_179}
     c["readiness_179"] = {"ok": got == PINS_179, "installed": got}
+    try:                                       # F3(a) needs G10 in use from the first hour (#182r1)
+        off = G10_OFF.read_text()[:300]
+    except FileNotFoundError:
+        off = None
+    except OSError as e:
+        off = f"unreadable: {type(e).__name__}"
+    c["g10_on"] = {"ok": off is None, "g10_off": off}
     return c
 
 
@@ -191,7 +272,8 @@ def declaration(args, now: float, cond: dict, items: dict) -> dict:
     t0 = args.t0
     wins = [t0 + 900 * k for k in range(672)]
     return {
-        "tool": "soak_declare.py", "made_at": now, "t0": t0, "t0_utc": time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(t0)),
+        "tool": "soak_declare.py", "made_at": now, "t0": t0,
+        "t0_utc": time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(t0)),
         "interval": [t0, t0 + 168 * 3600],
         "slots": {"S4": [t0 + 84 * 3600 + 240, t0 + 96 * 3600],
                   "closure_from": t0 + 168 * 3600 + 240,

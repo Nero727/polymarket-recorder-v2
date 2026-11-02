@@ -204,7 +204,16 @@ class Memory:
                 raise TelemetryError(f"{d.name}: memory files missing")
             return 0                                                       # vanished while being read
         except (OSError, ValueError) as e:
-            raise TelemetryError(f"{d.name}: invalid memory files ({type(e).__name__})")
+            # A listed scope removed while being read can fail with another error than FileNotFoundError (11-01 22:27,
+            # a union scope ending: OSError, G10_OFF latched).  It counts as vanished only when its cgroup is seen gone
+            # within 0.6 s; a cgroup still present with unreadable files stays a telemetry failure (fail closed).
+            if not required:
+                for _ in range(3):
+                    if not d.is_dir():
+                        return 0
+                    time.sleep(0.2)
+            errno = f" errno {e.errno}" if isinstance(e, OSError) and e.errno is not None else ""
+            raise TelemetryError(f"{d.name}: invalid memory files ({type(e).__name__}{errno})")
         if not mx.isdigit():
             if required:
                 raise TelemetryError(f"{d.name}: no numeric memory.max ({mx!r})")

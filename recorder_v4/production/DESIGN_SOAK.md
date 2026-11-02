@@ -161,14 +161,18 @@ E0, with both recorders on rev 7 (resize_outage.sh):
 
 ## E1. Declaration (soak_declare.py), before the interval starts
 - Start conditions, checked and recorded.  Any failure means no declaration:
-  - E0 done, L running, and RZ done if A was approved;
+  - E0 done and still current (182-R7), read under aux_mem_watch's lock so no rollback can race it: `done`, no
+    rolled_back.ok, every rollback attempt resolved as nostop, /home/ubuntu/rv4/SHA256SUMS at its rev 7 sha256 with
+    every listed file matching, and the live main session (session_boot's newest record) naming the rev 7 sources;
+    L running; RZ done if A was approved;
   - #176 R1: Drive free >= 9 x the measured daily upload (7 days + 2 days of finalization) + 20 GiB;
   - S3 margins: the projected box free space at the next nightly low, minus the aux guard, >= 24 h at the measured
     peak write rate;
   - MemAvailable >= 300 MiB;
   - both recorders active, and no NEW m-index attention item (the 10-24 absent second seal predates the soak and is
     listed as known);
-  - every #179 change installed (the pinned sha256s).
+  - every #179 change installed (the pinned sha256s; segments_unit.py with the #182r1 G10 race fix);
+  - no G10_OFF (#182r1): F3(a) needs G10 in use from the first hour.
 - The declaration file soak_declaration_<T0>.json, written before T0:
   - the capture interval [T0, T0 + 168 h), with T0 a full UTC hour at least 1 h after the declaration;
   - the restart slots (E3):
@@ -180,7 +184,9 @@ E0, with both recorders on rev 7 (resize_outage.sh):
     output;
   - the reconstruction sample rule (E4);
   - the configuration inventory and its identity (below);
-  - the criteria version.
+  - the criteria version and parameters: the #182d capture classes and their 30 s exposure tolerance (182-R3), the
+    acquisition maximum gaps, the restart waiver's binding, and the service_check allow list as typed entries, each
+    with its reason (the known m-index item; trades_sidecar's expected_not_active after the operator retired it).
   It is committed to the repo and uploaded to Drive before T0.
 - **Configuration identity, over an enumerated inventory.**
   - Code:
@@ -197,9 +203,14 @@ E0, with both recorders on rev 7 (resize_outage.sh):
     - /etc/recorder_v4.env (its sha256 only, never its content).
   - Excluded, as generated data and logs: the data directories (segments, labels, union, coverage, health, mindex,
     pm_chain, ntp, bin_windows, timing_*), *.log files, the state directories /var/lib/rv4_*, and /srv.
-  Any change of the identity during the interval is a deviation.  Each deviation is recorded with its disposition:
-  - a reviewed quality-tool install: the soak continues, and the deviation is listed;
-  - a recorder, unit, capture-configuration or retention change: the soak fails and is declared again.
+  Any change of the identity during the interval is a deviation.  The inventory delta decides its class (182-R6):
+  - only quality-tool members changed, and soak/deviations.json gives that identity the typed disposition
+    {"disposition": "quality_tool_reviewed", "review": "<the review>"}: the soak continues, and the deviation is
+    listed;
+  - any recorder, unit, capture-configuration or retention member changed (whatever the disposition), or a
+    quality-tool change without that disposition: the soak fails, and is declared again.
+  The identity is polled hourly and snapshotted on every change and once per UTC day; a change reverted within the
+  hour is not seen.
 
 ## E2. Daily criteria (soak_check.py), per soak day D
 It runs at 04:30 the next day (after seals, sync and stage 3), and again after each later deadline of D's evidence:
@@ -221,46 +232,70 @@ files and sha256.  A failure is never later turned into a pass.
     - ctrl: the session's own lifetime (sink span).
     Silence alone is neither a disconnect nor proof of complete capture.  This availability evidence is kept
     separate from the readers' data predicates (eligibility), which it never replaces.
-  - Per required feed, the available time is the union of the sessions' connection epochs (websocket feeds) or of
-    the spans between consecutive acquisition attempts within the cadence (acquisition feeds), inside the sink span.
-    The uncovered spans of H (and of each window) are what that union leaves out, plus any absent window.
-  - The only waiver is a planned restart's OWN interruption, per namespace, feed (per market) and old/new lifecycle:
-    from the end of the old session's terminal epoch (or last attempt) to the start of the new session's initial
-    epoch (or first attempt).  Both must be bound to the restart record:
-    - the terminal epoch ends at or after the recorded stop command and before the old lifecycle's exit record;
-    - the initial epoch opens after the new lifecycle starts and within 120 s of it, or for a Polymarket market,
-      within 120 s of its registration;
-    - the old session passed G.
-    Any other uncovered span fails as a recorder or data fault, even one inside the restart's envelope interval.  So
-    does an unknown epoch or attribution.  No whole hour is exempt.
-  - The envelope intervals (each stream's last old envelope to its first new one) are kept for the conservative
-    exposure report.  Every window and leg touched by any uncovered span or envelope interval is listed as affected
-    exposure.
-  - aux_mem_watch's own interruption records are reconciled with the restart records: the same old and new sessions,
-    and its envelope gap as a cross-check.  Its record of an E3 aux restart (kind `unplanned`, since the watch did not
-    restart it) is matched to restart_<ts>.json, not counted as a fault.
-  - The only session changes allowed are planned ones (E3 and the watch's planned restarts), and each old session
-    passes G.  Both units are active the whole day apart from those.
+  - **Structure of each expected hour, from evidence independent of the checked output (182-R1).**  The hour's
+    coverage file exists (pending until H end + 8 h, then a fault), names this namespace and hour, and has a readable
+    registry record.  The sessions it must cover are those session_boot observed in H, those whose gated stop falls in
+    H, and those whose manifest span (anchor_wall to stopped_wall, or now while alive) overlaps H by at least 60 s;
+    each has coverage, status `ok` and no absent windows.  Each of H's four windows, enumerated from the declaration,
+    has exactly one market entry, registered, with exactly one registry hit naming its slug, and no absent-window
+    census.  Anything else is a fault, and the window is affected.  An hour with no such fault is intact.
+  - Per required feed, the available time is the union of the sessions' connected spans (websocket feeds) or of the
+    spans between consecutive acquisition attempts within the declared maximum gap (acquisition feeds).  The uncovered
+    spans are what that union leaves out, taken as maximal spans across hours and days (#182d) and assigned to the
+    hour where they start.  A span whose end (resumption) is not evidenced yet is pending until D end + 8 h.
+  - A span's states are the non-connected states the sessions' timelines give over it, each session's states taken
+    only inside its own lifetime (its manifest's anchor_wall to stopped_wall): coverage marks a session `unknown`
+    from the window start before it existed, which is no evidence (found on 11-02, see the #182 revision below).  A
+    part of the span with no state is `no_evidence`.
+  - Classes (#182d, 182-R2, 182-R3); everything else is a fault:
+    - planned_restart, the only waiver: the restart's OWN interruption, per namespace, feed and old/new lifecycle.
+      The old session passed G and has exactly one planned record: a stop_evidence operation (mode restart, stages
+      stop_issued and started, start_rc 0, its new session and start reference), or an aux_mem_watch `planned`
+      record (restart_rc 0, active_t) together with its `resolved` record naming the same old session and the new
+      one.  A websocket span starts between the stop command and the old session's stop, exactly where an old-session
+      connected span ends, and ends within 120 s after the new lifecycle's start, exactly where a new-session
+      connected span starts.  An acquisition gap runs from an old-session attempt within the maximum gap before the
+      stop to a new-session attempt within max(120 s, the maximum gap) after the new start;
+    - reconnect: wholly `disconnected`, at most 30 s, resumed;
+    - terminal_unknown_exposure, market feeds only: `unknown` among its states, no `no_evidence`, at most 30 s,
+      ending at its verified window's end W+900, in an intact hour.  A wholly disconnected span that does not resume
+      is a fault.
+    No whole hour is exempt.  Per feed, the day file gives each class's count, total and maximum; every window
+    touched by an uncovered span is listed as affected exposure.
+  - The only session changes allowed are planned ones (E3, the closure and the watch's planned restarts), and each
+    old session passes G.  Each unit is active in every minute sample of the day except inside ITS OWN planned
+    restart (stop command to the new start + 120 s); an aux restart never excuses the main (182-R2).
 - **Seals:** both namespaces' day seals `complete`, adjacency ok.
-- **Index:** every sealed chunk of D indexed within 24 h; no new m-index attention item.
+- **Index:** every sealed chunk of D indexed within 24 h of its seal; no new m-index attention item.  The status
+  in force over D is the last snapshot before D plus D's own, so an outstanding item stays a fault on later days
+  (182-R4).
 - **Uploads:** the nightly sync DONE with md5 check 0 missing / 0 different in both namespaces; stage 3's remote
-  rebuild passes.
+  rebuild passes.  Both read the live files and the daily saved copies, so a rotated log can still be replayed
+  (182-R4).
 - **Pipeline: DESIGN_READINESS.md F3(a) "Capacity acceptance", normative (180-R6).**
   - Every expected session-hour of D is ASSESSED by H end + 20 h: segments result present, every window
     `validated`, g10.status "evidence used", G10_OFF absent.
   - Labels by H end + 28 h.
   - Sampled chain results by window end + 20 h.
-  - Union results for every hour of a closed session within 24 h of its close.
-  - Zero OOM kills of pipeline scopes, counted per scope and stage.
-  - Recorded peak_mib below each cap.  A missing reading is unknown, never a pass.
+  - Union results for every hour of a closed session within 24 h of its close.  The hours come from the session
+    manifests, not from the union directory, so a missing directory or hour is pending and then a fault (182-R5).
+  - Zero OOM kills of pipeline scopes, counted per scope and stage, from the daily journal snapshot.  Only a verified
+    query counts (matches, or journalctl's empty result with no error); a failed query is recorded and retried, and
+    without a verified snapshot the count is unknown: pending until D + 3 days, then a fault (182-R4).
+  - Recorded peak_mib below each cap, over decisions.jsonl, its rotation decisions.1.jsonl and every saved copy,
+    deduplicated (182-R4).  A missing reading is unknown, never a pass.
   - F1: no union republication of an hour whose contexts did not change.
   A deadline missed stays failed even when the job later recovers.
 - **Resources:**
   - the day's minimum of hours_to_aux_guard >= 24;
   - minimum MemAvailable >= 300 MiB;
   - the main recorder's non-reclaimable headroom >= 40 MiB (F2).
-- **Identity:** the configuration identity equals the declaration's, or every deviation has its disposition.
-- **Health:** service_check warnings only from a documented allow list.
+- **Identity:** the configuration identity equals the declaration's, or every deviation is a quality-tool-only
+  change with its typed disposition (E1, 182-R6); a day without a snapshot fails.
+- **Health:** service_check warnings only from the declaration's allow list, matched exactly, over the live file
+  and the saved copies.
+- **Day records:** every criterion lists its evidence files with sha256, and the day file names the declaration's
+  sha256.  A failure stays failed: a later run records its own status beside it and the history of earlier ones.
 - **S5:**
   - A recorder or data fault fails the soak, which restarts after the fix and is declared again.  The faults are a
     lost or uncovered span outside a measured planned gap, a stop failing G, a crash, or an unplanned restart.
@@ -575,3 +610,92 @@ which gated the 11-02 06:07 aux_mem_watch restart with every item passing):
     9.2 s, CB 3.7 s, POLYBOLT 8.3 s);
   - the second namespace fails on 10-29/10-30 for aux restarts before L existed (no G record), and on 11-01 for the
     aux being off.
+
+**#182 (code review, commit 309df48): REVISE** (Astra, header-verified; a static review, no tests run).  "Do not
+install these bytes or run --prep until the required changes have been reviewed."  Seven required changes, answered
+in revision 1 (#182r1); E1 and E2 above are updated to match:
+- 182-R1, capture structure from independent evidence: per expected hour, the coverage file's namespace, hour and
+  registry; the sessions to cover from session_boot, the gated stops and the manifest spans (>= 60 s in the hour);
+  the four declared windows, each with exactly one registered market entry and exactly one registry hit.  Tests: no
+  markets field, one window of four deleted, two registry hits, no registry, another hour's file, a session the
+  manifests place in the hour without coverage (and one under 60 s, which need not be covered).
+- 182-R2, the waiver bound to the actual restart: only an evidenced planned restart (an operation with stop_issued,
+  started, start_rc 0, a new session and its start reference; or a watch `planned` record with its `resolved`
+  record), exactly one per old session; no slack (the +/-5 s is gone); the hole must start where an old-session
+  connected span ends and end where a new-session one starts, inside the approved bounds.  Inactivity is excused per
+  unit.  Tests: precheck-only and stop-only operations, a hole ending before the new start, a hole starting before
+  the stop command, a new span owned by an unrelated session, a failed G, a watch restart without its resolved
+  record, the main inactive during an aux-only restart.
+- 182-R3: terminal_unknown_exposure needs `unknown` among the states, no `no_evidence` and an intact hour; a wholly
+  disconnected terminal span fails.  The declaration pins exposure_tolerance_s 30 and the capture classes.  Tests:
+  mid-window, over 30 s, disconnected terminal, a non-intact hour, no evidence; the approved case passes.
+- 182-R4: the sampler copies decisions.1.jsonl (the real rotation) and accepts the journal only as exit 0, or exit 1
+  with no output and no error; otherwise it writes journal_error.txt, no `done`, and retries.  The checker reads the
+  live files, the rotation and every saved copy, deduplicated; carries the m-index status forward; replays uploads,
+  stage 3 and service_check from the saved copies; lists every evidence file with sha256 and the declaration's
+  sha256; and keeps the history of failures.  Tests: a bad peak only in decisions.1.jsonl, a failed then a verified
+  empty journal, no verified journal before and after D + 3 days, a carried-forward m-index item, the sync log and
+  stage 3 replayed after the live ones are gone, a failure staying failed with its history.
+- 182-R5: union hours from the session manifests.  Test: a closed session with no union directory, pending before
+  close + 24 h and failing after.
+- 182-R6: the inventory delta decides; only a quality-tool-only change with the typed disposition continues.  Tests:
+  no disposition, a null one, a typed one (passes), a recorder change with a typed disposition (fails,
+  recorder_or_data).
+- 182-R7: e0_state as in E1.  Tests: an unresolved attempt refuses, a nostop-resolved one with rev 7 passes, a changed
+  file or rolled_back.ok refuses.  On the box: ok (done, no rollback attempts, rv4 at its rev 7 SHA256SUMS, the live
+  main session 1793567054_06dca8d3 naming the rev 7 sources).
+Framing corrections, adopted:
+- Baseline renewal did not address trades_sidecar: service_check.py's EXPECTED still lists it.  --prep no longer
+  renews the baseline; the warning is a typed allow-list entry of the declaration, with its reason.  service_check.py
+  is unchanged.
+- E3 checks --slot-end before stop_evidence.py --restart, not after the operation lock that call may wait for (the
+  stop_evidence cron holds it for seconds each minute), and binds no slot start or declaration.  "Stays within the
+  declared slot" was stronger than the code.  Left as is, non-blocking: the restart record carries the actual times,
+  and S4 (completed or missed against the declared slot) is evaluated in E5, not by soak_check.
+- Identity was "snapshots hourly"; it was polled hourly and snapshotted on change or after 24 h.  That interval could
+  drift past midnight and leave a UTC day without a snapshot, which check_identity fails.  Now: on every change and by
+  the first poll of each UTC day (soak_identity.py, tested).
+- --prep resets only the units failed at the time of the run whose names match; on 11-02 they were the 48 pipeline
+  units of 10-23..11-01.  run-r*.scope names are not pipeline-specific by themselves; failed_before.txt and reset.txt
+  record what was reset, and the journal keeps the history.
+
+**Real data after the revision** (the box, as root, check_capture only, read-only), 10-30..11-02 (11-02 up to 12:00):
+- 11-02: all 13 complete hours pass in both namespaces.  The 06:07 aux_mem_watch restart is planned_restart (second
+  BIN_TRADE and market; its gate passed).  Exposure: dev 19 market reconnects and 1 terminal unknown, BIN 2,
+  BIN_TRADE 1; second 27 market reconnects, 1 terminal unknown, BIN_TRADE 3.
+- 11-01: dev 04-06 is the incident (a fault); E0 is planned_restart on dev BIN, BIN_TRADE, CB, POLYBOLT and the
+  market; second 00-09 fails, no aux session.
+- 10-31: second fails every hour: no aux session from 10-31 00:00:20 to 11-01 09:01:42.  From the journal and
+  rv4prod-watch's health record: the aux disk guard stopped the aux at 00:00:09 with 5.95 GB free (guard 6 GB), and
+  the aux was started again at 11-01 09:01:42.  The same guard had stopped the aux on 10-23 and 10-26.
+- 10-30: second 09 fails: the 09:42 aux restart before L existed, a 12 s hole with no evidence.
+
+**A checker defect found on real data, and a correction of my #182d framing (put to Astra in #182r1).**  The
+"0.14 s mixed mid-window gap" #182d kept as a fault is the aux PMB feed of the 06:00 window on 11-02,
+06:00:32.949-06:00:33.091.  It was not mixed.  The old aux session 49ba4271's own timeline has it wholly
+`disconnected` (an error record server_close, close code 1001, then the reconnect).  The `unknown` came from session
+11364bff, which started at 06:07:15; its coverage marks the window `unknown` from 06:00:00 until its open at 06:07:17.
+The checker merged the two sessions' states.  It now takes each session's non-connected states only inside the
+session's lifetime (E2 above).  Connected spans are untouched, so the holes and the waiver's ownership checks do not
+move, and a hole that only out-of-lifetime states covered becomes `no_evidence`, a fault (tested both ways).  With
+that, the span is a reconnect and 11-02 passes.  Across 650 coverage files of 10-20..11-02, within any one session's
+timeline every resumed non-connected run of at most 30 s is wholly `disconnected` (497 dev, 278 second): no short
+mixed or unknown-only run exists.  The 1291 + 926 mixed runs all last over 30 s and lie outside their market windows.
+
+**A pre-soak blocker found on real data: G10_OFF latched since 11-01 22:27:01Z.**  Running the pipeline criterion
+read-only on 10-30 and 11-01 marked every session-hour "g10 'evidence used'" as failing, because G10_OFF exists:
+`{"hour": "2026110114", "reason": "telemetry unavailable: rv4-union-1793572021152940411.scope: invalid memory files
+(OSError)"}`.  Since then segments has run in fallback C, and under F3(a) every soak hour would fail.  Cause, from the
+code (segments_unit.py Memory.headroom): need() lists every *.scope and reads each one's memory.max and
+memory.current.  A listed scope that vanishes counts as 0 only on FileNotFoundError; any other OSError raises
+TelemetryError, and the monitor latches G10_OFF ("fallback C until removed by hand", DESIGN_QUALITY_OPS.md A5).  A
+union scope ending at that moment gave an OSError (its errno is not recorded).  The fix: a NON-required scope whose
+read fails counts as vanished only when its cgroup directory is seen gone within 0.6 s.  Required readings (the
+recorder, the aux) and a scope still present with unreadable files stay fail closed, and the message now carries the
+errno.  Test: removed while read -> vanished; present and unreadable -> TelemetryError "errno 19"; required ->
+TelemetryError.  The first case fails on the old file.  install_g10race.sh (the #179 pattern under the heavy lock, run
+as ubuntu) replaces segments_unit.py (835aaaec -> cff88e65).  After the import check, it moves the 11-01 latch into its
+records (pinned sha256 9ad5a795; never deleted), but only that latch; a latch with other content stays and is
+reported.  --rollback restores the file and that latch, unless a new latch was written meanwhile.  Harness
+test_install_g10race.sh: 15 checks, run twice on the box, all pass.  soak_declare.py pins the new file and adds
+the start condition g10_on (no G10_OFF).

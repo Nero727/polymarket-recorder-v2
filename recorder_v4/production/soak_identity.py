@@ -10,8 +10,9 @@ Inventory:
         override and chrony.conf; /etc/recorder_v4.env by its sha256 only (its content is never read into the record).
   Excluded as data and logs: the data directories of /home/ubuntu/rv4_quality, *.log, /var/lib/rv4_*, /srv.
 A missing inventory member is recorded as null: a deviation, never skipped.
-Usage (root): soak_identity.py --print | --snapshot DIR   (a snapshot is written when the identity changes, and at
-least daily: identity_<UTC>.json; the latest is DIR/current.json).  Exit 0 = ok, 1 = error.
+Usage (root): soak_identity.py --print | --snapshot DIR   (a snapshot is written when the identity changes, and by the
+first run of every UTC day, so each day has one: identity_<UTC>.json; the latest is DIR/current.json).  Exit 0 = ok,
+1 = error.
 """
 from __future__ import annotations
 
@@ -94,7 +95,9 @@ def identity(items: dict) -> str:
 
 
 def snapshot(d: Path, items: dict, now: float) -> bool:
-    """Write identity_<UTC>.json and current.json when the identity changed or a day passed; True when written."""
+    """Write identity_<UTC>.json and current.json when the identity changed or the UTC day did (soak_check reads
+    each day's own snapshots, so a 24 h interval drifting past midnight would leave a day without one); True when
+    written."""
     d.mkdir(parents=True, exist_ok=True)
     rec = {"tool": "soak_identity.py", "t": now, "identity": identity(items), "items": items}
     cur = d / "current.json"
@@ -102,7 +105,7 @@ def snapshot(d: Path, items: dict, now: float) -> bool:
         old = json.loads(cur.read_text())
     except (OSError, ValueError):
         old = None
-    if old and old.get("identity") == rec["identity"] and now - old.get("t", 0) < DAY_S:
+    if old and old.get("identity") == rec["identity"] and now // DAY_S == old.get("t", 0) // DAY_S:
         return False
     data = (json.dumps(rec, indent=1, sort_keys=True) + "\n").encode()
     name = d / f"identity_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime(now))}.json"

@@ -136,6 +136,10 @@ the operator chose to try G10 hourly on the t3.small behind a memory admission c
   immediately before every launch; on a stop the fallback is written first, the named scope (uuid-unique) is killed
   and confirmed empty, else exit 4 and segments_hourly.sh starts no heavy work while a stage scope still runs; the G10
   evidence is archived only with a completed result; every window carries the unit's G10 status.
+- **#182r1 fix (G10 telemetry race):** a listed, non-required scope whose memory files fail to read counts as
+  vanished only when its cgroup is seen gone within 0.6 s; otherwise, and for required readings, fail closed as
+  before.  On 11-01 22:27 a union scope ending latched G10_OFF.  Details: DESIGN_SOAK.md, the #182 revision;
+  install_g10race.sh.
 
 ## A6. Validation worker (QMS #137; operator 2026-10-18)
 Context: with G10, one unit (G10 then segments) takes 29-31 min at half a core.  The hourly runner started units only

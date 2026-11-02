@@ -3,14 +3,15 @@
 # soak_identity.py, soak_declare.py, soak_check.py and restart_staggered.sh (stop_evidence.py and session_boot.py are
 # there already), and three root cron files:
 #   rv4-soak-sampler   every minute: the minute sample, the m-index status snapshots, the daily snapshot;
-#   rv4-soak-identity  hourly at :05: the configuration identity snapshot;
+#   rv4-soak-identity  hourly at :05: the configuration identity, snapshotted on a change and once per UTC day;
 #   rv4-soak-check     daily at 04:40: soak_check.py --latest (nothing until a declaration exists).
 # Nothing here acts on a recorder.
 # --prep (once, before the declaration; recorded in /home/ubuntu/rv4prod_records/soak/prep_<UTC>):
-#   - the failed units are listed, then only the failed rv4-seg-*, rv4-g10-* and run-r*.scope units are reset
-#     (pipeline timeouts and failures of 10-23..11-01; the journal keeps their history; nothing else is touched);
-#   - service_check's baseline is renewed (the operator retired trades_sidecar on 11-01), with the old one kept beside
-#     it, and one service_check run is recorded.
+#   - the failed units are listed, then only the failed rv4-seg-*, rv4-g10-* and run-r*.scope units are reset; on
+#     11-02 these were the 41 + 7 pipeline timeouts and failures of 10-23..11-01 (the journal keeps their history;
+#     nothing else is touched);
+#   - one service_check run is recorded.  The baseline is NOT renewed: no_longer_enabled is no warning, and the
+#     retired trades_sidecar's expected_not_active warning is an allow-list entry of the declaration (#182 note).
 # --rollback: the cron files and the tools removed; records, samples and snapshots kept.
 # The workstation first copies the five tools and this script into /home/ubuntu/rv4_soak_incoming/.
 # Run as root: bash /home/ubuntu/rv4_soak_incoming/install_soak.sh [--prep | --rollback]
@@ -21,10 +22,10 @@ L=/home/ubuntu/rv4prod_records/install_soak; CD=/etc/cron.d; H=/home/ubuntu/rv4_
 TOOLS="soak_sampler.py soak_identity.py soak_declare.py soak_check.py restart_staggered.sh"
 CRONS="rv4-soak-sampler rv4-soak-identity rv4-soak-check"
 pin() { case $1 in
-  soak_sampler.py) echo b9d22ff2b4a0a2fc76dfa04bd04e04dd271225f12f54dc80415d6721717e4baa;;
-  soak_identity.py) echo 0b2344ddf7a1e9f178a6f9f471eada0abc242afcfc648d7de4f06071c4daaada;;
-  soak_declare.py) echo bfaa734e626ec80e403296494882f73b63d1dde829d49b2b7566b972e6f00bc8;;
-  soak_check.py) echo 774a2fe556856a961499882d8eb01f9e9a2412dbed64823400f4342578ec91df;;
+  soak_sampler.py) echo eb2b6cf94b77535e1206af13c509f78c8149b2fd2f5f69c9293d061212f40bea;;
+  soak_identity.py) echo be906174a99a0234242bc30f50c9a659d0ebe82b5c882810acdcd20e451305de;;
+  soak_declare.py) echo ba7a8b59c584d08a1d89412a1edc0cec4159bf00342ecae6fb1f060786ac4a1b;;
+  soak_check.py) echo 96f36d14a6c28bf842bcdae245760ba34862d9ec5f59fea018f29041154de363;;
   restart_staggered.sh) echo f87beb6a75f592e0950ed954e394efe1b45d378de06b948ed3c73860722db6b0;;
   esac; }
 cronline() { case $1 in
@@ -53,14 +54,9 @@ if [ "${1:-}" = --prep ]; then
   awk '{print $1}' $P/failed_before.txt | grep -E '^(rv4-(seg|g10)-.*\.scope|run-r[0-9a-f]+\.scope)$' > $P/reset.txt
   while read -r u; do systemctl reset-failed "$u" || echo "reset-failed $u failed" >> $P/errors.txt; done < $P/reset.txt
   systemctl list-units --failed --no-legend --plain > $P/failed_after.txt
-  if [ -e $H/health/service_baseline.json ]; then
-    mv $H/health/service_baseline.json $H/health/service_baseline.before_soak_$(ts).json || exit 1
-  fi
-  sudo -n -u ubuntu /usr/bin/python3 -I $H/service_check.py --baseline > $P/baseline.txt 2>&1 \
-    || { echo "STOP: the new service_check baseline failed (see $P)" >&2; exit 1; }
   sudo -n -u ubuntu /usr/bin/python3 -I $H/service_check.py > $P/service_check.txt 2>&1; echo "exit $?" >> $P/service_check.txt
   date -u +%FT%TZ > $P/done
-  echo "prep done: $(wc -l < $P/reset.txt) failed pipeline scopes reset, $(wc -l < $P/failed_after.txt) failed units left; baseline renewed; see $P"
+  echo "prep done: $(wc -l < $P/reset.txt) failed pipeline scopes reset, $(wc -l < $P/failed_after.txt) failed units left; see $P"
   exit 0
 fi
 

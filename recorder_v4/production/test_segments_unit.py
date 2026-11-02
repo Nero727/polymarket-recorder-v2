@@ -220,6 +220,41 @@ def test_the_memory_budget_and_pressure_come_from_the_system_files(tmp_path):
     assert "reserve" in m.pressure()
 
 
+def test_a_scope_removed_while_being_read_is_vanished_but_an_unreadable_live_one_fails_closed(tmp_path, monkeypatch):
+    """11-01 22:27: a union scope ending while need() read it raised OSError and latched G10_OFF."""
+    import errno
+    import shutil
+    (tmp_path / "meminfo").write_text("MemAvailable: 1024000 kB\n")
+    cg = tmp_path / "cg"
+
+    def make(d):
+        (cg / d).mkdir(parents=True, exist_ok=True)
+        (cg / d / "memory.max").write_text(f"{300 * 2 ** 20}\n")
+        (cg / d / "memory.current").write_text(f"{10 * 2 ** 20}\n")
+    make("recorder_v4.service")
+    make("rv4-union-1.scope")
+    real, mode = Path.read_text, {"bad": "rv4-union-1.scope", "remove": True}
+
+    def flaky(self, *a, **k):
+        if self.parent.name == mode["bad"]:
+            if mode["remove"]:
+                shutil.rmtree(self.parent)
+            raise OSError(errno.ENODEV, "No such device")
+        return real(self, *a, **k)
+    monkeypatch.setattr(Path, "read_text", flaky)
+    monkeypatch.setattr(U.time, "sleep", lambda s: None)
+    m = U.Memory(tmp_path / "meminfo", cg)
+    n = m.need(0)                                                                   # removed while read: vanished
+    assert n["running_scopes_headroom_mib"] == 0 and n["running_scopes"] == []
+    make("rv4-union-1.scope")
+    mode["remove"] = False                                                          # still there, unreadable
+    with pytest.raises(U.TelemetryError, match="errno 19"):
+        m.need(0)
+    mode.update(bad="recorder_v4.service", remove=True)                             # required: never vanished
+    with pytest.raises(U.TelemetryError):
+        m.need(0)
+
+
 def test_pressure_before_launch_starts_nothing(tmp_path):
     st, r = run(tmp_path, mem=Mem(pressure="MemAvailable 250 MiB below the 300 MiB reserve"))
     assert st == "deferred" and r is None and (tmp_path / "out" / "G10_OFF").exists()
