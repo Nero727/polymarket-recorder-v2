@@ -305,7 +305,8 @@ files and sha256.  A failure is never later turned into a pass.
 - **Day records:** every criterion lists every file it read, with the sha256 of the bytes it consumed (182r1-R2):
   coverage, manifests, session_boot logs, gates, operation and watch records, seals, index ledgers and entries,
   labels, chain and union results, decisions, journals, samples, snapshots.  An absent file, or an expected input that
-  no glob found, is listed with sha256 null; a file that changed between two reads lists both.  The day file names
+  no glob found, is listed with sha256 null, and a file that exists but cannot be read as "unreadable: <error>"; a
+  file that changed between two reads lists both.  The day file names
   the declaration's sha256.  A failure stays failed: a later run records its own status beside it and the history of
   earlier ones, with their evidence; a criterion that once failed as recorder_or_data stays recorder_or_data.
 - **S5:**
@@ -747,3 +748,16 @@ the start condition g10_on (no G10_OFF).
   Also adopted, from the non-blocking notes: a criterion that once failed as recorder_or_data stays recorder_or_data
   (tested).  Not changed: the daily snapshots are not a lossless journal (two rotations between successful copies
   lose records; the rotation is at 5 MB, and the log grows about 56 KB a day).
+
+**#182r2 (commit a27bf08): REVISE** (Astra, header-verified; static).  R2 and R3 addressed; R1 incomplete:
+- 182r2-R1: rollback_worker.sh was a quality tool, but it puts back restore_test.sh and replaces the whole ubuntu
+  crontab: restore and retention control.  Now retention.  I then checked every quality-list member on the box for
+  what it deletes or acts on: crontab, rclone delete, purge, move or sync, rm, unlink, rmtree, systemctl, restore.
+  One more was misclassed: convert_labels.py (#178) unlinks local label files and deletes their Drive copies
+  (`rclone deletefile --drive-use-trash=false`), so it is retention too.  The others delete only their own temporary
+  or scratch files, upload by `rclone copy`, and reset their own failed scopes.  Tests: every one of the 90 real
+  members is asserted to have its reviewed class (explicit quality and retention sets, the rest recorder or
+  control); rollback_worker.sh and convert_labels.py, changed alone with a typed disposition, fail as
+  recorder_or_data.
+- Framing correction, adopted: "None = absent" was narrower than the code, which recorded null for any OSError.
+  Now FileNotFoundError is null, and any other error is "unreadable: <error>" (tested).

@@ -516,12 +516,39 @@ CONTROL = ["config:systemctl cat rv4prod-watch.service", "config:systemctl cat r
            "code:rv4prod/aux_mem_watch.py", "config:cron.d/rv4-aux-mem-watch", "code:rv4prod/rv4prod_watch.py",
            "code:rv4prod/stop_evidence.py", "config:cron.d/rv4-stop-evidence", "code:rv4prod/restart_staggered.sh"]
 RETENTION = ["config:crontab ubuntu", "config:cron.d/rv4-legacy-prune", "code:gdrive/sync_rv4raw.sh",
-             "code:rv4_quality/prune_rpc.sh", "code:rv4_quality/pmb_ref_hourly.sh", "code:rv4prod/pmb_ref.py"]
+             "code:rv4_quality/prune_rpc.sh", "code:rv4_quality/pmb_ref_hourly.sh", "code:rv4prod/pmb_ref.py",
+             "code:rv4_quality/rollback_worker.sh", "code:rv4_quality/convert_labels.py"]
+# The reviewed class of every real member (#182r2 R1: coverage alone is not correctness).  Only these may continue
+# after a reviewed change; each was checked for what it deletes or acts on.
+EXPECTED_QUALITY = {
+    *("code:rv4_quality/" + n for n in (
+        "bin_continuity.py bin_delay_probe.py bin_windows.py bin_windows_hourly.sh chunk_mindex.py "
+        "chunk_mindex_hourly.sh continuity_hourly.sh coverage.py coverage_hourly.sh cpu_sampler.py eligibility.py "
+        "eligibility_run.sh g10_bound.py health_upload.py ntp_check.py ntp_hourly.sh pm_chain_check.py "
+        "pm_chain_coverage.py pm_chain_hourly.sh pm_completeness.py pmb_identity_probe.py pmb_ref_poc.py "
+        "rv4_research.py rv4_summary.py segments.py segments_hourly.sh segments_unit.py service_check.py "
+        "session_boot.py timing.py timing_hourly.sh union_windows.py union_windows_hourly.sh "
+        "worker_report.py").split()),
+    *("code:rv4prod/" + n for n in ("health_chrony.sh memdiag.py session_boot.py soak_sampler.py soak_identity.py "
+                                    "soak_declare.py soak_check.py").split()),
+    *("config:cron.d/" + n for n in "rv4-health-chrony rv4-session-boot rv4-soak-sampler rv4-soak-identity "
+                                    "rv4-soak-check".split())}
+EXPECTED_RETENTION = {
+    *("code:gdrive/" + n for n in ("prune_csv.sh rotate_and_upload.sh sync_intraday.sh sync_recorder.sh "
+                                   "sync_rv4raw.sh sync_task7.sh").split()),
+    *("code:rv4_quality/" + n for n in ("chain_recovered.py convert_labels.py gate_day20261015.sh pmb_ref_hourly.sh "
+                                        "pmb_stage3.sh prune_rpc.py prune_rpc.sh restore_monthly.sh restore_test.sh "
+                                        "rollback_worker.sh").split()),
+    *("code:rv4prod/" + n for n in "legacy_prune.py pmb_ref.py pmb_stage3.py restore_test.py rv4_seal.py".split()),
+    "config:cron.d/rv4-legacy-prune", "config:crontab ubuntu"}
 
 
-def test_r1b_every_real_member_has_an_explicit_class():
+def test_r1b_every_real_member_has_its_reviewed_class():
     assert len(set(MEMBERS)) == len(MEMBERS) == 5 + 77 + 8              # rv4 examples, the other 77, the soak's 8
-    assert [m for m in MEMBERS if C.classify_member(m) == "unclassified"] == []
+    got = {m: C.classify_member(m) for m in MEMBERS}
+    assert {m for m, c in got.items() if c == "quality_tool"} == EXPECTED_QUALITY
+    assert {m for m, c in got.items() if c == "retention"} == EXPECTED_RETENTION
+    assert {c for m, c in got.items() if m not in EXPECTED_QUALITY | EXPECTED_RETENTION} == {"recorder_unit_capture"}
     assert {C.classify_member(m) for m in CONTROL} == {"recorder_unit_capture"}
     assert {C.classify_member(m) for m in RETENTION} == {"retention"}
     assert C.classify_member("code:rv4_quality/coverage.py") == "quality_tool"
@@ -530,6 +557,8 @@ def test_r1b_every_real_member_has_an_explicit_class():
 
 
 @pytest.mark.parametrize("member", CONTROL + ["config:cron.d/rv4-legacy-prune", "config:crontab ubuntu",
+                                              "code:rv4_quality/rollback_worker.sh",
+                                              "code:rv4_quality/convert_labels.py",
                                               "code:rv4_quality/new_tool.py"])
 def test_r1b_a_control_retention_or_unknown_change_fails_even_with_a_typed_disposition(P, member):
     items0 = {member: "a", "code:rv4_quality/coverage.py": "a"}
@@ -548,6 +577,16 @@ def read_ids(fn) -> dict:
     with C.reads() as r:
         out = fn()
     return out, {e["path"]: e["sha256"] for e in r.evidence()}
+
+
+def test_r2_absent_and_unreadable_are_told_apart(tmp_path, monkeypatch):
+    there, gone = tmp_path / "there.json", tmp_path / "gone.json"
+    there.write_text("{}")
+    real = Path.read_bytes
+    monkeypatch.setattr(Path, "read_bytes", lambda self: (_ for _ in ()).throw(PermissionError(13, "denied"))
+                        if self == there else real(self))
+    _, e = read_ids(lambda: (C.jload(there), C.jload(gone)))
+    assert e == {str(there): "unreadable: PermissionError", str(gone): None}
 
 
 def test_r2_a_manifest_only_or_operation_only_change_changes_the_evidence(P):

@@ -46,9 +46,9 @@ criterion's history.  It reads evidence only, never acts.  Criteria (the declara
             needed); a change of listed quality tools only passes with a typed disposition
             {"disposition": "quality_tool_reviewed", "review": "<QMS id>"} in OUT/deviations.json.
   health    service_check warnings of D (the live file and saved copies) equal to an allow-list entry.
-Evidence (#182r1 R2): every file a criterion reads, with the sha256 of the bytes it consumed (None: absent; a list:
-changed between two reads), and an expected input no glob found as an absent pattern; a failure's evidence is kept
-in its history.  A criterion that once failed as recorder_or_data stays recorder_or_data.
+Evidence (#182r1 R2): every file a criterion reads, with the sha256 of the bytes it consumed (None: absent;
+"unreadable: <error>"; a list: changed between two reads), and an expected input no glob found as an absent pattern;
+a failure's evidence is kept in its history.  A criterion that once failed as recorder_or_data stays recorder_or_data.
 Usage (root): soak_check.py --declaration FILE (--day YYYYMMDD | --all) | --latest (the newest declaration, all days)
 Exit 0 = written, 1 = error.
 """
@@ -77,7 +77,10 @@ MIN_OVERLAP_S = 60
 # fatal like a recorder change.  Recorder, unit, capture and CONTROL: the recorders' code, venv and units, the clock
 # configuration, and everything that stops, starts or restarts them (the disk guard and its timer, aux_mem_watch and
 # its cron, stop_evidence and its cron, E3's restart script).  Retention: uploads, compaction and its reference pairs,
-# seals, pruning, deletion gates, restores, and the ubuntu crontab (it schedules sync, prune and stage 3).
+# seals, pruning, deletion gates, restores, the ubuntu crontab (it schedules sync, prune and stage 3), and the tools
+# that restore or replace those (rollback_worker.sh puts back restore_test.sh and the whole crontab, #182r2 R1) or
+# delete label copies (convert_labels.py, local and on Drive).  The quality list was checked by what each member
+# deletes or acts on: its own temporary and output files only, uploads by copy, its own scopes' reset-failed.
 RECORDER_ITEMS = re.compile(
     r"^(code:rv4/.+|code:rv4_7b/.+|code:venv pip freeze"
     r"|config:systemctl cat (recorder_v4|recorder_v4_aux|rv4-wslag|rv4prod-watch)\.service"
@@ -88,15 +91,15 @@ RECORDER_ITEMS = re.compile(
 RETENTION_ITEMS = re.compile(
     r"^(code:gdrive/[^/]+\.sh|code:rv4prod/(legacy_prune|pmb_stage3|rv4_seal|pmb_ref|restore_test)\.py"
     r"|code:rv4_quality/(prune_rpc\.py|prune_rpc\.sh|pmb_stage3\.sh|chain_recovered\.py|pmb_ref_hourly\.sh"
-    r"|restore_test\.sh|restore_monthly\.sh|gate_day\d{8}\.sh)"
+    r"|restore_test\.sh|restore_monthly\.sh|gate_day\d{8}\.sh|rollback_worker\.sh|convert_labels\.py)"
     r"|config:cron\.d/rv4-legacy-prune|config:crontab ubuntu)$")
 QUALITY_ITEMS = re.compile(
-    r"^(code:rv4_quality/(bin_continuity|bin_delay_probe|bin_windows|chunk_mindex|convert_labels|coverage|cpu_sampler"
+    r"^(code:rv4_quality/(bin_continuity|bin_delay_probe|bin_windows|chunk_mindex|coverage|cpu_sampler"
     r"|eligibility|g10_bound|health_upload|ntp_check|pm_chain_check|pm_chain_coverage|pm_completeness"
     r"|pmb_identity_probe|pmb_ref_poc|rv4_research|rv4_summary|segments|segments_unit|service_check|session_boot"
     r"|timing|union_windows|worker_report)\.py"
     r"|code:rv4_quality/(bin_windows_hourly|chunk_mindex_hourly|continuity_hourly|coverage_hourly|eligibility_run"
-    r"|ntp_hourly|pm_chain_hourly|segments_hourly|timing_hourly|union_windows_hourly|rollback_worker)\.sh"
+    r"|ntp_hourly|pm_chain_hourly|segments_hourly|timing_hourly|union_windows_hourly)\.sh"
     r"|code:rv4prod/(session_boot|memdiag|soak_sampler|soak_identity|soak_declare|soak_check)\.py"
     r"|code:rv4prod/health_chrony\.sh"
     r"|config:cron\.d/(rv4-session-boot|rv4-health-chrony|rv4-soak-sampler|rv4-soak-identity|rv4-soak-check))$")
@@ -123,15 +126,16 @@ class Paths:
 
 
 # ---------------------------------------------------------------- helpers
-# Every file a criterion reads is recorded with the sha256 of the bytes it consumed, or None when it was absent
-# (#182r1 R2): check_day runs each criterion inside reads() and stores the record as its evidence.  An expected input
-# found by no glob is recorded as an absent pattern (absent()).
+# Every file a criterion reads is recorded with the sha256 of the bytes it consumed, None when it was absent, or
+# "unreadable: <error>" when it exists but could not be read (#182r1 R2, #182r2 note): check_day runs each criterion
+# inside reads() and stores the record as its evidence.  An expected input found by no glob is recorded as an absent
+# pattern (absent()).
 _READS: Optional[dict] = None
 
 
-def _consumed(p, data: Optional[bytes]) -> None:
+def _consumed(p, data, error: Optional[str] = None) -> None:
     if _READS is not None:
-        h = None if data is None else hashlib.sha256(data).hexdigest()
+        h = error if error else None if data is None else hashlib.sha256(data).hexdigest()
         seen = _READS.setdefault(str(p), [])
         if h not in seen:
             seen.append(h)                      # a file read twice in different states keeps both identities
@@ -150,8 +154,8 @@ def globbed(d: Path, pattern: str) -> list:
 
 
 class reads:
-    """with reads() as r: ... ; r.evidence() -> [{path, sha256}] in reading order (sha256 None: absent; a list:
-    the file changed between two reads)."""
+    """with reads() as r: ... ; r.evidence() -> [{path, sha256}] in reading order (sha256 None: absent; "unreadable:
+    <error>"; a list: the file changed between two reads)."""
 
     def __enter__(self):
         global _READS
@@ -171,8 +175,11 @@ class reads:
 def read_bytes(p: Path) -> Optional[bytes]:
     try:
         data = p.read_bytes()
-    except OSError:
+    except FileNotFoundError:
         _consumed(p, None)
+        return None
+    except OSError as e:
+        _consumed(p, None, f"unreadable: {type(e).__name__}")
         return None
     _consumed(p, data)
     return data

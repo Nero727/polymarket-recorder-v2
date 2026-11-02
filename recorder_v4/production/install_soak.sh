@@ -25,7 +25,7 @@ pin() { case $1 in
   soak_sampler.py) echo eb2b6cf94b77535e1206af13c509f78c8149b2fd2f5f69c9293d061212f40bea;;
   soak_identity.py) echo be906174a99a0234242bc30f50c9a659d0ebe82b5c882810acdcd20e451305de;;
   soak_declare.py) echo 81ebf8960f4c3c946262f41fd4860025a3582002572e8e38427d9ec0d4a3aff8;;
-  soak_check.py) echo 6a52f477bc94bf6d1e82cbae217f33215f6e81bc8f7e17437180ab35a356bbec;;
+  soak_check.py) echo 8cffeb0b78adb2837ba051f88123e8a2376dcd8c826558954288e754e468571a;;
   restart_staggered.sh) echo f87beb6a75f592e0950ed954e394efe1b45d378de06b948ed3c73860722db6b0;;
   esac; }
 cronline() { case $1 in
