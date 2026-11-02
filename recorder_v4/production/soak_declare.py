@@ -28,7 +28,6 @@ Exit 0 = declared (or, with --dry-run, every condition passed), 2 = a condition 
 from __future__ import annotations
 
 import argparse
-import calendar
 import json
 import os
 import subprocess
@@ -55,10 +54,11 @@ KNOWN_ATTENTION = [{"manifest": "second/seals/20261024.json", "reason": "an expe
 PINS_179 = {"union_windows.py": "a2407f205de2392dce4787abc662790a552a245b4db0c111bc3556f43fa81d86",
             "rv4_research.py": "8165316387a2837b2f857e89bf53f8e5f38f086a6e1d02cf6f957c82b0b9388d",
             "rv4_summary.py": "be31dd8914d685fd0f0344e076585f732de403886c72d811ccd97df00bc7fc06",
-            "segments_unit.py": "cff88e65c034326ecf9566d0ae44880b37e9b15c009ab8b116c8dbe39668df28"}   # + the G10 race fix
+            "segments_unit.py": "cff88e65c034326ecf9566d0ae44880b37e9b15c009ab8b116c8dbe39668df28"}  # + G10 fix
 G10_OFF = Q / "segments" / "G10_OFF"
 USES = {"book_m": ["UP", "DN"], "trades_tape_main": ["UP", "DN"], "trades_tape_union": ["UP", "DN"],
         "binance_trades": [None]}
+ACQ_MAX_GAP_S = {"BOOK": 30, "clob": 120, "clob_markets": 120, "gamma": 120, "ledger": 960}
 CRITERIA = {
     "feeds": {"dev": {"pm": "PM:<market of each registered window>", "spot": ["BIN", "BIN_TRADE", "CB"],
                       "ref": ["POLYBOLT"], "book": ["BOOK"], "meta": ["clob", "clob_markets", "gamma"],
@@ -66,17 +66,24 @@ CRITERIA = {
               "second": {"pmb": "PMB:<market of each registered window>", "spot": ["BIN_TRADE"],
                          "ctrl": "the session's sink span"}},
     "websocket_feeds_available_state": "connected (coverage timeline)",
-    "acquisition_max_gap_s": {"BOOK": 30, "clob": 120, "clob_markets": 120, "gamma": 120, "ledger": 960},
+    "acquisition_max_gap_s": ACQ_MAX_GAP_S,
     "acquisition_gap_basis": "40 coverage hours 2026-10-30..11-01: max gaps BOOK 15.1 s, clob/clob_markets/gamma "
                              "<= 69.8 s, ledger 843.3 s",
-    "restart_waiver": {"initial_epoch_within_s": 120,
-                       "bound_to": "an evidenced planned restart (an operation record: mode restart, started with "
-                                   "exit 0, a new session; or aux_mem_watch's planned and resolved records) whose old "
-                                   "session passed G; the span starts at the OLD session's own last connected moment "
-                                   "(an acquisition feed: last attempt) between the stop command and the old "
-                                   "lifecycle's end, and ends at the NEW session's own first connected moment within "
-                                   "120 s of the new lifecycle's start (an acquisition feed: first attempt within its "
-                                   "maximum gap)"},
+    "restart_waiver": {
+        "initial_epoch_within_s": 120,
+        "acquisition_bounds_s": {f: {"old_attempt_before_stop_command": g, "new_attempt_after_new_start": max(120, g)}
+                                 for f, g in ACQ_MAX_GAP_S.items()},
+        "bound_to": "an evidenced planned restart (an operation record: mode restart, stop_issued and started with "
+                    "exit 0, a new session and its start reference; or aux_mem_watch's planned record with exit 0 and "
+                    "its resolved record naming the same old session and the new one), exactly one per old session, "
+                    "whose old session passed G.  A websocket or market span starts between the stop command and the "
+                    "old session's stop, exactly where an OLD-session connected span ends, and ends between the new "
+                    "lifecycle's start and initial_epoch_within_s after it, exactly where a NEW-session connected span "
+                    "starts.  An acquisition gap runs from an OLD-session attempt no earlier than "
+                    "acquisition_bounds_s.old_attempt_before_stop_command before the stop command (and no later than "
+                    "the old session's stop) to a NEW-session attempt between the new lifecycle's start and "
+                    "acquisition_bounds_s.new_attempt_after_new_start after it (the larger of 120 s and the feed's "
+                    "maximum gap)"},
     "exposure_tolerance_s": 30,
     "capture_classes": {
         "reconnect": "a maximal uncovered span of a websocket feed wholly `disconnected` in the timelines, <= 30 s, "

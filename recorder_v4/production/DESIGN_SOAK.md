@@ -203,11 +203,16 @@ E0, with both recorders on rev 7 (resize_outage.sh):
     - /etc/recorder_v4.env (its sha256 only, never its content).
   - Excluded, as generated data and logs: the data directories (segments, labels, union, coverage, health, mindex,
     pm_chain, ntp, bin_windows, timing_*), *.log files, the state directories /var/lib/rv4_*, and /srv.
-  Any change of the identity during the interval is a deviation.  The inventory delta decides its class (182-R6):
-  - only quality-tool members changed, and soak/deviations.json gives that identity the typed disposition
+  Any change of the identity during the interval is a deviation.  The inventory delta decides its class (182-R6),
+  each member by an explicit list (182r1-R1): recorder, unit and capture (the recorders' code, venv, units and clock
+  configuration) and CONTROL (whatever stops, starts or restarts a recorder: rv4prod-watch's disk guard and its
+  timer, aux_mem_watch and its cron, stop_evidence and its cron, E3's restart script); retention (uploads,
+  compaction and its reference pairs, seals, pruning, deletion gates, restores, the ubuntu crontab); quality tools
+  (the analysis and evidence tools by name).  A member in no list is unclassified.
+  - only listed quality-tool members changed, and soak/deviations.json gives that identity the typed disposition
     {"disposition": "quality_tool_reviewed", "review": "<the review>"}: the soak continues, and the deviation is
     listed;
-  - any recorder, unit, capture-configuration or retention member changed (whatever the disposition), or a
+  - any recorder, unit, capture, control, retention or unclassified member changed (whatever the disposition), or a
     quality-tool change without that disposition: the soak fails, and is declared again.
   The identity is polled hourly and snapshotted on every change and once per UTC day; a change reverted within the
   hour is not seen.
@@ -254,8 +259,11 @@ files and sha256.  A failure is never later turned into a pass.
       record (restart_rc 0, active_t) together with its `resolved` record naming the same old session and the new
       one.  A websocket span starts between the stop command and the old session's stop, exactly where an old-session
       connected span ends, and ends within 120 s after the new lifecycle's start, exactly where a new-session
-      connected span starts.  An acquisition gap runs from an old-session attempt within the maximum gap before the
-      stop to a new-session attempt within max(120 s, the maximum gap) after the new start;
+      connected span starts.  An acquisition gap runs from an old-session attempt at most the feed's maximum gap
+      before the stop COMMAND (and no later than the old session's stop) to a new-session attempt at most max(120 s,
+      the maximum gap) after the new lifecycle's start.  The declaration pins these per feed as
+      restart_waiver.acquisition_bounds_s (BOOK 30/120, clob, clob_markets and gamma 120/120, ledger 960/960 s), and
+      the checker reads them from it (182r1-R3);
     - reconnect: wholly `disconnected`, at most 30 s, resumed;
     - terminal_unknown_exposure, market feeds only: `unknown` among its states, no `no_evidence`, at most 30 s,
       ending at its verified window's end W+900, in an intact hour.  A wholly disconnected span that does not resume
@@ -294,8 +302,12 @@ files and sha256.  A failure is never later turned into a pass.
   change with its typed disposition (E1, 182-R6); a day without a snapshot fails.
 - **Health:** service_check warnings only from the declaration's allow list, matched exactly, over the live file
   and the saved copies.
-- **Day records:** every criterion lists its evidence files with sha256, and the day file names the declaration's
-  sha256.  A failure stays failed: a later run records its own status beside it and the history of earlier ones.
+- **Day records:** every criterion lists every file it read, with the sha256 of the bytes it consumed (182r1-R2):
+  coverage, manifests, session_boot logs, gates, operation and watch records, seals, index ledgers and entries,
+  labels, chain and union results, decisions, journals, samples, snapshots.  An absent file, or an expected input that
+  no glob found, is listed with sha256 null; a file that changed between two reads lists both.  The day file names
+  the declaration's sha256.  A failure stays failed: a later run records its own status beside it and the history of
+  earlier ones, with their evidence; a criterion that once failed as recorder_or_data stays recorder_or_data.
 - **S5:**
   - A recorder or data fault fails the soak, which restarts after the fix and is declared again.  The faults are a
     lost or uncovered span outside a measured planned gap, a stop failing G, a crash, or an unplanned restart.
@@ -570,6 +582,10 @@ Conditions:
   04:45-07:00 UTC, REST acquisition gaps of 45-60 min, cause not established), and so does the 0.14 s mixed
   mid-window gap.
 - 30 s is an exposure tolerance, not a safety theorem.
+**Correction (#182r1 Q1, Astra):** the "0.14 s mixed mid-window gap" above was a checker artifact, not mixed.  The old
+aux session's own timeline has it wholly `disconnected` and resumed; the `unknown` came from a session that started
+7 minutes later (see the #182 revision below).  It is a reconnect under P1: "a checker-error correction under the same
+criterion, not retroactive relaxation of an actual failure."  The 11-01 incident remains a fault.
 
 **Build of E1-E3 for the code review #182** (E0 done: verified 2026-11-01T22:13:51Z; L in production since 21:02,
 which gated the 11-02 06:07 aux_mem_watch restart with every item passing):
@@ -699,3 +715,35 @@ records (pinned sha256 9ad5a795; never deleted), but only that latch; a latch wi
 reported.  --rollback restores the file and that latch, unless a new latch was written meanwhile.  Harness
 test_install_g10race.sh: 15 checks, run twice on the box, all pass.  soak_declare.py pins the new file and adds
 the start condition g10_on (no G10_OFF).
+
+**#182r1 (commit db20c37)** (Astra, header-verified; a static review):
+- (b) install_g10race.sh: APPROVE, the move of the pinned latch included.  INSTALLED 2026-11-02T13:42Z (exit 0;
+  segments_unit.py cff88e65; the 11-01 latch kept as /home/ubuntu/rv4prod_records/install_g10race/G10_OFF.before;
+  rollback `bash /home/ubuntu/rv4_g10race_incoming/install_g10race.sh --rollback`).  Its non-blocking notes,
+  recorded:
+  - the ending-scope cause is plausible, not established: the errno and the directory state were not captured;
+  - the older FileNotFoundError branch still counts a non-required scope as vanished without checking the directory;
+  - the loop checks at about 0, 0.2 and 0.4 s, so a disappearance in the last 0.2 s is conservatively rejected.
+- Q1: yes, a reconnect; the correction is appended to the #182d record above.
+- (a) the soak machinery: REVISE.  Three required changes, answered in revision 2 (#182r2):
+  - 182r1-R1: classification by explicit lists (E1).  The watch units, aux_mem_watch and its cron, rv4prod_watch,
+    stop_evidence and its cron, and restart_staggered.sh are control (fatal); pmb_ref.py, pmb_ref_hourly.sh and
+    gate_day*.sh are retention; any member in no list is unclassified (fatal).  The schedule audit on the box: root
+    has no crontab, every /etc/cron.d/rv4-* file is a member, the ubuntu crontab is one member (retention), and the
+    only rv4 timer, rv4prod-watch.timer, is a member.  Tests: all 90 members of the 11-02 inventory (the 77 outside
+    rv4/ and rv4_7b/, 5 of those 36, the soak's own 8) have a class; each control member, the legacy-prune cron, the
+    ubuntu crontab and an unknown member, changed alone with a typed disposition, fail as recorder_or_data; a
+    coverage.py change passes.
+  - 182r1-R2: the read helpers record every file a criterion reads, with the sha256 of the bytes consumed, and an
+    empty glob as an absent pattern; check_day stores that record as the criterion's evidence (Day records, E2).  The
+    sync log, G10_OFF and the daily `done` are read through them too.  Tests: a manifest-only change and an
+    operation-only change each change the outcome and the recorded hash; index records its ledger and entry; the
+    union check its manifest and the absent union pattern; history keeps the evidence.  On real data (read-only):
+    capture of 11-01 reads 103 inputs (52 coverage files, 16 session_boot logs, the manifests, the operation record),
+    index 253, in under a second each.
+  - 182r1-R3: CRITERIA.restart_waiver.acquisition_bounds_s pins each feed's bounds and the checker reads them (E2).
+    Tests: BOOK at exactly 30 s before the stop command and 120 s after the new start passes; 31 s or 121 s fails;
+    a first new attempt owned by another session fails; the declaration states the same bounds.
+  Also adopted, from the non-blocking notes: a criterion that once failed as recorder_or_data stays recorder_or_data
+  (tested).  Not changed: the daily snapshots are not a lossless journal (two rotations between successful copies
+  lose records; the rotation is at 5 MB, and the log grows about 56 KB a day).

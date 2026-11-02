@@ -12,15 +12,17 @@ criterion's history.  It reads evidence only, never acts.  Criteria (the declara
             one registry hit; no absent window.  Feed availability over maximal uncovered spans (#182d): websocket
             feeds (BIN, BIN_TRADE, CB, POLYBOLT) across the declared hours plus one hour each side; each registered
             window's PM:/PMB:<slug> feed over [W, W+900); the acquisition feeds (BOOK, clob, clob_markets, gamma,
-            ledger) by the gaps between consecutive attempts across hour files.  Classes: planned_restart (#182 R2: a
-            restart evidenced by an operation record (mode restart, started with exit 0, a new session) or by
-            aux_mem_watch's planned + resolved records; its old session passed G; the span's start is the OLD
-            session's own last connected moment (an acquisition feed: its last attempt) between the stop command and
-            the old lifecycle's end, and its end is the NEW session's own first connected moment within 120 s of the
-            new lifecycle's start (an acquisition feed: its first attempt within its maximum gap)); reconnect (wholly
-            `disconnected`, <= the tolerance, resumed); terminal_unknown_exposure (#182 R3: `unknown` evidenced, no
-            part without evidence, ends at its verified window's end, <= the tolerance, the hour's structure
-            intact); anything else is a fault.
+            ledger) by the gaps between consecutive attempts across hour files.  Each session's non-connected states
+            count only inside its manifest lifetime.  Classes: planned_restart (#182 R2; the declaration's
+            restart_waiver: an evidenced planned restart, exactly one per old session, whose old session passed G; a
+            websocket/market span starts between the stop command and the old session's stop where an OLD-session
+            connected span ends, and ends within initial_epoch_within_s after the new lifecycle's start where a
+            NEW-session connected span starts; an acquisition gap runs from an OLD-session attempt at most
+            acquisition_bounds_s[feed].old_attempt_before_stop_command before the stop command (up to the old
+            session's stop) to a NEW-session attempt at most .new_attempt_after_new_start after the new start);
+            reconnect (wholly `disconnected`, <= the tolerance, resumed); terminal_unknown_exposure (#182 R3:
+            `unknown` evidenced, no part without evidence, ends at its verified window's end, <= the tolerance, the
+            hour's structure intact); anything else is a fault.
   stops     every stop of D gated, passing G and planned as above; no lifecycle failure record; each unit active in
             every minute sample outside ITS OWN planned restarts.
   seals     both namespaces' seal of D complete (pending until D + 1 day 01:00 UTC).
@@ -38,11 +40,15 @@ criterion's history.  It reads evidence only, never acts.  Criteria (the declara
             republication with an unchanged dependency digest (F1).
   resources the minute samples of D: hours to the aux guard at the trailing-24-h peak fall rate >= 24; MemAvailable
             >= 300 MiB; the main's non-reclaimable headroom >= 40 MiB while it is active; no sampling gap > 10 min.
-  identity  (#182 R6) every identity snapshot of D equal to the declaration's; otherwise the changed inventory
-            members are classified: any recorder, unit, capture-configuration or retention member fails the soak (a
-            new declaration is needed); a quality-tool-only change passes only with a typed disposition
+  identity  (#182 R6, #182r1 R1) every identity snapshot of D equal to the declaration's; otherwise the changed
+            inventory members are classified by explicit lists: any recorder, unit, capture, control (what stops or
+            starts a recorder) or retention member, or a member in no list, fails the soak (a new declaration is
+            needed); a change of listed quality tools only passes with a typed disposition
             {"disposition": "quality_tool_reviewed", "review": "<QMS id>"} in OUT/deviations.json.
   health    service_check warnings of D (the live file and saved copies) equal to an allow-list entry.
+Evidence (#182r1 R2): every file a criterion reads, with the sha256 of the bytes it consumed (None: absent; a list:
+changed between two reads), and an expected input no glob found as an absent pattern; a failure's evidence is kept
+in its history.  A criterion that once failed as recorder_or_data stays recorder_or_data.
 Usage (root): soak_check.py --declaration FILE (--day YYYYMMDD | --all) | --latest (the newest declaration, all days)
 Exit 0 = written, 1 = error.
 """
@@ -55,7 +61,6 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -68,11 +73,33 @@ MARKET_PREFIX = {"dev": "PM:", "second": "PMB:"}
 ACQ_FEEDS = {"dev": ("BOOK", "clob", "clob_markets", "gamma", "ledger"), "second": ()}
 UNIT_OF = {"dev": "recorder_v4", "second": "recorder_v4_aux"}
 MIN_OVERLAP_S = 60
-RECORDER_ITEMS = re.compile(r"^(code:rv4/|code:rv4_7b/|code:venv |config:systemctl cat (recorder_v4|rv4-wslag)|"
-                            r"config:/etc/recorder_v4\.env|config:/etc/needrestart|config:/etc/chrony)")
-RETENTION_ITEMS = re.compile(r"^(code:gdrive/|code:rv4prod/(legacy_prune|pmb_stage3|rv4_seal|rv4prod_watch)|"
-                             r"code:rv4_quality/(prune_rpc|pmb_stage3|legacy_prune)|config:cron\.d/rv4-legacy-prune|"
-                             r"config:crontab ubuntu)")
+# The inventory members by class (#182r1 R1), each list explicit; a member in none of them is `unclassified`, which is
+# fatal like a recorder change.  Recorder, unit, capture and CONTROL: the recorders' code, venv and units, the clock
+# configuration, and everything that stops, starts or restarts them (the disk guard and its timer, aux_mem_watch and
+# its cron, stop_evidence and its cron, E3's restart script).  Retention: uploads, compaction and its reference pairs,
+# seals, pruning, deletion gates, restores, and the ubuntu crontab (it schedules sync, prune and stage 3).
+RECORDER_ITEMS = re.compile(
+    r"^(code:rv4/.+|code:rv4_7b/.+|code:venv pip freeze"
+    r"|config:systemctl cat (recorder_v4|recorder_v4_aux|rv4-wslag|rv4prod-watch)\.service"
+    r"|config:systemctl cat rv4prod-watch\.timer|config:/etc/recorder_v4\.env"
+    r"|config:/etc/needrestart/conf\.d/rv4_recorders\.conf|config:/etc/chrony/chrony\.conf"
+    r"|code:rv4prod/(aux_mem_watch\.py|rv4prod_watch\.py|stop_evidence\.py|restart_staggered\.sh|ws_lag_sampler\.py)"
+    r"|config:cron\.d/(rv4-aux-mem-watch|rv4-stop-evidence))$")
+RETENTION_ITEMS = re.compile(
+    r"^(code:gdrive/[^/]+\.sh|code:rv4prod/(legacy_prune|pmb_stage3|rv4_seal|pmb_ref|restore_test)\.py"
+    r"|code:rv4_quality/(prune_rpc\.py|prune_rpc\.sh|pmb_stage3\.sh|chain_recovered\.py|pmb_ref_hourly\.sh"
+    r"|restore_test\.sh|restore_monthly\.sh|gate_day\d{8}\.sh)"
+    r"|config:cron\.d/rv4-legacy-prune|config:crontab ubuntu)$")
+QUALITY_ITEMS = re.compile(
+    r"^(code:rv4_quality/(bin_continuity|bin_delay_probe|bin_windows|chunk_mindex|convert_labels|coverage|cpu_sampler"
+    r"|eligibility|g10_bound|health_upload|ntp_check|pm_chain_check|pm_chain_coverage|pm_completeness"
+    r"|pmb_identity_probe|pmb_ref_poc|rv4_research|rv4_summary|segments|segments_unit|service_check|session_boot"
+    r"|timing|union_windows|worker_report)\.py"
+    r"|code:rv4_quality/(bin_windows_hourly|chunk_mindex_hourly|continuity_hourly|coverage_hourly|eligibility_run"
+    r"|ntp_hourly|pm_chain_hourly|segments_hourly|timing_hourly|union_windows_hourly|rollback_worker)\.sh"
+    r"|code:rv4prod/(session_boot|memdiag|soak_sampler|soak_identity|soak_declare|soak_check)\.py"
+    r"|code:rv4prod/health_chrony\.sh"
+    r"|config:cron\.d/(rv4-session-boot|rv4-health-chrony|rv4-soak-sampler|rv4-soak-identity|rv4-soak-check))$")
 
 
 class Paths:
@@ -96,28 +123,82 @@ class Paths:
 
 
 # ---------------------------------------------------------------- helpers
-def jload(p: Path, default=None):
+# Every file a criterion reads is recorded with the sha256 of the bytes it consumed, or None when it was absent
+# (#182r1 R2): check_day runs each criterion inside reads() and stores the record as its evidence.  An expected input
+# found by no glob is recorded as an absent pattern (absent()).
+_READS: Optional[dict] = None
+
+
+def _consumed(p, data: Optional[bytes]) -> None:
+    if _READS is not None:
+        h = None if data is None else hashlib.sha256(data).hexdigest()
+        seen = _READS.setdefault(str(p), [])
+        if h not in seen:
+            seen.append(h)                      # a file read twice in different states keeps both identities
+
+
+def absent(pattern) -> None:
+    _consumed(pattern, None)
+
+
+def globbed(d: Path, pattern: str) -> list:
+    """sorted(d.glob(pattern)); a pattern that finds nothing is recorded as absent (its absence decides too)."""
+    out = sorted(d.glob(pattern))
+    if not out:
+        absent(d / pattern)
+    return out
+
+
+class reads:
+    """with reads() as r: ... ; r.evidence() -> [{path, sha256}] in reading order (sha256 None: absent; a list:
+    the file changed between two reads)."""
+
+    def __enter__(self):
+        global _READS
+        self.prev, _READS = _READS, {}
+        self.got = _READS
+        return self
+
+    def __exit__(self, *exc):
+        global _READS
+        _READS = self.prev
+        return False
+
+    def evidence(self) -> list:
+        return [{"path": k, "sha256": v[0] if len(v) == 1 else v} for k, v in self.got.items()]
+
+
+def read_bytes(p: Path) -> Optional[bytes]:
     try:
-        if p.name.endswith(".gz"):
-            with gzip.open(p, "rt") as fh:
-                return json.load(fh)
-        return json.loads(p.read_text())
+        data = p.read_bytes()
+    except OSError:
+        _consumed(p, None)
+        return None
+    _consumed(p, data)
+    return data
+
+
+def jload(p: Path, default=None):
+    data = read_bytes(p)
+    if data is None:
+        return default
+    try:
+        return json.loads(gzip.decompress(data) if p.name.endswith(".gz") else data)
     except (OSError, ValueError, EOFError):
         return default
 
 
 def jsonl(p: Path) -> list:
+    data = read_bytes(p)
     try:
-        return [json.loads(x) for x in p.read_bytes().split(b"\n")[:-1] if x.strip()]
-    except (OSError, ValueError):
+        return [json.loads(x) for x in (data or b"").split(b"\n")[:-1] if x.strip()]
+    except ValueError:
         return []
 
 
 def ev(p: Path) -> dict:
-    try:
-        return {"path": str(p), "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
-    except OSError:
-        return {"path": str(p), "sha256": None}
+    data = read_bytes(p)
+    return {"path": str(p), "sha256": None if data is None else hashlib.sha256(data).hexdigest()}
 
 
 def hour_t(h: str) -> int:
@@ -174,7 +255,7 @@ def complement(lo: float, hi: float, covered: list) -> list:
 
 def alive_sessions(p: Paths, ns: str) -> set:
     """The sessions session_boot's newest record observes in the namespace (alive now)."""
-    files = sorted(p.sb.glob("session_boot_*.jsonl"))
+    files = globbed(p.sb, "session_boot_*.jsonl")
     rec = (jsonl(files[-1]) or [{}])[-1] if files else {}
     return {s.split("/", 1)[1] for u in (rec.get("units") or {}).values() if u.get("status") == "observed"
             for s in u.get("sessions") or [] if s.startswith(f"{ns}/")}
@@ -185,7 +266,7 @@ def session_spans(p: Paths, ns: str, now: float) -> dict:
     stopped_wall; an open one counts (ending now) only while session_boot observes it alive (a session that died
     without a final manifest is the stop evidence's fault, not an endless span)."""
     out, alive = {}, alive_sessions(p, ns)
-    for d in sorted((p.raw / ns).glob("session_*")):
+    for d in globbed(p.raw / ns, "session_*"):
         m = jload(d / "session_manifest.json") or {}
         a, s = m.get("anchor_wall"), m.get("stopped_wall")
         if not isinstance(a, (int, float)):
@@ -203,7 +284,7 @@ def restarts(p: Paths, ns: str) -> list:
     with start_rc 0, a new session; start reference = the new lifecycle's start), or aux_mem_watch's `planned` record
     (restart_rc 0) and its `resolved` record (old and new session; active_t = the new lifecycle's start)."""
     plans = {}
-    for f in sorted((p.stopev / "operations").glob("*.json")):
+    for f in globbed(p.stopev / "operations", "*.json"):
         op = jload(f, {}) or {}
         stages = [s.get("stage") for s in op.get("stages") or []]
         if op.get("namespace") == ns and op.get("mode") == "restart" and "stop_issued" in stages \
@@ -223,7 +304,7 @@ def restarts(p: Paths, ns: str) -> list:
                                                   "new_session": str(res.get("new_session")).replace("session_", "", 1),
                                                   "new_start_t": r["active_t"]})
     out = []
-    for g in sorted((p.stops / ns).glob("session_*/gate.json")):
+    for g in globbed(p.stops / ns, "session_*/gate.json"):
         gate = jload(g, {}) or {}
         sid = g.parent.name[len("session_"):]
         pl = plans.get(sid) or []
@@ -254,11 +335,13 @@ def waiver_ws(h: list, by_sess: dict, rs: list, back: float) -> Optional[str]:
     return None
 
 
-def waiver_acq(h: list, by_sess: dict, rs: list, back: float, maxgap: float) -> Optional[str]:
+def waiver_acq(h: list, by_sess: dict, rs: list, bounds: dict) -> Optional[str]:
+    """bounds: the declaration's restart_waiver.acquisition_bounds_s of the feed (#182r1 R3)."""
+    pre, post = bounds["old_attempt_before_stop_command"], bounds["new_attempt_after_new_start"]
     for r in rs:
         if r["pass"] and r["planned"] and r["stop_command_t"] and r["stopped_t"] \
-                and r["stop_command_t"] - maxgap <= h[0] <= r["stopped_t"] \
-                and r["new_start_t"] <= h[1] <= r["new_start_t"] + max(back, maxgap) \
+                and r["stop_command_t"] - pre <= h[0] <= r["stopped_t"] \
+                and r["new_start_t"] <= h[1] <= r["new_start_t"] + post \
                 and h[0] in by_sess.get(f"session_{r['session']}", ()) \
                 and h[1] in by_sess.get(f"session_{r['new_session']}", ()):
             return r["session"]
@@ -269,7 +352,7 @@ def waiver_acq(h: list, by_sess: dict, rs: list, back: float, maxgap: float) -> 
 def lifetimes(p: Paths, ns: str) -> dict:
     """{"session_<id>": (anchor_wall, stopped_wall or +inf)} from the session manifests."""
     out = {}
-    for d in sorted((p.raw / ns).glob("session_*")):
+    for d in globbed(p.raw / ns, "session_*"):
         m = jload(d / "session_manifest.json") or {}
         a, s = m.get("anchor_wall"), m.get("stopped_wall")
         if isinstance(a, (int, float)):
@@ -318,7 +401,7 @@ def hole_states(spans: list, a: float, b: float) -> set:
 
 def observed_sessions(p: Paths, ns: str, lo: float, hi: float) -> set:
     out = set()
-    for f in sorted(p.sb.glob("session_boot_*.jsonl")):
+    for f in globbed(p.sb, "session_boot_*.jsonl"):
         for rec in jsonl(f):
             if lo <= rec.get("t", 0) < hi:
                 for u in (rec.get("units") or {}).values():
@@ -330,6 +413,7 @@ def observed_sessions(p: Paths, ns: str, lo: float, hi: float) -> set:
 def check_capture(p: Paths, decl: dict, D: str, now: float) -> dict:
     crit = decl["criteria"]
     gaps, back = crit["acquisition_max_gap_s"], crit["restart_waiver"]["initial_epoch_within_s"]
+    acq_bounds = crit["restart_waiver"]["acquisition_bounds_s"]
     tol = crit["exposure_tolerance_s"]
     hours = hours_of(decl, D)
     detail, statuses, affected, exposure, evidence = {}, [], set(), {}, []
@@ -478,7 +562,7 @@ def check_capture(p: Paths, decl: dict, D: str, now: float) -> dict:
                 if y >= end and now < hi_d + 8 * 3600:
                     per_hour[hours[-1]]["pending"] = True
                     continue
-                who = waiver_acq([x, y], by_sess, rs, back, maxgap)
+                who = waiver_acq([x, y], by_sess, rs, acq_bounds[feed])
                 item = {"feed": feed, "span": [round(x, 3), round(y, 3)], "s": round(y - x, 3),
                         **({"class": "planned_restart", "restart_of": who} if who else {})}
                 if who:
@@ -508,7 +592,7 @@ def check_stops(p: Paths, decl: dict, D: str, now: float) -> dict:
                 windows[UNIT_OF[ns]].append((r["stop_command_t"], r["new_start_t"] + 120))
             else:
                 bad.append({**r, "why": "G failed" if not r["pass"] else "not a planned restart (#182 R2)"})
-        for f in sorted((p.stops / ns).glob("lifecycle_*.json")):
+        for f in globbed(p.stops / ns, "lifecycle_*.json"):
             rec = jload(f, {}) or {}
             if t0 <= rec.get("t", 0) < t1:
                 bad.append({"why": "an observed lifecycle without a session", "record": ev(f)})
@@ -569,7 +653,7 @@ def check_index(p: Paths, decl: dict, D: str, now: float) -> dict:
                     bad.append({"chunk": f"{ns}/{sid}/{name}", "why": "not indexed ok within 24 h of the seal"})
     known = decl["criteria"]["mindex_known_attention"]
     t0 = day_t(D)
-    snaps = sorted((p.samples / "mindex_status").glob("status_*.json"))
+    snaps = globbed(p.samples / "mindex_status", "status_*.json")
     before = [f for f in snaps if f.name < f"status_{D}T"]
     in_force = before[-1:] + [f for f in snaps if f.name.startswith(f"status_{D}T")]   # carried forward (#182 R4)
     if not in_force and now >= t0 + DAY:
@@ -603,11 +687,11 @@ def sync_run(lines: list, day: str) -> list:
 def check_uploads(p: Paths, D: str, now: float) -> dict:
     nxt = time.strftime("%Y-%m-%d", time.gmtime(day_t(D) + DAY))
     evidence, run_lines = [], []
-    for f in [p.sync_log] + sorted((p.samples / "daily").glob("*/sync_rv4raw.log")):
-        try:
-            rl = sync_run(f.read_text(errors="replace").splitlines(), nxt)
-        except OSError:
+    for f in [p.sync_log] + globbed(p.samples / "daily", "*/sync_rv4raw.log"):
+        data = read_bytes(f)
+        if data is None:
             continue
+        rl = sync_run(data.decode(errors="replace").splitlines(), nxt)
         if rl:
             run_lines = rl
             evidence.append(ev(f))
@@ -624,7 +708,7 @@ def check_uploads(p: Paths, D: str, now: float) -> dict:
     s3, s3st = None, "pending" if now < due + 3600 else "fail"
     t1 = day_t(D) + DAY
     seen = {}
-    for f in sorted(p.stage3.glob("remote_rebuild_*.json")) + sorted((p.samples / "daily").glob("*/stage3/*.json")):
+    for f in globbed(p.stage3, "remote_rebuild_*.json") + globbed(p.samples / "daily", "*/stage3/*.json"):
         seen.setdefault(f.name, f)
     for name, f in sorted(seen.items()):
         r = jload(f, {}) or {}
@@ -640,7 +724,7 @@ def check_uploads(p: Paths, D: str, now: float) -> dict:
 def decisions(p: Paths) -> tuple:
     """Every decision record from the live files and every saved copy, deduplicated (#182 R4), and the files."""
     files = [p.seg / "decisions.jsonl", p.seg / "decisions.1.jsonl"]
-    for d in sorted((p.samples / "daily").glob("*")):
+    for d in globbed(p.samples / "daily", "*"):
         files += [d / "decisions.jsonl", d / "decisions.1.jsonl"]
     seen, out, used = set(), [], []
     for f in files:
@@ -665,7 +749,7 @@ def check_pipeline(p: Paths, decl: dict, D: str, now: float) -> dict:
         if r.get("stage") == "result" and t is not None:
             k = (r.get("session"), r.get("hour"))
             written[k] = min(written.get(k, t), t)
-    g10_off = (p.seg / "G10_OFF").exists()
+    g10_off = read_bytes(p.seg / "G10_OFF") is not None
     spans_dev = session_spans(p, "dev", now)
     for H in hours_of(decl, D):
         lo, end = hour_t(H), hour_t(H) + 3600
@@ -696,7 +780,7 @@ def check_pipeline(p: Paths, decl: dict, D: str, now: float) -> dict:
             else:
                 stats["assessed"] += 1
         first = None
-        for lf in sorted(p.labels.glob(f"eligibility_{H}_v*.json*")):
+        for lf in globbed(p.labels, f"eligibility_{H}_v*.json*"):
             d = jload(lf) or {}
             if d.get("version") == 1:
                 first = d.get("made_at")
@@ -728,6 +812,8 @@ def check_pipeline(p: Paths, decl: dict, D: str, now: float) -> dict:
             vs = sorted(((int(m.group(1)), f) for f in (p.union / s).glob(f"union_{sid}_{H}_v*.json")
                          if (m := re.search(r"_v(\d+)\.json$", f.name))))
             prev, good = None, False
+            if not vs:
+                absent(p.union / s / f"union_{sid}_{H}_v*.json")
             for k, f in vs:
                 u = jload(f, {}) or {}
                 evidence.append(ev(f))
@@ -743,7 +829,7 @@ def check_pipeline(p: Paths, decl: dict, D: str, now: float) -> dict:
                              + ("" if vs else " (no union file)")}))
     # OOM kills, from the sampler's verified daily journal (#182 R4)
     dd = p.samples / "daily" / D
-    if not (dd / "done").exists():
+    if read_bytes(dd / "done") is None:
         sts.append("pending") if now < day_t(D) + 3 * DAY else \
             bad.append({"why": "no verified daily journal snapshot (collection failed or missing)"})
     else:
@@ -814,7 +900,9 @@ def classify_member(name: str) -> str:
         return "recorder_unit_capture"
     if RETENTION_ITEMS.match(name):
         return "retention"
-    return "quality_tool"
+    if QUALITY_ITEMS.match(name):
+        return "quality_tool"
+    return "unclassified"
 
 
 def check_identity(p: Paths, decl: dict, D: str, now: float) -> dict:
@@ -822,7 +910,7 @@ def check_identity(p: Paths, decl: dict, D: str, now: float) -> dict:
     want, items0 = decl["configuration"]["identity"], decl["configuration"]["items"]
     dispositions = jload(p.soak / "deviations.json", {}) or {}
     t1 = day_t(D) + DAY
-    files = sorted(p.identity.glob(f"identity_{D}T*.json"))
+    files = globbed(p.identity, f"identity_{D}T*.json")
     snaps = [(f, jload(f, {}) or {}) for f in files]
     dev, fatal, undisposed = [], [], []
     for f, s in snaps:
@@ -852,7 +940,7 @@ def check_identity(p: Paths, decl: dict, D: str, now: float) -> dict:
 def check_health(p: Paths, decl: dict, D: str, now: float) -> dict:
     allow = {a["warning"] for a in decl["criteria"]["service_check_allowed_warnings"]}
     t0, t1 = day_t(D), day_t(D) + DAY
-    files = [p.health / "service_check.jsonl"] + sorted((p.samples / "daily").glob("*/service_check.jsonl"))
+    files = [p.health / "service_check.jsonl"] + globbed(p.samples / "daily", "*/service_check.jsonl")
     recs = {}
     for f in files:
         for r in jsonl(f):
@@ -868,11 +956,17 @@ def check_health(p: Paths, decl: dict, D: str, now: float) -> dict:
 
 # ---------------------------------------------------------------- the day
 def check_day(p: Paths, decl: dict, D: str, now: float, decl_sha: Optional[str] = None) -> dict:
-    crit = {"capture": check_capture(p, decl, D, now), "stops": check_stops(p, decl, D, now),
-            "seals": check_seals(p, D, now), "index": check_index(p, decl, D, now),
-            "uploads": check_uploads(p, D, now), "pipeline": check_pipeline(p, decl, D, now),
-            "resources": check_resources(p, decl, D, now), "identity": check_identity(p, decl, D, now),
-            "health": check_health(p, decl, D, now)}
+    checks = {"capture": lambda: check_capture(p, decl, D, now), "stops": lambda: check_stops(p, decl, D, now),
+              "seals": lambda: check_seals(p, D, now), "index": lambda: check_index(p, decl, D, now),
+              "uploads": lambda: check_uploads(p, D, now), "pipeline": lambda: check_pipeline(p, decl, D, now),
+              "resources": lambda: check_resources(p, decl, D, now),
+              "identity": lambda: check_identity(p, decl, D, now), "health": lambda: check_health(p, decl, D, now)}
+    crit = {}
+    for k, fn in checks.items():
+        with reads() as r:
+            v = fn()
+        v["evidence"] = r.evidence()            # every input read, by the bytes consumed (#182r1 R2)
+        crit[k] = v
     out_f = p.soak / f"day_{D}.json"
     old = (jload(out_f, {}) or {}).get("criteria") or {}
     for k, v in crit.items():                                   # failures are never lost or turned into a pass
@@ -886,6 +980,8 @@ def check_day(p: Paths, decl: dict, D: str, now: float, decl_sha: Optional[str] 
             if v["status"] != "fail":
                 v["later_status"], v["status"], v["class"] = v["status"], "fail", hist[-1]["class"]
                 v["note"] = "failed earlier; a failure is never later turned into a pass"
+            if any(h.get("class") == "recorder_or_data" for h in hist):
+                v["class"] = "recorder_or_data"             # an earlier fatal failure stays fatal (#182r1 note)
     s5 = sorted(k for k, v in crit.items() if v["status"] == "fail" and v["class"] == "recorder_or_data")
     doc = {"tool": "soak_check.py", "day": D, "t0": decl["t0"], "declaration_sha256": decl_sha, "checked_at": now,
            "criteria": crit, "status": worst(*(v["status"] for v in crit.values())),
@@ -911,7 +1007,7 @@ def main(argv: Optional[list] = None, p: Optional[Paths] = None, now: Callable =
     a = ap.parse_args(argv)
     p = p or Paths()
     if a.latest:                                                # the daily cron: the newest declaration, every day
-        decls = sorted(p.soak.glob("soak_declaration_*.json"))
+        decls = globbed(p.soak, "soak_declaration_*.json")
         if not decls:
             print("soak_check: no declaration; nothing to check")
             return 0

@@ -31,7 +31,7 @@ def hname(t):
 def decl(hours=1, items=None):
     hs = [hname(T0 + 3600 * k) for k in range(hours)]
     return {"t0": T0, "expected": {"hours": {"dev": hs, "second": hs}}, "criteria": SD.CRITERIA,
-            "configuration": {"identity": "ID", "items": items or {"code:rv4_quality/x.py": "a"}}}
+            "configuration": {"identity": "ID", "items": items or {"code:rv4_quality/coverage.py": "a"}}}
 
 
 def write(p: Path, doc):
@@ -83,7 +83,8 @@ def full_dev(lo, hi, overrides=None):
 
 
 def full_second(lo, hi, overrides=None):
-    feeds = {"BIN_TRADE": ws(lo, hi), **{"PMB:btc-updown-15m-%d" % w: ws(w, w + 900) for w in range(int(lo), int(hi), 900)}}
+    feeds = {"BIN_TRADE": ws(lo, hi),
+             **{"PMB:btc-updown-15m-%d" % w: ws(w, w + 900) for w in range(int(lo), int(hi), 900)}}
     feeds.update(overrides or {})
     return hour_doc("second", lo, {f"session_{AUX}": {"status": "ok", "absent_windows": [], "feeds": feeds}},
                     [market(w) for w in range(int(lo), int(hi), 900)])
@@ -218,7 +219,8 @@ def test_r1_markets_registry_and_identity(P):
 
 
 def test_r1_a_session_intersecting_the_hour_by_its_manifest_needs_coverage(P):
-    write(P.raw / "dev" / "session_9_ab" / "session_manifest.json", {"anchor_wall": T0 - 7200, "stopped_wall": T0 + 600})
+    man9 = P.raw / "dev" / "session_9_ab" / "session_manifest.json"
+    write(man9, {"anchor_wall": T0 - 7200, "stopped_wall": T0 + 600})
     r = cap(P)
     assert any(b.get("session") == "session_9_ab" for b in bad_of(r))
     write(P.raw / "dev" / "session_9_ab" / "session_manifest.json", {"anchor_wall": T0 - 7200, "stopped_wall": T0 + 30})
@@ -295,7 +297,8 @@ def test_r2_inactivity_is_exempt_only_for_the_restarted_unit(P):
 # ---------------------------------------------------------------- R4: durable evidence
 def test_r4_a_bad_peak_only_in_the_rotation_stays_visible(P):
     P.seg.mkdir(parents=True, exist_ok=True)
-    (P.seg / "decisions.1.jsonl").write_text(json.dumps({"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(T0 + 99)),
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(T0 + 99))
+    (P.seg / "decisions.1.jsonl").write_text(json.dumps({"utc": stamp,
                                                          "stage": "segments", "attempt": "x", "peak_mib": 400,
                                                          "cap_mib": 300}) + "\n")
     r = C.check_pipeline(P, decl(), D, LATE)
@@ -348,7 +351,8 @@ def test_r4_uploads_replay_from_the_saved_log(P):
 
 # ---------------------------------------------------------------- R5: union completeness
 def test_r5_every_hour_of_a_closed_session_needs_its_union_result(P):
-    write(P.raw / "dev" / f"session_{SID}" / "session_manifest.json", {"anchor_wall": T0 - 3600, "stopped_wall": T0 + 1800})
+    write(P.raw / "dev" / f"session_{SID}" / "session_manifest.json",
+          {"anchor_wall": T0 - 3600, "stopped_wall": T0 + 1800})
     r = C.check_pipeline(P, decl(), D, T0 + 1800 + 3600)
     assert r["status"] != "pass"
     r = C.check_pipeline(P, decl(), D, T0 + 1800 + 86400 + 60)
@@ -358,10 +362,10 @@ def test_r5_every_hour_of_a_closed_session_needs_its_union_result(P):
 
 # ---------------------------------------------------------------- R6: identity
 def test_r6_only_a_typed_disposition_of_a_quality_tool_change_may_continue(P):
-    items0 = {"code:rv4_quality/x.py": "a", "code:rv4/recorder_v4_proposed.py": "r"}
+    items0 = {"code:rv4_quality/coverage.py": "a", "code:rv4/recorder_v4_proposed.py": "r"}
     d = decl(items=items0)
     write(P.identity / f"identity_{D}T010000Z.json", {"t": T0 + 3600, "identity": "Q",
-                                                      "items": {**items0, "code:rv4_quality/x.py": "b"}})
+                                                      "items": {**items0, "code:rv4_quality/coverage.py": "b"}})
     assert C.check_identity(P, d, D, LATE)["status"] == "fail"           # no disposition
     write(P.soak / "deviations.json", {"Q": None})
     assert C.check_identity(P, d, D, LATE)["status"] == "fail"           # a null disposition
@@ -478,3 +482,155 @@ def test_sampler_headroom(tmp_path):
     u = SS.unit_mem(tmp_path / "cg", "recorder_v4")
     assert u["nonreclaimable"] == 77_000_000 and u["headroom_mib"] == (552599552 - 77_000_000) // (1 << 20)
     assert SS.unit_mem(tmp_path / "cg", "absent") == {"present": False}
+
+
+# ---------------------------------------------------------------- #182r1 R1: every member classified, explicitly
+# The box's inventory on 2026-11-02 (113 members: 17 code:rv4/ and 19 code:rv4_7b/ files, shown by examples), plus the
+# soak installation's own members.  Q: = code:rv4_quality/, P: = code:rv4prod/, %20 = a space.
+MEMBERS_20261102 = """
+code:rv4/SHA256SUMS code:rv4/recorder_v4_proposed.py code:rv4/reference_v3/recorder_v3_proposed.py
+code:rv4_7b/rv4_aux.py code:rv4_7b/SHA256SUMS
+code:gdrive/prune_csv.sh code:gdrive/rotate_and_upload.sh code:gdrive/sync_intraday.sh code:gdrive/sync_recorder.sh
+code:gdrive/sync_rv4raw.sh code:gdrive/sync_task7.sh Q:bin_continuity.py Q:bin_delay_probe.py Q:bin_windows.py
+Q:bin_windows_hourly.sh Q:chain_recovered.py Q:chunk_mindex.py Q:chunk_mindex_hourly.sh Q:continuity_hourly.sh
+Q:convert_labels.py Q:coverage.py Q:coverage_hourly.sh Q:cpu_sampler.py Q:eligibility.py Q:eligibility_run.sh
+Q:g10_bound.py Q:gate_day20261015.sh Q:health_upload.py Q:ntp_check.py Q:ntp_hourly.sh Q:pm_chain_check.py
+Q:pm_chain_coverage.py Q:pm_chain_hourly.sh Q:pm_completeness.py Q:pmb_identity_probe.py Q:pmb_ref_hourly.sh
+Q:pmb_ref_poc.py Q:pmb_stage3.sh Q:prune_rpc.py Q:prune_rpc.sh Q:restore_monthly.sh Q:restore_test.sh
+Q:rollback_worker.sh Q:rv4_research.py Q:rv4_summary.py Q:segments.py Q:segments_hourly.sh Q:segments_unit.py
+Q:service_check.py Q:session_boot.py Q:timing.py Q:timing_hourly.sh Q:union_windows.py Q:union_windows_hourly.sh
+Q:worker_report.py P:aux_mem_watch.py P:health_chrony.sh P:legacy_prune.py P:memdiag.py P:pmb_ref.py
+P:pmb_stage3.py P:restore_test.py P:rv4_seal.py P:rv4prod_watch.py P:session_boot.py P:stop_evidence.py
+P:ws_lag_sampler.py code:venv%20pip%20freeze config:/etc/chrony/chrony.conf
+config:/etc/needrestart/conf.d/rv4_recorders.conf config:/etc/recorder_v4.env config:cron.d/rv4-aux-mem-watch
+config:cron.d/rv4-health-chrony config:cron.d/rv4-legacy-prune config:cron.d/rv4-session-boot
+config:cron.d/rv4-stop-evidence config:crontab%20ubuntu config:systemctl%20cat%20recorder_v4.service
+config:systemctl%20cat%20recorder_v4_aux.service config:systemctl%20cat%20rv4-wslag.service
+config:systemctl%20cat%20rv4prod-watch.service config:systemctl%20cat%20rv4prod-watch.timer
+P:soak_sampler.py P:soak_identity.py P:soak_declare.py P:soak_check.py P:restart_staggered.sh
+config:cron.d/rv4-soak-sampler config:cron.d/rv4-soak-identity config:cron.d/rv4-soak-check
+"""
+MEMBERS = [m.replace("%20", " ").replace("Q:", "code:rv4_quality/", 1).replace("P:", "code:rv4prod/", 1)
+           for m in MEMBERS_20261102.split()]
+CONTROL = ["config:systemctl cat rv4prod-watch.service", "config:systemctl cat rv4prod-watch.timer",
+           "code:rv4prod/aux_mem_watch.py", "config:cron.d/rv4-aux-mem-watch", "code:rv4prod/rv4prod_watch.py",
+           "code:rv4prod/stop_evidence.py", "config:cron.d/rv4-stop-evidence", "code:rv4prod/restart_staggered.sh"]
+RETENTION = ["config:crontab ubuntu", "config:cron.d/rv4-legacy-prune", "code:gdrive/sync_rv4raw.sh",
+             "code:rv4_quality/prune_rpc.sh", "code:rv4_quality/pmb_ref_hourly.sh", "code:rv4prod/pmb_ref.py"]
+
+
+def test_r1b_every_real_member_has_an_explicit_class():
+    assert len(set(MEMBERS)) == len(MEMBERS) == 5 + 77 + 8              # rv4 examples, the other 77, the soak's 8
+    assert [m for m in MEMBERS if C.classify_member(m) == "unclassified"] == []
+    assert {C.classify_member(m) for m in CONTROL} == {"recorder_unit_capture"}
+    assert {C.classify_member(m) for m in RETENTION} == {"retention"}
+    assert C.classify_member("code:rv4_quality/coverage.py") == "quality_tool"
+    assert C.classify_member("code:rv4_quality/new_tool.py") == "unclassified"
+    assert C.classify_member("config:cron.d/rv4-new") == "unclassified"
+
+
+@pytest.mark.parametrize("member", CONTROL + ["config:cron.d/rv4-legacy-prune", "config:crontab ubuntu",
+                                              "code:rv4_quality/new_tool.py"])
+def test_r1b_a_control_retention_or_unknown_change_fails_even_with_a_typed_disposition(P, member):
+    items0 = {member: "a", "code:rv4_quality/coverage.py": "a"}
+    write(P.identity / f"identity_{D}T010000Z.json",
+          {"t": T0 + 3600, "identity": "Q", "items": {**items0, member: "b"}})
+    write(P.soak / "deviations.json", {"Q": {"disposition": "quality_tool_reviewed", "review": "QMS #190"}})
+    r = C.check_identity(P, decl(items=items0), D, LATE)
+    assert r["status"] == "fail" and r["class"] == "recorder_or_data"
+    write(P.identity / f"identity_{D}T010000Z.json", {"t": T0 + 3600, "identity": "Q",
+                                                      "items": {**items0, "code:rv4_quality/coverage.py": "b"}})
+    assert C.check_identity(P, decl(items=items0), D, LATE)["status"] == "pass"     # a genuine quality tool
+
+
+# ---------------------------------------------------------------- #182r1 R2: the evidence of every deciding input
+def read_ids(fn) -> dict:
+    with C.reads() as r:
+        out = fn()
+    return out, {e["path"]: e["sha256"] for e in r.evidence()}
+
+
+def test_r2_a_manifest_only_or_operation_only_change_changes_the_evidence(P):
+    w = T0
+    old = dev_feeds(T0, T0 + 3600, {"PM:btc-updown-15m-%d" % w: ws(w, w + 900, [(w + 32.9, w + 33.1, "disconnected")])})
+    new = {"PM:btc-updown-15m-%d" % w: {"timeline": [[w, w + 437, "unknown"]], "epochs": {}}}
+    write(P.cov / f"coverage_dev_{H0}.json",
+          hour_doc("dev", T0, {f"session_{SID}": {"status": "ok", "absent_windows": [], "feeds": old},
+                               f"session_{NEW}": {"status": "ok", "absent_windows": [], "feeds": new}},
+                   [market(x) for x in range(T0, T0 + 3600, 900)]))
+    man = P.raw / "dev" / f"session_{NEW}" / "session_manifest.json"
+    write(P.raw / "dev" / f"session_{SID}" / "session_manifest.json", {"anchor_wall": T0 - 86400})
+    write(man, {"anchor_wall": w + 435})
+    r1, e1 = read_ids(lambda: cap(P))
+    write(man, {"anchor_wall": w})                                      # only the manifest changes ...
+    r2, e2 = read_ids(lambda: cap(P))
+    assert r1["status"] == "pass" and r2["status"] == "fail"           # ... and with it the attribution
+    assert e1[str(man)] and e2[str(man)] and e1[str(man)] != e2[str(man)]
+    assert any("session_boot" in k for k in e1)                         # the census input is recorded (absent here)
+    restart_world(P)
+    op = P.stopev / "operations" / "1.json"
+    r3, e3 = read_ids(lambda: cap(P))
+    write(op, {**json.loads(op.read_text()), "start_rc": 1})            # only the operation changes
+    r4, e4 = read_ids(lambda: cap(P))
+    assert r3["status"] == "pass" and r4["status"] == "fail" and e3[str(op)] != e4[str(op)]
+
+
+def test_r2_index_and_union_name_their_inputs_and_history_keeps_them(P):
+    sid = SID
+    write(P.seals / "dev" / f"{D}.json", {"status": "complete", "sealed_at": T0 + 86400 + 600,
+                                          "sessions": {sid: {"chunks": [{"stream": "pm", "hour": H0, "part": 0}]}}})
+    led = P.mindex / ".ledger" / "dev" / f"session_{sid}" / f"pm_{H0}_000.json"
+    ent = P.mindex / "dev" / f"session_{sid}" / f"pm_{H0}_000.json"
+    write(led, {"state": "written"})
+    write(ent, {"status": "ok", "indexed_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(T0 + 86400 + 900))})
+    _, e = read_ids(lambda: C.check_index(P, decl(), D, LATE))
+    assert e[str(led)] and e[str(ent)]
+    man = P.raw / "dev" / f"session_{sid}" / "session_manifest.json"
+    write(man, {"anchor_wall": T0 - 3600, "stopped_wall": T0 + 1800})
+    _, e = read_ids(lambda: C.check_pipeline(P, decl(), D, T0 + 3 * 86400))
+    assert e[str(man)] and str(P.union / f"session_{sid}" / f"union_{sid}_{H0}_v*.json") in e
+    d1 = C.check_day(P, decl(), D, T0 + 3 * 86400)
+    d2 = C.check_day(P, decl(), D, T0 + 3 * 86400 + 60)
+    h = d2["criteria"]["pipeline"]["history"][0]
+    assert d1["criteria"]["pipeline"]["status"] == "fail" and {x["path"] for x in h["evidence"]} >= {str(man)}
+
+
+def test_r2_an_earlier_fatal_failure_stays_fatal(P):
+    items0 = {"code:rv4/recorder_v4_proposed.py": "a", "code:rv4_quality/coverage.py": "a"}
+    snap = P.identity / f"identity_{D}T010000Z.json"
+    write(snap, {"t": T0 + 3600, "identity": "R", "items": {**items0, "code:rv4/recorder_v4_proposed.py": "b"}})
+    assert C.check_day(P, decl(items=items0), D, LATE)["criteria"]["identity"]["class"] == "recorder_or_data"
+    write(snap, {"t": T0 + 3600, "identity": "Q", "items": {**items0, "code:rv4_quality/coverage.py": "b"}})
+    d = C.check_day(P, decl(items=items0), D, LATE + 60)                # now a quality-tool failure (no disposition)
+    assert d["criteria"]["identity"]["class"] == "recorder_or_data" and "identity" in d["s5"]["recorder_or_data_faults"]
+
+
+# ---------------------------------------------------------------- #182r1 R3: the declared acquisition bounds
+def acq_world(P, last_old, first_new, new_owner=NEW):
+    """BOOK split by a planned restart: stop command S = T0+600, stopped S+3, new start S+4; everything else whole."""
+    S = T0 + 600
+    old = dev_feeds(T0, T0 + 3600, {"BOOK": acq(list(range(T0, S + last_old + 1, 10)) if last_old % 10 == 0 else
+                                                [*range(T0, S + last_old, 10), S + last_old])})
+    newf = {"BOOK": acq(list(range(S + first_new, T0 + 3601, 10)))}
+    write(P.cov / f"coverage_dev_{H0}.json",
+          hour_doc("dev", T0, {f"session_{SID}": {"status": "ok", "absent_windows": [], "feeds": old},
+                               f"session_{new_owner}": {"status": "ok", "absent_windows": [], "feeds": newf}},
+                   [market(w) for w in range(T0, T0 + 3600, 900)]))
+    write(P.stops / "dev" / f"session_{SID}" / "gate.json", {"pass": True, "stop_command_t": S, "stopped_t": S + 3})
+    write(P.stopev / "operations" / "1.json", {"namespace": "dev", "old_session": SID, "mode": "restart", "start_rc": 0,
+                                               "new_session": NEW, "start_reference": S + 4,
+                                               "stages": [{"stage": "stop_issued"}, {"stage": "started"}]})
+    r = cap(P)
+    return r["status"], r["detail"]["exposure_by_feed"].get("dev/BOOK", {})
+
+
+def test_r3_acquisition_waiver_at_and_just_outside_the_declared_bounds(P):
+    b = SD.CRITERIA["restart_waiver"]["acquisition_bounds_s"]
+    assert b["BOOK"] == {"old_attempt_before_stop_command": 30, "new_attempt_after_new_start": 120}
+    assert b["ledger"] == {"old_attempt_before_stop_command": 960, "new_attempt_after_new_start": 960}
+    assert "acquisition_bounds_s.old_attempt_before_stop_command" in SD.CRITERIA["restart_waiver"]["bound_to"]
+    st, ex = acq_world(P, last_old=-30, first_new=4 + 120)              # both exactly at the bounds
+    assert st == "pass" and ex["planned_restart"]["count"] == 1
+    assert acq_world(P, last_old=-31, first_new=4 + 120)[0] == "fail"   # 31 s before the stop command
+    assert acq_world(P, last_old=-30, first_new=4 + 121)[0] == "fail"   # 121 s after the new start
+    assert acq_world(P, last_old=-30, first_new=4 + 60, new_owner="1793600000_cccc0009")[0] == "fail"   # not NEW's
