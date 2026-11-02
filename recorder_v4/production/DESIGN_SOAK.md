@@ -508,3 +508,70 @@ PENDING its verification:
 - Gaps by wall time, from the old session's last envelope to the new one's first: spot 3.3 s, ctrl 4.4 s, ref 8.3 s,
   book 9.2 s, pm 12.9 s (the aux's backup connection was capturing), meta 29.5 s.  Outcome had no new envelope yet.
 - The health copies of S2's evidence are written.  MemAvailable went from 866 to 1246 MiB (F2's headroom reset).
+
+**#182d: E2 capture amendment, APPROVED WITH CONDITIONS** (Astra, header-verified).  Real data: the E2 check, run
+read-only on 72 h of dev and 24 h of second, found 200 + 35 recorded reconnects ("disconnected", every one <= 2.2 s)
+and 13 + 4 market-feed "unknown" spans that all end at their window's end W+900 (<= 18.1 s).  Under the strict rule,
+routine reconnects would fail every day.  Adopted, at the proposed thresholds:
+- P1: a maximal uncovered span of a websocket feed that is wholly "disconnected" in every session's timeline, lasts
+  at most 30 s, and has evidenced resumption (connected again after it) is a recorded reconnect: exposure, not a
+  fault.  Longer, or without resumption, it is a fault.
+- P2: an "unknown" span, or a span mixing states, is a fault, except:
+  (a) a planned restart's own interruption (as approved); or
+  (b) TERMINAL UNKNOWN EXPOSURE: a market feed's span that ends at its registered window's end W+900, lasts at most
+      30 s, and lies in a verified registered window whose session-hours are intact (status ok).  Its geometry does
+      not prove the feed was retired, and it is labelled as such.
+- P3: the acquisition feeds keep their declared maximum gaps (BOOK 30, clob/clob_markets/gamma 120, ledger 960 s).
+  These stay faults: missing coverage, input_incomplete, ambiguous attribution, absent or unregistered windows, and
+  unplanned session changes.
+- P4: per feed, the day file reports the count, total and maximum of each exception class separately.
+Conditions:
+- Spans are evaluated as maximal contiguous uncovered spans across hours, days and state changes before anything is
+  split; splitting never manufactures an exception.
+- Every gap, its evidence and every touched window and leg stay in E5's denominators.  These exceptions establish
+  neither message completeness nor any carrying of book state across a gap.
+- The amended criteria are pinned in the declaration before T0.
+- Earlier failures keep their original criteria.  The 11-01 incident remains a fault (9 windows without a market,
+  04:45-07:00 UTC, REST acquisition gaps of 45-60 min, cause not established), and so does the 0.14 s mixed
+  mid-window gap.
+- 30 s is an exposure tolerance, not a safety theorem.
+
+**Build of E1-E3 for the code review #182** (E0 done: verified 2026-11-01T22:13:51Z; L in production since 21:02,
+which gated the 11-02 06:07 aux_mem_watch restart with every item passing):
+- E3 restart_staggered.sh: E3's steps exactly, through stop_evidence.py --restart (the approved operation).  It holds
+  aux_mem_watch's lock throughout and stays within the declared slot (--slot-end), with exit 2 when the slot ends.
+  The aux goes first (its G must pass), then the wait for its first coverage hour, then the main with the aux
+  rechecked by the operation's prechecks.
+- E1:
+  - soak_identity.py: the enumerated inventory (113 items on the box, none null); snapshots hourly at :05.
+  - soak_sampler.py, every minute: free space, MemAvailable, swap, and per recorder its non-reclaimable bytes and
+    headroom (aux_mem_watch.py:105's formula); m-index status snapshots on change; a daily 04:20 snapshot (segments
+    decisions.jsonl and .1, the sync log, stage-3 results, service_check.jsonl, and the journal's OOM and
+    runtime-limit records).  It closes the evidence-map gaps: no headroom record, MemAvailable only hourly,
+    hours_to_aux_guard null at night, no pipeline OOM records, a rotating decisions.jsonl, text-only logs, and an
+    overwritten m-index status.
+  - soak_declare.py: every start condition recorded with its value:
+    - the daily upload is the largest sum of gz_bytes in both namespaces' seals over the last 7 sealed days: 6.26 GiB
+      on 11-02, so 76.3 GiB is needed against 306 GiB free on Drive;
+    - the disk margin projects the free space to the next 00:35 at the peak hourly fall rate of the last 24 h of
+      samples.
+    The declaration pins the interval, the slots, the enumerations, the E4 rule, the criteria version and parameters
+    (the #182d amendment included), the service_check allow list (the known m-index item), and the identity.
+- E2 soak_check.py, daily at 04:40 (--latest): every criterion as approved and amended.  The evidence formats were
+  mapped from the code; one record of each kind was checked on the box.  A failure is sticky.  Known limits:
+  - the m-index deadline is measured from the seal's sealed_at;
+  - a union hour counts as late only for closed sessions (a session's close is its manifest's stopped_wall);
+  - the "planned" status of a watch restart comes from aux_interruptions.jsonl's `planned` records;
+  - the new lifecycle's start comes from the operation's start_reference, else the unit's journal `Started` record.
+- install_soak.sh: the five tools and three root cron files (sampler, identity, check), and two more modes:
+  - --prep, recorded: list the failed units, then reset only the failed rv4-seg-*, rv4-g10-* and run-r*.scope units
+    (pipeline timeouts and failures of 10-23..11-01: 41 + 7; the journal keeps them), and renew service_check's
+    baseline after the operator retired trades_sidecar, keeping the old one aside;
+  - --rollback, keeping all records.
+- Real data, read-only:
+  - E2 capture on 10-29, 10-30 and 11-01: the dev days pass, with only reconnect and terminal-unknown exposure, until
+    11-01;
+  - 11-01's 04:45-07:00 incident is a fault, and E0's restart is waived as planned_restart (BIN 10.5 s, BIN_TRADE
+    9.2 s, CB 3.7 s, POLYBOLT 8.3 s);
+  - the second namespace fails on 10-29/10-30 for aux restarts before L existed (no G record), and on 11-01 for the
+    aux being off.
