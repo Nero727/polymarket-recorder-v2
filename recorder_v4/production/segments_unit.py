@@ -127,6 +127,8 @@ LARGE_HOST_MIB = 3500                                 # #179r1 F3a: a host with 
 LARGE_CAPS_MIB = (600, 800)                           # ... gets these caps for segments.py and g10_bound.py
 SMALL_CAPS_MIB = (300, 500)                           # the measured caps of the 2 GiB host (unchanged)
 PEAKS: dict = {}                                      # stage scope name -> its largest memory.peak reading, or None
+WS_METRIC = "ws_proxy_v1"                             # #183: the working-set evidence of every stage launch
+WS: dict = {}                                         # stage scope name -> that launch's working-set record
 
 
 def host_mem_mib(meminfo: Path = Path("/proc/meminfo")) -> Optional[int]:
@@ -148,6 +150,56 @@ def peak_mib(name: str) -> Optional[int]:
     cap: #179r1)."""
     v = PEAKS.get(name)
     return None if v is None else v >> 20
+
+
+def read_kv(p: Path) -> Optional[dict]:
+    """A cgroup key/value file (memory.stat, memory.events) as ints; None when absent or unreadable."""
+    try:
+        return {k: int(v) for k, v in (x.split() for x in p.read_text().splitlines() if x.strip())}
+    except (OSError, ValueError):
+        return None
+
+
+def ws_launch(name: str, cmd: list, poll_s: float) -> None:
+    """A new launch's working-set record (#183 P1, 183-R1..R3).  max_b is a SAMPLED non-cache working-set proxy:
+    the largest anon + kernel + shmem of the stage scope's memory.stat over the polls (kernel includes reclaimable
+    memory; a spike between two polls is not seen).  events are the scope's memory.events counters (this launch's
+    own: scope names are unique per launch), last read; events_terminal is True only when they were read after the
+    launcher exited.  An oom_kill of 0 read before the end is not a terminal zero.  cap_b is the exact MemoryMax of
+    the launch command (None when it has none)."""
+    cap = next((x.split("=", 1)[1] for x in cmd if isinstance(x, str) and x.startswith("MemoryMax=")), None)
+    WS[name] = {"metric": WS_METRIC, "scope": name + ".scope", "launched": True, "launch_id": uuid.uuid4().hex,
+                "cap_b": int(cap[:-1]) << 20 if cap and cap.endswith("M") and cap[:-1].isdigit() else None,
+                "poll_s": poll_s, "polls": 0, "samples": 0, "first_t": None, "last_t": None, "max_b": None,
+                "events": None, "events_terminal": False}
+
+
+def ws_sample(name: str, terminal: bool = False) -> None:
+    rec = WS.get(name)
+    if rec is None or not rec.get("launched"):
+        return
+    d = CG / f"{name}.scope"
+    st, ev = read_kv(d / "memory.stat"), read_kv(d / "memory.events")
+    if not terminal:
+        rec["polls"] += 1
+    if st is not None and all(k in st for k in ("anon", "kernel", "shmem")):
+        v, now = st["anon"] + st["kernel"] + st["shmem"], time.time()
+        rec["samples"] += 1
+        rec["max_b"] = v if rec["max_b"] is None else max(rec["max_b"], v)
+        rec["first_t"] = rec["first_t"] or now
+        rec["last_t"] = now
+    if ev is not None:
+        rec["events"] = {k: ev.get(k) for k in ("low", "high", "max", "oom", "oom_kill")}
+        rec["events_terminal"] = terminal
+
+
+def ws_rec(name: str, ran: bool = True) -> dict:
+    """A decision record's working-set evidence (#183): the launch's record, or an explicit statement that no stage
+    ran (never inferred from a missing reading)."""
+    if not ran:
+        return {"metric": WS_METRIC, "scope": name + ".scope", "launched": False, "reason": "no stage ran"}
+    return dict(WS.get(name) or {"metric": WS_METRIC, "scope": name + ".scope", "launched": None,
+                                  "reason": "no record of this launch"})
 
 
 def launch_allowed(now: float, need_s: int = RUN_MAX_S) -> bool:
@@ -332,6 +384,8 @@ def run_watched(cmd: list, name: str, max_s: int, mem: "Memory", on_stop, kill=s
     failure is a reason to stop.  RuntimeMaxSec ends a stage first; max_s + 300 s is a backstop."""
     why = mem.check()
     if why:
+        WS[name] = {"metric": WS_METRIC, "scope": name + ".scope", "launched": False,
+                    "reason": "refused before the launch: " + why[:160]}
         try:
             on_stop(why)
         except Exception:  # noqa: BLE001 - nothing was started; the caller defers and blocks further work
@@ -339,6 +393,7 @@ def run_watched(cmd: list, name: str, max_s: int, mem: "Memory", on_stop, kill=s
         return None, "", why, True
     errf = tempfile.TemporaryFile()                  # a file, not a pipe: a chatty stage can never block on it
     p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=errf)
+    ws_launch(name, cmd, poll_s)
     end = time.monotonic() + max_s + 300
     confirmed = True
     PEAKS[name] = None                                # #179r1 F3a: no reading yet
@@ -346,6 +401,7 @@ def run_watched(cmd: list, name: str, max_s: int, mem: "Memory", on_stop, kill=s
         v = read_int(CG / f"{name}.scope" / "memory.peak")   # absent before the scope starts or after it ends
         if v is not None:
             PEAKS[name] = v if PEAKS[name] is None else max(PEAKS[name], v)
+        ws_sample(name)
         why = mem.check() or ("backstop timeout" if time.monotonic() > end else None)
         if why:
             persisted = True
@@ -359,6 +415,7 @@ def run_watched(cmd: list, name: str, max_s: int, mem: "Memory", on_stop, kill=s
                 why, confirmed = why + " (fallback not persisted)", False   # blocks further work (exit 4)
             break
         time.sleep(poll_s)
+    ws_sample(name, terminal=True)                   # the counters after the end, while the scope still exists
     errf.seek(0)
     err = errf.read()[-500:].decode("utf-8", "replace")
     errf.close()
@@ -814,11 +871,11 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
             if why:
                 ok = gone and latched
                 dec("g10", "deferred" if ok else "deferred_scope_alive", reason=why, wall_s=g10_s,
-                    peak_mib=peak_mib(name), cap_mib=g10_cap, **tkw)
+                    peak_mib=peak_mib(name), cap_mib=g10_cap, ws=ws_rec(name), **tkw)
                 return "deferred" if ok else "deferred_scope_alive"
             if not latched:                                           # the trial could not be switched off
                 dec("g10", "deferred_scope_alive", reason="the swap trial's failure was not persisted", wall_s=g10_s,
-                    **tkw)
+                    ws=ws_rec(name), **tkw)
                 return "deferred_scope_alive"
             if failed_trial:                                          # R3: retried later with the normal caps
                 t_gone = time.monotonic() + SCOPE_GONE_S
@@ -829,7 +886,7 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
                         return "deferred_scope_alive"
                     sleep(0.5)
                 dec("g10", "deferred", reason=f"swap trial: G10 exit {rc}; the trial is off, retried with the normal "
-                    "caps", wall_s=g10_s, **tkw)
+                    "caps", wall_s=g10_s, ws=ws_rec(name), **tkw)
                 return "deferred"
             if rc == 0 and have:
                 res["g10"]["status"] = "evidence produced"                 # "used" only with a result (#138 Q138-3)
@@ -838,7 +895,7 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
                 res["g10"].update(status=f"G10 run failed: {rc}", error=err[-300:])
                 discard(evidence)                                     # not held, so never passed on
             dec("g10", "evidence" if st["held"] else f"failed {rc}", wall_s=g10_s, peak_mib=peak_mib(name),
-                cap_mib=g10_cap, **tkw)
+                cap_mib=g10_cap, ws=ws_rec(name), **tkw)
             t_gone = time.monotonic() + SCOPE_GONE_S                  # #137 R1: the stage's scope must be empty
             while alive(name):
                 if time.monotonic() > t_gone:
@@ -907,7 +964,7 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
         seg_s = round(time.monotonic() - t0, 1)
         if why:
             dec("segments", "deferred" if gone else "deferred_scope_alive", reason=why, wall_s=seg_s,
-                peak_mib=peak_mib(name), cap_mib=SEG_CAP_MIB)
+                peak_mib=peak_mib(name), cap_mib=SEG_CAP_MIB, ws=ws_rec(name))
             return "deferred" if gone else "deferred_scope_alive"
         t_gone = time.monotonic() + SCOPE_GONE_S                      # #138 Q138-1: this stage's scope is empty too
         while alive(name):
@@ -931,7 +988,7 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
                                "g10": res["g10"].get("status")} for w in windows]
             write_once(dest, res)
             dec("result", "unvalidated", reason="run failed", segments_exit=rc, wall_s=seg_s,
-                peak_mib=peak_mib(name), cap_mib=SEG_CAP_MIB)
+                peak_mib=peak_mib(name), cap_mib=SEG_CAP_MIB, ws=ws_rec(name))
             return res["status"]
         if kept:                                                     # archived only with a completed result
             target = out_dir / sd.name / f"segments_{sid}_{hour}.g10.json"
@@ -963,7 +1020,8 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
     res["status"] = "validated" if all(w["status"] == "validated" for w in res["windows"]) else "partly_unvalidated"
     write_once(dest, res)
     dec("result", res["status"], wall_s=seg_s, g10=res["g10"].get("status"),
-        peak_mib=peak_mib(name) if not skip_seg_peak(res) else None, cap_mib=SEG_CAP_MIB)
+        peak_mib=peak_mib(name) if not skip_seg_peak(res) else None, cap_mib=SEG_CAP_MIB,
+        ws=ws_rec(f"rv4-seg-{tag}", ran=not skip_seg_peak(res)))
     return res["status"]
 
 

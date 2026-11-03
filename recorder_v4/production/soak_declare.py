@@ -14,7 +14,7 @@ Start conditions, each checked and recorded with its value; the declaration is w
   memory           the newest sample's MemAvailable >= 300 MiB;
   recorders        both units active;
   mindex           no m-index attention item beyond the declared known ones (the 10-24 absent second seal);
-  readiness_179    the four #179 files installed at their pins (segments_unit.py with the #182r1 G10 race fix);
+  readiness_179    the four #179 files installed at their pins (segments_unit.py with the G10 race fix and #183);
   g10_on           (#182r1) no G10_OFF: F3(a) needs G10 in use from the first hour.
 The declaration (soak_declaration_<T0>.json in OUT, copied to HEALTH_DIR) fixes, before T0:
   the capture interval [T0, T0 + 168 h); the S4 slot [T0 + 84 h 4 min, T0 + 96 h) and the closure from
@@ -54,7 +54,7 @@ KNOWN_ATTENTION = [{"manifest": "second/seals/20261024.json", "reason": "an expe
 PINS_179 = {"union_windows.py": "a2407f205de2392dce4787abc662790a552a245b4db0c111bc3556f43fa81d86",
             "rv4_research.py": "8165316387a2837b2f857e89bf53f8e5f38f086a6e1d02cf6f957c82b0b9388d",
             "rv4_summary.py": "be31dd8914d685fd0f0344e076585f732de403886c72d811ccd97df00bc7fc06",
-            "segments_unit.py": "cff88e65c034326ecf9566d0ae44880b37e9b15c009ab8b116c8dbe39668df28"}  # + G10 fix
+            "segments_unit.py": "9e6e62ad1ec567a99988bbcfec818718a8b35192bc9f69d70585f86628481bed"}  # + #183
 G10_OFF = Q / "segments" / "G10_OFF"
 USES = {"book_m": ["UP", "DN"], "trades_tape_main": ["UP", "DN"], "trades_tape_union": ["UP", "DN"],
         "binance_trades": [None]}
@@ -96,7 +96,37 @@ CRITERIA = {
                  "and sessions without coverage"},
     "f3": {"assessed_by_s_after_hour_end": 72000, "label_by_s_after_hour_end": 100800,
            "chain_by_s_after_window_end": 72000, "union_by_s_after_session_close": 86400,
-           "peaks_below_caps": True, "missing_peak": "unknown, never a pass", "zero_pipeline_oom_kills": True},
+           "window_rule": "each of the four windows W of every declared dev hour, enumerated independently: validated "
+                          "in the result of a session whose lifetime contains [W - 180, W + 930]; else exempt only "
+                          "through a planned main restart (validation_exemption); else pending until the hour end + "
+                          "20 h, then failed.  Every dev session-hour with >= 60 s of overlap keeps its result, "
+                          "deadline, G10 and G10_OFF obligations, also when its windows are all exempt (#184r1)",
+           "validation_exemption": {
+               "view_interval_s": [-180, 930], "warmup_max_s": 1020, "determining_tolerance_s": 2,
+               "reasons": ["not reported by segments", "not inside the view"],
+               "causes": {"straddle": "the gated planned main restart's adjacent old/new transition cuts [W - 180, "
+                                      "W + 930] and no session's lifetime contains it",
+                          "warm-up": "the new session's lifetime contains it, its view has finite t_lo <= t_hi, "
+                                     "0 <= t_lo - its anchor_wall <= warmup_max_s, W - 180 < t_lo, W + 930 <= t_hi, "
+                                     "the row unvalidated for an allowed reason (or absent), and a feed whose first "
+                                     "evidence is t_lo within determining_tolerance_s"},
+               "limits": "a validation-exposure allowance only: the per-feed capture and restart bounds stay binding; "
+                         "exempt windows stay in the denominators as planned_restart validation exposure"},
+           "working_set": {
+               "metric": "ws_proxy_v1",
+               "definition": "the largest anon + kernel + shmem of the stage scope's memory.stat over polls every 2 s "
+                             "(a sampled non-cache working-set proxy; kernel includes reclaimable memory; a spike "
+                             "between polls is not seen); memory.peak stays recorded as cache-inclusive",
+               "rule": "every launched g10 or segments attempt record of the day has >= 1 valid sample and max_b < "
+                       "cap_b in exact bytes; an explicit no-launch record (with its reason) is exempt; a missing, "
+                       "malformed or legacy record fails (#183)"},
+           "oom_scopes": ["rv4-seg-", "rv4-g10-", "rv4-union-", "run-r"],
+           "zero_pipeline_oom_kills": "counted once per scope from the verified daily journal (unit results and "
+                                      "kernel OOM records) and the launches' memory.events; zero OBSERVED kills, "
+                                      "not a proof that no spike reached a cap",
+           "runtime_limit_stops": "recorded and counted; non-blocking when the work still meets its deadlines",
+           "capacity_claim_scope": "the measured workload, configuration (instance type and caps in force) and "
+                                   "interval only; sampled observations, no proven maximum or guaranteed headroom"},
     "resources": {"min_hours_to_aux_guard": 24, "min_mem_available_mib": 300, "min_main_headroom_mib": 40,
                   "aux_guard_b": AUX_GUARD_B, "sampling": "soak_sampler.py, every minute"},
     "service_check_allowed_warnings": [
@@ -234,9 +264,16 @@ def conditions(args, now: float, run: Callable = run_cmd) -> dict:
     sf = newest(SAMPLES, "samples_*.jsonl")
     last = last_line(sf) if sf else None
     c["sampler_running"] = {"ok": bool(last) and now - last["t"] <= 180, "newest_t": (last or {}).get("t")}
-    if args.resize == "approved":
+    if args.resize == "approved":                # #184r1 R4: the record, and the host as it is now
         rz = sorted(OUT.glob("resize_*/summary.json"))
-        c["resize"] = {"ok": bool(rz) and (jload(rz[-1], {}) or {}).get("status") == "done", "decision": "approved"}
+        doc = (jload(rz[-1], {}) or {}) if rz else {}
+        mem = next((int(x.split()[1]) // 1024 for x in Path("/proc/meminfo").read_text().splitlines()
+                    if x.startswith("MemTotal:")), None)
+        c["resize"] = {"ok": doc.get("status") == "done" and isinstance(mem, int) and mem >= 3500,
+                       "decision": "approved", "record": str(rz[-1]) if rz else None,
+                       "record_sha256": SI.sha_file(rz[-1]) if rz else None, "mem_total_mib_now": mem,
+                       "resize": doc.get("resize"), "deviations": doc.get("deviations"),
+                       "obligations": doc.get("obligations")}
     else:
         c["resize"] = {"ok": True, "decision": args.resize,
                        "note": "F3 is measured on the 2 GiB host with the 300/500 MiB caps"}

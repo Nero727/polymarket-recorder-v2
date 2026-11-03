@@ -34,6 +34,13 @@ def decl(hours=1, items=None):
             "configuration": {"identity": "ID", "items": items or {"code:rv4_quality/coverage.py": "a"}}}
 
 
+def ws_ok(max_b=200 << 20, cap_b=600 << 20, **kw):
+    """A launched stage's working-set record (#183) that passes unless changed."""
+    return {"metric": "ws_proxy_v1", "scope": "rv4-seg-x.scope", "launched": True, "launch_id": "L", "cap_b": cap_b,
+            "poll_s": 2.0, "polls": 10, "samples": 9, "first_t": T0 + 1, "last_t": T0 + 20, "max_b": max_b,
+            "events": {"low": 0, "high": 0, "max": 3, "oom": 0, "oom_kill": 0}, "events_terminal": False, **kw}
+
+
 def write(p: Path, doc):
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(doc))
@@ -298,11 +305,10 @@ def test_r2_inactivity_is_exempt_only_for_the_restarted_unit(P):
 def test_r4_a_bad_peak_only_in_the_rotation_stays_visible(P):
     P.seg.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(T0 + 99))
-    (P.seg / "decisions.1.jsonl").write_text(json.dumps({"utc": stamp,
-                                                         "stage": "segments", "attempt": "x", "peak_mib": 400,
-                                                         "cap_mib": 300}) + "\n")
+    (P.seg / "decisions.1.jsonl").write_text(json.dumps({"utc": stamp, "stage": "segments", "attempt": "x",
+                                                         "cap_mib": 600, "ws": ws_ok(max_b=600 << 20)}) + "\n")
     r = C.check_pipeline(P, decl(), D, LATE)
-    assert r["status"] == "fail" and any("peak" in b["why"] for b in r["detail"]["bad"])
+    assert r["status"] == "fail" and any("reached the cap" in b["why"] for b in r["detail"]["bad"])
 
 
 def test_r4_no_verified_journal_is_never_zero_ooms(P):
@@ -673,3 +679,129 @@ def test_r3_acquisition_waiver_at_and_just_outside_the_declared_bounds(P):
     assert acq_world(P, last_old=-31, first_new=4 + 120)[0] == "fail"   # 31 s before the stop command
     assert acq_world(P, last_old=-30, first_new=4 + 121)[0] == "fail"   # 121 s after the new start
     assert acq_world(P, last_old=-30, first_new=4 + 60, new_owner="1793600000_cccc0009")[0] == "fail"   # not NEW's
+
+
+# ---------------------------------------------------------------- #183: the working set and the OOM count
+WSM = "ws_proxy_v1"
+
+
+@pytest.mark.parametrize("rec, why", [
+    ({"stage": "segments"}, "no working-set evidence"),                                  # legacy, no ws
+    ({"stage": "segments", "ws": ws_ok(metric="v0")}, "not the declared"),
+    ({"stage": "segments", "ws": {"metric": WSM, "launched": None, "reason": "x"}}, "no record of this launch"),
+    ({"stage": "segments", "ws": ws_ok(samples=0, max_b=None)}, "no valid working-set sample"),
+    ({"stage": "g10", "outcome": "failed 9", "ws": ws_ok(max_b=600 << 20)}, "reached the cap"),   # equality fails
+    ({"stage": "segments", "ws": {"metric": WSM, "launched": False}}, "without its reason"),
+])
+def test_183_working_set_evidence_fails_closed(rec, why):
+    assert why in C.ws_problem(rec, WSM)
+
+
+def test_183_working_set_passes_below_the_cap_and_for_an_explicit_no_launch():
+    assert C.ws_problem({"stage": "segments", "ws": ws_ok(max_b=(600 << 20) - 1)}, WSM) is None
+    assert C.ws_problem({"stage": "result", "ws": {"metric": WSM, "launched": False, "reason": "no stage ran"}},
+                        WSM) is None
+
+
+def test_183_oom_kills_counted_once_per_scope_union_included_and_runtime_stops_listed(P):
+    d = P.samples / "daily" / D
+    d.mkdir(parents=True)
+    (d / "done").write_text("{}")
+    sc = "rv4-union-1793600000.scope"
+    lines = [{"MESSAGE": f"{sc}: Failed with result 'oom-kill'.", "UNIT": sc},
+             {"MESSAGE": "oom-kill:constraint=CONSTRAINT_MEMCG,oom_memcg=/system.slice/" + sc + ",task=python3"},
+             {"MESSAGE": "run-rabc.scope: Scope reached runtime time limit. Stopping.", "UNIT": "run-rabc.scope"}]
+    (d / "journal.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+    P.seg.mkdir(parents=True, exist_ok=True)
+    (P.seg / "decisions.jsonl").write_text(json.dumps(
+        {"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(T0 + 99)), "stage": "g10", "attempt": "a",
+         "ws": ws_ok(scope="rv4-g10-a.scope", events={"oom": 1, "oom_kill": 1})}) + "\n")
+    r = C.check_pipeline(P, decl(), D, LATE)
+    kills = [b for b in r["detail"]["bad"] if "OOM kill" in b["why"]]
+    assert {b["scope"] for b in kills} == {sc, "rv4-g10-a.scope"}
+    assert [b["sources"] for b in kills if b["scope"] == sc] == [["kernel", "unit result"]]
+    assert r["detail"]["runtime_limit_stops"][0]["unit"] == "run-rabc.scope"
+
+
+# ---------------------------------------------------------------- #184r1: per-window dispositions
+def seg_result(windows, t_lo, t_hi, g10="evidence used"):
+    return {"g10": {"status": g10}, "windows": windows, "segments": {"view": {"t_lo": t_lo, "t_hi": t_hi}}}
+
+
+def row(w, status="validated", reason=None):
+    return {"window_ts": w, "status": status, **({"reason": reason} if reason else {})}
+
+
+def restart_pipeline_world(P, warm=608, new_reason="not reported by segments", t_hi_new=None, planned=True,
+                           w2_status="validated", ledger_at=None):
+    """The main restarted at S = T0 + 600 (minute 10 of window T0): old SID stops at S + 3, NEW starts at S + 5;
+    NEW's view starts `warm` s later (set by the ledger feed's first record)."""
+    S, na = T0 + 600, T0 + 605
+    tlo = na + warm
+    write(P.raw / "dev" / f"session_{SID}" / "session_manifest.json", {"anchor_wall": T0 - 86400, "stopped_wall": S + 3})
+    write(P.raw / "dev" / f"session_{NEW}" / "session_manifest.json", {"anchor_wall": na})
+    P.sb.mkdir(parents=True, exist_ok=True)
+    (P.sb / f"session_boot_{D}.jsonl").write_text(json.dumps(
+        {"t": T0 + 700, "units": {"recorder_v4": {"status": "observed", "sessions": [f"dev/session_{NEW}"]}}}) + "\n")
+    write(P.stops / "dev" / f"session_{SID}" / "gate.json", {"pass": True, "stop_command_t": S, "stopped_t": S + 3})
+    if planned:
+        write(P.stopev / "operations" / "1.json", {"namespace": "dev", "old_session": SID, "mode": "restart",
+                                                   "start_rc": 0, "new_session": NEW, "start_reference": S + 4,
+                                                   "stages": [{"stage": "stop_issued"}, {"stage": "started"}]})
+    W = [T0 + 900 * k for k in range(4)]
+    write(P.seg / f"session_{SID}" / f"segments_{SID}_{H0}.json",
+          seg_result([row(W[0], "unvalidated", "not inside the view")], T0 - 3000, S + 2))
+    write(P.seg / f"session_{NEW}" / f"segments_{NEW}_{H0}.json",
+          seg_result([row(W[0], "unvalidated", "not reported by segments"), row(W[1], "unvalidated", new_reason),
+                      row(W[2], w2_status), row(W[3])], tlo, t_hi_new or T0 + 7000))
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(T0 + 4000))
+    P.seg.mkdir(parents=True, exist_ok=True)
+    (P.seg / "decisions.jsonl").write_text("".join(json.dumps(
+        {"utc": stamp, "stage": "result", "session": s, "hour": H0, "ws": ws_ok()}) + "\n" for s in (SID, NEW)))
+    cov = full_dev(T0, T0 + 3600)
+    cov["sessions"][f"session_{NEW}"] = {"status": "ok", "absent_windows": [],
+                                         "feeds": {"ledger": acq([ledger_at or tlo]), "BOOK": acq([na + 4])}}
+    write(P.cov / f"coverage_dev_{H0}.json", cov)
+    return C.check_pipeline(P, decl(), D, LATE)
+
+
+def windows_of(r):
+    ex = {e["window"]: e["cause"] for e in r["detail"]["restart_exposure"]}
+    bad = {b["window"] for b in r["detail"]["bad"] if b.get("why", "").startswith("not validated")}
+    return ex, bad
+
+
+def test_184_a_planned_restart_exempts_its_straddle_and_warm_up_windows_only(P):
+    r = restart_pipeline_world(P)
+    ex, bad = windows_of(r)
+    assert ex == {T0: "straddle", T0 + 900: "warm-up"} and bad == set()
+    assert r["detail"]["stats"]["windows"] == {"exempt": 2, "validated": 2}
+    w = [e for e in r["detail"]["restart_exposure"] if e["cause"] == "warm-up"][0]
+    assert w["set_by"] == ["ledger"] and w["warmup_s"] == 608 and w["restart_of"] == SID
+
+
+@pytest.mark.parametrize("kw", [dict(warm=1021),                              # warm-up beyond the allowance
+                                dict(new_reason="inventory incomplete"),      # an independent failure
+                                dict(t_hi_new=T0 + 1500),                     # W + 930 > t_hi
+                                dict(ledger_at=T0 + 5000)])                   # the view's start set by no feed
+def test_184_a_warm_up_without_its_proven_cause_fails(P, kw):
+    ex, bad = windows_of(restart_pipeline_world(P, **kw))
+    assert T0 + 900 in bad and T0 + 900 not in ex and ex.get(T0) == "straddle"
+
+
+def test_184_no_planned_restart_no_exemption_and_other_windows_must_validate(P):
+    ex, bad = windows_of(restart_pipeline_world(P, planned=False))
+    assert ex == {} and {T0, T0 + 900} <= bad
+    ex, bad = windows_of(restart_pipeline_world(P, w2_status="unvalidated"))
+    assert T0 + 1800 in bad and T0 + 1800 not in ex
+
+
+def test_184_session_hour_obligations_stay_with_exempt_windows_and_pending_before_the_deadline(P):
+    restart_pipeline_world(P)
+    write(P.seg / f"session_{SID}" / f"segments_{SID}_{H0}.json",
+          seg_result([row(T0, "unvalidated", "not inside the view")], T0 - 3000, T0 + 602, g10="G10 off (fallback C)"))
+    r = C.check_pipeline(P, decl(), D, LATE)
+    assert any(b.get("session_hour") == f"{SID}/{H0}" for b in r["detail"]["bad"])          # G10 still required
+    (P.seg / f"session_{NEW}" / f"segments_{NEW}_{H0}.json").unlink()
+    r = C.check_pipeline(P, decl(), D, T0 + 3600 + 3600)
+    assert r["detail"]["stats"]["windows"].get("pending", 0) >= 1

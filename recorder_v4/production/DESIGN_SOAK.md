@@ -229,6 +229,38 @@ Questions: Q1 Is the per-window rule with these two proven causes tight enough, 
 right cap?  Q2 Is a deviation record the right treatment of the skipped resize steps, given that the stops were clean
 and gated and the resize precedes T0?
 
+**#184 (commit 8c3fe8a): no verdict** (the ChatGPT account hit its usage limit mid-review; the partial notes are
+quoted in #184r1's prompt).  **#184r1 (commit 1818396): APPROVE WITH CHANGES, both designs** (Astra, header-verified,
+on the operator's second account).  Q1: per-window accounting is right; 1020 s is acceptable as a validation-exposure
+cap, not as a capture limit.  Q2: yes, a pre-soak deviation; a retrospective G pass does not establish the skipped
+controls.  Required changes, built for the code review #185:
+- 184r1-R1: rz_record.py labels the market-stream boundaries as RECONSTRUCTED intervals (the seal-to-index identity
+  checked by gz sha256 and ordinal endpoint; the session's own clock pair; the pairs' spread plus 1e-4 of the elapsed
+  time plus any step crossed), the main recorder's bounds as RECORDED (the segments views' t_hi and t_lo), and every
+  other stream as unknown; a recorder's conservative interval stays open where a required boundary is unknown.
+- 184r1-R2: the per-window rule above (E2), with every required session-hour's obligations kept; F3(a)
+  (DESIGN_READINESS.md), E2 and the declaration's f3 changed together.
+- 184r1-R3: each exemption bound to the gated planned main restart, its old and new sessions with ordered, adjacent
+  lifetimes, and the consumed records (the evidence reader records them); the warm-up needs W + 930 <= t_hi and the
+  feed that set t_lo, identified from N's coverage; an absent row is accepted only from the verified view.
+- 184r1-R4: summary `done` bound to the boots, sessions and hashed sources; interrupted work checked (pipeline scopes
+  of the old boot's last two hours); the skipped steps listed as deviations; RZ step 6 kept as an obligation;
+  soak_declare's resize condition now also requires MemTotal >= 3500 MiB at declaration time.
+Framing corrections, adopted: "exactly two windows" is not guaranteed (the count is computed from the evidence); "ANY
+partial hour fails" was too broad (it fails a partial hour whose four windows cannot all validate); a straddling
+boundary does not prove complete capture; the post-resize results support building, not the capacity claim.
+Real data, read-only, with the built checker:
+- 11-01 21:04, E0 (a planned restart through stop_evidence): 21:00 exempt as straddle, 21:15 exempt as warm-up
+  (676.7 s, set by the ledger feed), the other 10 windows of hours 20-22 validated;
+- 11-02 16:48-16:50, the console resize (no planned record): 16:45 and 17:00 FAIL, as they should; 14 validated;
+- 11-03 10-11: 8 validated; the working-set rule fails every record as "no working-set evidence (legacy)" until
+  #183 is installed.
+rz_record.py, run on the box into a temporary directory: `done`; host t3a.medium, 3,844 MiB, caps 600/800; units,
+gates and manifests clean; new sessions observed on the new boot, first coverage hour ok; no interrupted work (58
+pipeline scopes in the old boot's last two hours, none running at the shutdown); dev recorded 16:46:32.38 ->
+17:00:33.08, affected windows 16:45 and 17:00; pm reconstructed 16:48:38.068582 (+/- 0.0012 s) -> 16:50:29.312605
+(+/- 0.0003 s); aux pmb 16:48:38.331585 -> 16:50:26.169566, its other streams unknown, so its interval stays open.
+
 ## E1. Declaration (soak_declare.py), before the interval starts
 - Start conditions, checked and recorded.  Any failure means no declaration:
   - E0 done and still current (182-R7), read under aux_mem_watch's lock so no rollback can race it: `done`, no
@@ -351,17 +383,36 @@ files and sha256.  A failure is never later turned into a pass.
   rebuild passes.  Both read the live files and the daily saved copies, so a rotated log can still be replayed
   (182-R4).
 - **Pipeline: DESIGN_READINESS.md F3(a) "Capacity acceptance", normative (180-R6).**
-  - Every expected session-hour of D is ASSESSED by H end + 20 h: segments result present, every window
-    `validated`, g10.status "evidence used", G10_OFF absent.
+  - Every required dev session-hour of D (>= 60 s of overlap) is ASSESSED by H end + 20 h: segments result
+    present, g10.status "evidence used", G10_OFF absent.  This holds also for a partial hour whose windows are all
+    another session's or exempt (#184r1 R2).
+  - Each of the four windows W of every declared dev hour, enumerated independently of segments and of the sessions
+    (#184r1 R2, R3), gets one disposition, with its evidence:
+    - `validated` in the result of a session whose lifetime (anchor_wall .. stopped_wall) contains [W - 180, W + 930];
+    - `exempt` only through the gated planned main restart (the capture waiver's evidence; old session O, new N, their
+      ordered lifetimes adjacent):
+      - straddle: the O -> N transition cuts [W - 180, W + 930] and no session's lifetime contains it;
+      - warm-up: N's lifetime contains it, N's result for W's hour has a view with finite t_lo <= t_hi,
+        0 <= t_lo - N.anchor_wall <= 1020 s (declared), W - 180 < t_lo and W + 930 <= t_hi, W's row unvalidated
+        for "not reported by segments" or "not inside the view" (or absent), and a feed whose first evidence in N's
+        coverage equals t_lo within 2 s (the stream that set the view's start);
+    - otherwise `pending` until H end + 20 h, then `failed`.
+    The exemption is a validation-exposure allowance only: the per-feed capture and restart bounds stay binding, no
+    independent failure is excused, and exempt windows stay in the denominators as planned_restart validation
+    exposure.  How many windows a restart costs is computed from the evidence, not assumed.
   - Labels by H end + 28 h.
   - Sampled chain results by window end + 20 h.
   - Union results for every hour of a closed session within 24 h of its close.  The hours come from the session
     manifests, not from the union directory, so a missing directory or hour is pending and then a fault (182-R5).
-  - Zero OOM kills of pipeline scopes, counted per scope and stage, from the daily journal snapshot.  Only a verified
-    query counts (matches, or journalctl's empty result with no error); a failed query is recorded and retried, and
-    without a verified snapshot the count is unknown: pending until D + 3 days, then a fault (182-R4).
-  - Recorded peak_mib below each cap, over decisions.jsonl, its rotation decisions.1.jsonl and every saved copy,
-    deduplicated (182-R4).  A missing reading is unknown, never a pass.
+  - Zero OBSERVED OOM kills of pipeline scopes (rv4-seg-, rv4-g10-, rv4-union-, run-r), counted once per scope from
+    the daily journal snapshot (unit results and kernel OOM records) and the launches' memory.events (#183).  Only a
+    verified query counts (matches, or journalctl's empty result with no error); a failed query is recorded and
+    retried, and without a verified snapshot the count is unknown: pending until D + 3 days, then a fault (182-R4).
+    Runtime-limit stops are listed, and count only through missed deadlines.
+  - Working set (#183): every launched g10 or segments attempt record of D, over decisions.jsonl, its rotation
+    decisions.1.jsonl and every saved copy, deduplicated (182-R4), carries ws_proxy_v1 evidence: at least one valid
+    sample and max_b < cap_b in exact bytes.  An explicit no-launch record with its reason is exempt; a missing,
+    malformed or legacy record fails.  memory.peak stays recorded, as cache-inclusive.
   - F1: no union republication of an hour whose contexts did not change.
   A deadline missed stays failed even when the job later recovers.
 - **Resources:**

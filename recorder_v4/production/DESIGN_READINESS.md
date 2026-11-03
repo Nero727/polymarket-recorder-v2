@@ -99,8 +99,17 @@ is accepted as met (#179).  F2 is non-blocking.  The soak machinery is #180.  Me
     - G10_OFF is absent.
     "G10 deferred: memory", "G10 run failed: n", "no G10 evidence", "evidence produced, not used", G10_OFF and any
     unvalidated window are NOT assessed.
-  - Pass rule: every soak hour assessed; zero OOM kills of pipeline scopes, counted per scope and stage; recorded
-    peak_mib below each cap.
+  - Pass rule, as amended at #183/#184r1 (DESIGN_SOAK.md E2 and the declaration's f3 carry the same rule):
+    - every required dev session-hour (>= 60 s of overlap) assessed: its result by the deadline, G10 evidence used,
+      no G10_OFF;
+    - every independently enumerated window validated by a session whose lifetime contains [W - 180, W + 930], or
+      exempt only through a gated planned main restart (straddle or warm-up, with the cause proven from recorded
+      fields), the exempt windows kept in the denominators as planned_restart validation exposure;
+    - zero OBSERVED OOM kills of pipeline scopes (rv4-seg-, rv4-g10-, rv4-union-, run-r), counted once per scope;
+    - every launched g10 or segments attempt's sampled working-set proxy (anon + kernel + shmem, ws_proxy_v1) below
+      its cap in exact bytes; memory.peak stays recorded as cache-inclusive.
+    The claim is limited to the measured workload, configuration and interval: sampled observations and zero
+    observed kills, no proven maximum or guaranteed headroom.
   - Also by their deadlines:
     - a label for every hour by H end + 22 h + 6 h;
     - a chain-check result for every sampled window by window end + 20 h (pm_chain_check's own expiry);
@@ -272,7 +281,8 @@ read-only, while preparing the soak:
 - **peak_mib cannot show headroom.**  It is the scope's memory.peak, which counts page cache charged to the scope.
   Segments reads three hours of chunks, more than its cap, so the cache fills the cgroup to the limit and the kernel
   reclaims it.  From 11-01 00:00 to 11-02 14:00, 36 of the 40 segments `result` records give peak_mib 300 = cap,
-  30 of them `validated`.  The rule "recorded peak_mib below each cap" therefore fails nearly every hour, on any host size.
+  30 of them `validated`.  On this host and workload the rule "recorded peak_mib below each cap" therefore failed
+  nearly every hour, healthy runs included.  (Corrected at #183: that it fails on any host size was not shown.)
 - **The 2 GiB host does OOM-kill segments.**  rv4-seg scopes failed with result 'oom-kill' on 10-20 (3), 10-21 (2),
   10-27 (1), 10-30 (6) and 11-01 (2; anon-rss 304,908 and 304,920 kB, i.e. at the 300 MiB cap; hours 2026110114 and
   2026110115 of S2 ended `unvalidated`, "run failed").  rv4-g10 had 17 OOM kills on 10-20 and none since.  run-r
@@ -294,6 +304,25 @@ F3(a) plausibly pass on the 2 GiB host at 300/500, or should the record say plai
 needs option A?  (Option A remains the operator's decision.)  Q3 Should run-r and union runtime-limit stops count
 against F3(a) like OOM kills?  They are missed work, not memory faults, and the deadlines already catch late
 results.
+
+**#183: APPROVE WITH CHANGES** (Astra, header-verified; a design to build only, F3 stays open).
+- Q1: anon + kernel + shmem is a useful SAMPLED proxy, not an exact non-reclaimable peak (kernel includes
+  reclaimable memory); no mandatory 90 % margin, which could not bound unseen spikes.
+- Q2: a pass at 300/500 is logically possible but not a realistic planning assumption; plan for option A or another
+  demonstrated remedy, and A guarantees nothing by itself.  The operator then approved A for one month (t3a.medium,
+  2026-11-02; DESIGN_SOAK.md RZ).
+- Q3: runtime-limit stops are recorded, non-blocking when the work meets its deadlines.
+- 183-R1: the proxy and the OOM count are described as sampled observations and zero OBSERVED kills; the claim is
+  limited to the measured workload, configuration and interval.
+- 183-R2: a per-launch record (scope, launch id, exact cap from the launch command, polls and valid samples, the
+  scope's memory.events, a terminal read after the end flagged only when it happened); explicit no-launch records;
+  rv4-union in the OOM matching; kills counted once per scope from the unit results, the kernel records and
+  memory.events.
+- 183-R3: soak_check and the declaration changed together: every launched g10/segments attempt record needs valid
+  ws_proxy_v1 evidence with max_b < cap_b in exact bytes; a missing, malformed or legacy record fails.
+Built for the code review #185: segments_unit.py (ws_launch, ws_sample, ws_rec; the decision records carry `ws`),
+soak_check.py (ws_problem; KERNEL_OOM_SCOPE; check_pipeline), soak_declare.py (f3.working_set, oom_scopes,
+runtime_limit_stops, capacity_claim_scope).
 - R5's tests also cover an unchecked day row against a checked report, and evidence that appears late.
 
 **#179r2 (code review, commit b8d87c7): REVISE** (Astra, header-verified).  The installer, F1, B3 and the conditional

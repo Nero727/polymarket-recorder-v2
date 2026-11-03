@@ -31,13 +31,21 @@ criterion's history.  It reads evidence only, never acts.  Criteria (the declara
             D carried forward, and every snapshot of D).
   uploads   the sync run of D + 1 00:35 (the live log or a saved copy) DONE with both md5 checks 0 / 0 / exit 0; the
             stage-3 run supervised on D + 1 `pass` (live results or saved copies).
-  pipeline  F3(a), dev session-hours of D: the segments result written by the hour end + 20 h (decisions from the
-            live decisions.jsonl and decisions.1.jsonl and every saved copy), every window validated, g10 "evidence
-            used", no G10 off; the hour's first label by the hour end + 28 h; the sampled window's chain result by its
-            end + 20 h, not expired; union results for every hour of every CLOSED session intersecting D (by the
-            manifests, #182 R5) by the close + 24 h; zero OOM kills of pipeline scopes (the sampler's verified daily
-            journal; a collection error is not a zero); every peak_mib of D below its cap (None: a failure); no union
-            republication with an unchanged dependency digest (F1).
+  pipeline  F3(a), dev session-hours of D (>= 60 s of overlap): the segments result written by the hour end + 20 h
+            (decisions from the live decisions.jsonl and decisions.1.jsonl and every saved copy), g10 "evidence used",
+            no G10 off.  Each of the four windows of every declared hour, enumerated independently (#184r1):
+            validated in the result of a session whose lifetime contains [W - 180, W + 930]; else exempt only through
+            the gated planned main restart, as a straddle (its adjacent old/new transition cuts that interval and no
+            session contains it) or a warm-up (the new session contains it, W lies before its view's start t_lo,
+            t_lo is set by an identified feed within the declared allowance, W + 930 <= t_hi, the row unvalidated for
+            an allowed reason); else pending until the hour end + 20 h, then failed.  The hour's first label by the
+            hour end + 28 h; the sampled window's chain result by its end + 20 h, not expired; union results for
+            every hour of every CLOSED session intersecting D (by the manifests, #182 R5) by the close + 24 h; no
+            union republication with an unchanged dependency digest (F1).  Every launched g10 or segments attempt
+            record of D with valid working-set evidence below its cap in exact bytes (#183; an explicit no-launch is
+            exempt, a missing or legacy record fails); zero OBSERVED OOM kills of pipeline scopes (rv4-seg-, rv4-g10-,
+            rv4-union-, run-r), counted once per scope from the verified daily journal (a collection error is not a
+            zero) and the launches' memory.events; runtime-limit stops are listed, not counted against it.
   resources the minute samples of D: hours to the aux guard at the trailing-24-h peak fall rate >= 24; MemAvailable
             >= 300 MiB; the main's non-reclaimable headroom >= 40 MiB while it is active; no sampling gap > 10 min.
   identity  (#182 R6, #182r1 R1) every identity snapshot of D equal to the declaration's; otherwise the changed
@@ -67,7 +75,8 @@ from pathlib import Path
 from typing import Callable, Optional
 
 DAY = 86400
-PIPELINE_UNITS = re.compile(r"^(rv4-seg-|rv4-g10-|run-r[0-9a-f]+\.scope)")
+PIPELINE_UNITS = re.compile(r"^(rv4-seg-|rv4-g10-|rv4-union-|run-r[0-9a-f]+\.scope)")   # union too (183-R2)
+KERNEL_OOM_SCOPE = re.compile(r"oom_memcg=/system\.slice/((?:rv4-seg-|rv4-g10-|rv4-union-|run-r[0-9a-f]+)[^,\s]*)")
 WS_FEEDS = {"dev": ("BIN", "BIN_TRADE", "CB", "POLYBOLT"), "second": ("BIN_TRADE",)}
 MARKET_PREFIX = {"dev": "PM:", "second": "PMB:"}
 ACQ_FEEDS = {"dev": ("BOOK", "clob", "clob_markets", "gamma", "ledger"), "second": ()}
@@ -746,9 +755,108 @@ def decisions(p: Paths) -> tuple:
     return out, used
 
 
+def first_feed_evidence(p: Paths, sess: str, hours: list) -> dict:
+    """Each non-market feed's first evidence time in a dev session's coverage of the given hours: its first
+    acquisition record, or its first connected moment (#184r1 R3: the stream that set a view's start)."""
+    out = {}
+    for H in hours:
+        cov = jload(p.cov / f"coverage_dev_{H}.json") or {}
+        for f, v in ((((cov.get("sessions") or {}).get(sess) or {}).get("feeds")) or {}).items():
+            if f.startswith("PM:"):
+                continue
+            ts = [r["t"] for e in (v.get("epochs") or {}).values() for r in e.get("records") or []
+                  if isinstance(r.get("t"), (int, float))]
+            tl = v.get("timeline")
+            if isinstance(tl, list):
+                ts += [x for x, y, st in tl if st == "connected"][:1]
+            if ts:
+                out[f] = min(out.get(f, min(ts)), min(ts))
+    return out
+
+
+def session_result(p: Paths, sess: str, H: str) -> Optional[dict]:
+    """A dev session-hour's segments result: its rows by window, its view and the file's evidence, or None."""
+    sid = sess[len("session_"):]
+    res = jload(p.seg / sess / f"segments_{sid}_{H}.json")
+    if not isinstance(res, dict):
+        return None
+    return {"res": res, "rows": {w.get("window_ts"): w for w in res.get("windows") or []},
+            "view": ((res.get("segments") or {}).get("view")) or {}}
+
+
+def window_disposition(p: Paths, W: int, H: str, life: dict, res, rs: list, ex: dict) -> dict:
+    """#184r1 R2/R3: one independently enumerated window W of hour H.  `validated` in the result of a session
+    whose lifetime contains [W - 180, W + 930]; else `exempt` only through a planned main restart (straddle: the
+    linked old/new transition cuts that interval and no session contains it; warm-up: the new session contains
+    it, but W lies before its view's start, set within the declared allowance by an identified feed); else None
+    (the caller decides pending or failed).  Every field the decision used is in the record.  res(session) gives a
+    session's result for H (cached by the caller)."""
+    lo_r, hi_r = W + ex["view_interval_s"][0], W + ex["view_interval_s"][1]
+    owners = sorted(x for x, (a, b) in life.items() if a <= lo_r and hi_r <= b)
+    for x in owners:
+        row = ((res(x) or {}).get("rows") or {}).get(W)
+        if row and row.get("status") == "validated":
+            return {"window": W, "disposition": "validated", "session": x}
+    for r in rs:
+        if not (r["pass"] and r["planned"] and r["new_session"]):
+            continue
+        O, N = f"session_{r['session']}", f"session_{r['new_session']}"
+        if O not in life or N not in life:
+            continue                                      # never inferred from absent manifests
+        (oa, ob), (na, nb) = life[O], life[N]
+        if not (oa < ob <= na < nb and ob != float("inf")):
+            continue
+        between = [x for x, (a, b) in life.items() if x not in (O, N) and ob < a < na]
+        if between:
+            continue                                      # not the adjacent transition
+        base = {"window": W, "disposition": "exempt", "restart_of": r["session"], "new_session": r["new_session"],
+                "old_stopped_wall": ob, "new_anchor_wall": na, "gate": r["gate"]}
+        if not owners and ob < hi_r and na > lo_r:
+            return {**base, "cause": "straddle"}
+        if N not in owners or res(N) is None:
+            continue
+        v, row = res(N)["view"], res(N)["rows"].get(W)
+        tlo, thi = v.get("t_lo"), v.get("t_hi")
+        if not (isinstance(tlo, (int, float)) and isinstance(thi, (int, float)) and tlo <= thi):
+            continue
+        reason = None if row is None else row.get("reason")
+        if row is not None and (row.get("status") != "unvalidated" or reason not in ex["reasons"]):
+            continue                                      # an independent failure is not excused
+        if not (0 <= tlo - na <= ex["warmup_max_s"] and lo_r < tlo and hi_r <= thi):
+            continue
+        feeds = first_feed_evidence(p, N, sorted({hname(na), hname(tlo)}))
+        det = sorted(f for f, t in feeds.items() if abs(t - tlo) <= ex["determining_tolerance_s"])
+        if not det:
+            continue                                      # the view's start is not attributed to a feed
+        return {**base, "cause": "warm-up", "view_t_lo": tlo, "view_t_hi": thi, "warmup_s": round(tlo - na, 3),
+                "set_by": det, "row_reason": reason or "absent: before the view's start"}
+    return {"window": W, "disposition": None, "owners": owners}
+
+
+def ws_problem(r: dict, metric: str) -> Optional[str]:
+    """#183 (183-R3): the working-set evidence of one stage attempt record; None when it passes."""
+    ws = r.get("ws")
+    if not isinstance(ws, dict):
+        return "no working-set evidence (a missing or legacy record)"
+    if ws.get("metric") != metric:
+        return f"working-set metric {ws.get('metric')!r}, not the declared {metric!r}"
+    if ws.get("launched") is False:
+        return None if ws.get("reason") else "a no-launch record without its reason"
+    if ws.get("launched") is not True:
+        return "no record of this launch"
+    mx, cap, n = ws.get("max_b"), ws.get("cap_b"), ws.get("samples")
+    if not (type(n) is int and n >= 1 and type(mx) is int and type(cap) is int and cap > 0):
+        return "no valid working-set sample, or no cap"
+    if mx >= cap:
+        return "the sampled working set reached the cap"
+    return None
+
+
 def check_pipeline(p: Paths, decl: dict, D: str, now: float) -> dict:
     f3 = decl["criteria"]["f3"]
-    bad, sts, stats = [], [], {"session_hours": 0, "assessed": 0}
+    ex, wsdef = f3["validation_exemption"], f3["working_set"]
+    bad, sts, stats = [], [], {"session_hours": 0, "assessed": 0, "windows": {}}
+    exposure, dec_rows = [], []
     dec, evidence = decisions(p)
     written = {}
     for r in dec:
@@ -757,35 +865,51 @@ def check_pipeline(p: Paths, decl: dict, D: str, now: float) -> dict:
             k = (r.get("session"), r.get("hour"))
             written[k] = min(written.get(k, t), t)
     g10_off = read_bytes(p.seg / "G10_OFF") is not None
-    spans_dev = session_spans(p, "dev", now)
+    spans_dev, life, rs = session_spans(p, "dev", now), lifetimes(p, "dev"), restarts(p, "dev")
     for H in hours_of(decl, D):
         lo, end = hour_t(H), hour_t(H) + 3600
-        for s, (a, b, _) in sorted(spans_dev.items()):
+        deadline = end + f3["assessed_by_s_after_hour_end"]
+        cache: dict = {}
+
+        def res_of(x, H=H, cache=cache):
+            if x not in cache:
+                cache[x] = session_result(p, x, H)
+            return cache[x]
+
+        for s, (a, b, _) in sorted(spans_dev.items()):  # every required session-hour keeps its obligations
             if min(b, end) - max(a, lo) < MIN_OVERLAP_S:
                 continue
             sid = s[len("session_"):]
             stats["session_hours"] += 1
-            rf = p.seg / s / f"segments_{sid}_{H}.json"
-            res, wt = jload(rf), written.get((sid, H))
-            deadline = end + f3["assessed_by_s_after_hour_end"]
+            res, wt = (res_of(s) or {}).get("res"), written.get((sid, H))
             if res is None or wt is None:
                 if now < deadline:
                     sts.append("pending")
                 else:
                     bad.append({"session_hour": f"{sid}/{H}", "why": "no segments result by the deadline"})
                 continue
-            evidence.append(ev(rf))
-            g, ws, why = res.get("g10") or {}, res.get("windows") or [], []
+            g, why = res.get("g10") or {}, []
             if wt > deadline:
                 why.append("written after the hour end + 20 h")
-            if len(ws) != 4 or any(w.get("status") != "validated" for w in ws):
-                why.append("not every window validated")
             if g.get("status") != "evidence used" or g.get("off_reason") or g10_off:
                 why.append(f"g10 {g.get('status')!r}")
             if why:
                 bad.append({"session_hour": f"{sid}/{H}", "why": why})
             else:
                 stats["assessed"] += 1
+        for W in [lo + 900 * k for k in range(4)]:        # independently enumerated (#184r1 R2)
+            d = window_disposition(p, W, H, life, res_of, rs, ex)
+            if d["disposition"] is None:
+                if now < deadline:
+                    sts.append("pending")
+                    d["disposition"] = "pending"
+                else:
+                    d["disposition"] = "failed"
+                    bad.append({"window": W, "hour": H, "why": "not validated, and no proven planned-restart cause",
+                                "owners": d.get("owners")})
+            elif d["disposition"] == "exempt":
+                exposure.append(d)
+            stats["windows"][d["disposition"]] = stats["windows"].get(d["disposition"], 0) + 1
         first = None
         for lf in globbed(p.labels, f"eligibility_{H}_v*.json*"):
             d = jload(lf) or {}
@@ -834,29 +958,43 @@ def check_pipeline(p: Paths, decl: dict, D: str, now: float) -> dict:
                 (sts.append("pending") if now < due else
                  bad.append({"session_hour": f"{sid}/{H}", "why": "no complete union result by the close + 24 h"
                              + ("" if vs else " (no union file)")}))
-    # OOM kills, from the sampler's verified daily journal (#182 R4)
-    dd = p.samples / "daily" / D
-    if read_bytes(dd / "done") is None:
-        sts.append("pending") if now < day_t(D) + 3 * DAY else \
-            bad.append({"why": "no verified daily journal snapshot (collection failed or missing)"})
-    else:
-        evidence.append(ev(dd / "journal.jsonl"))
-        for r in jsonl(dd / "journal.jsonl"):
-            msg, unit = str(r.get("MESSAGE") or ""), str(r.get("UNIT") or r.get("_SYSTEMD_UNIT") or "")
-            if ("Failed with result 'oom-kill'" in msg and PIPELINE_UNITS.match(unit)) or \
-                    ("oom-kill:" in msg and re.search(r"(rv4-seg-|rv4-g10-|run-r[0-9a-f]+\.scope)", msg)):
-                bad.append({"why": "an OOM kill of a pipeline scope", "message": msg[:200], "unit": unit})
+    # working set per launched attempt (#183) and OOM kills per scope (183-R2)
     t0, t1 = day_t(D), day_t(D) + DAY
+    kills, stops = {}, []
     for r in dec:
         t = utc(r.get("utc"))
-        if t is not None and t0 <= t < t1 and "cap_mib" in r and r.get("stage") in ("g10", "segments", "result"):
-            if r.get("peak_mib") is None and r.get("stage") == "result":
-                continue                                    # no segments stage ran for this result
-            if not isinstance(r.get("peak_mib"), int) or r["peak_mib"] >= r["cap_mib"]:
-                bad.append({"why": "peak not below its cap, or unknown", "attempt": r.get("attempt"),
-                            "stage": r.get("stage"), "peak_mib": r.get("peak_mib"), "cap_mib": r.get("cap_mib")})
+        if t is None or not t0 <= t < t1 or r.get("stage") not in ("g10", "segments", "result"):
+            continue
+        if r.get("stage") == "result" and "cap_mib" not in r and "ws" not in r:
+            continue                                    # a result without any stage record (nothing launched)
+        why = ws_problem(r, wsdef["metric"])
+        if why:
+            bad.append({"why": why, "attempt": r.get("attempt"), "stage": r.get("stage"), "ws": r.get("ws")})
+        w = r.get("ws") or {}
+        if isinstance(w.get("events"), dict) and isinstance(w["events"].get("oom_kill"), int) \
+                and w["events"]["oom_kill"] > 0:
+            kills.setdefault(w.get("scope"), []).append("memory.events")
+        dec_rows.append(1)
+    dd = p.samples / "daily" / D
+    if read_bytes(dd / "done") is None:
+        sts.append("pending") if now < t0 + 3 * DAY else \
+            bad.append({"why": "no verified daily journal snapshot (collection failed or missing)"})
+    else:
+        for r in jsonl(dd / "journal.jsonl"):
+            msg, unit = str(r.get("MESSAGE") or ""), str(r.get("UNIT") or r.get("_SYSTEMD_UNIT") or "")
+            if "Failed with result 'oom-kill'" in msg and PIPELINE_UNITS.match(unit):
+                kills.setdefault(unit, []).append("unit result")
+            elif (m := KERNEL_OOM_SCOPE.search(msg)) and "oom-kill:" in msg:
+                sc = m.group(1)
+                kills.setdefault(sc if sc.endswith(".scope") else sc + ".scope", []).append("kernel")
+            elif "reached runtime time limit" in msg and PIPELINE_UNITS.match(unit):
+                stops.append({"unit": unit, "message": msg[:160]})
+    for sc, src in sorted(kills.items()):
+        bad.append({"why": "an OOM kill of a pipeline scope", "scope": sc, "sources": sorted(set(src))})
+    stats["attempt_records"] = len(dec_rows)
     return result("fail" if bad else worst(*sts) if sts else "pass", "quality_tool",
-                  {"bad": bad[:80], "n_bad": len(bad), "stats": stats}, evidence)
+                  {"bad": bad[:80], "n_bad": len(bad), "stats": stats, "restart_exposure": exposure,
+                   "oom_kills": sorted(kills), "runtime_limit_stops": stops}, evidence)
 
 
 # ---------------------------------------------------------------- resources, identity, health

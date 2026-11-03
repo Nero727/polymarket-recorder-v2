@@ -906,3 +906,45 @@ def test_the_g10_and_result_decisions_carry_the_peak_and_the_cap(tmp_path):
     res = [x for x in d if x["stage"] == "result"]
     assert g10 and res and all("peak_mib" in x and x["cap_mib"] == U.G10_CAP_MIB for x in g10)
     assert all("peak_mib" in x and x["cap_mib"] == U.SEG_CAP_MIB for x in res)
+
+
+def test_183_the_working_set_record_of_a_launch(tmp_path, monkeypatch):
+    """#183: a sampled anon + kernel + shmem maximum, the exact cap from the launch command, the scope's
+    memory.events counters, and terminal counters only when read after the end."""
+    import shutil
+    monkeypatch.setattr(U, "CG", tmp_path)
+    sc = tmp_path / "rv4-seg-t.scope"
+    sc.mkdir()
+
+    def put(anon, kernel=1 << 20, shmem=0, oom_kill=0, with_kernel=True):
+        (sc / "memory.stat").write_text(f"anon {anon}\n" + (f"kernel {kernel}\n" if with_kernel else "")
+                                        + f"shmem {shmem}\nfile 900000000\n")
+        (sc / "memory.events").write_text(f"low 0\nhigh 0\nmax 5\noom 0\noom_kill {oom_kill}\n")
+    U.ws_launch("rv4-seg-t", ["sudo", "-p", "MemoryMax=600M", "x"], 2.0)
+    r = U.WS["rv4-seg-t"]
+    assert r["cap_b"] == 600 << 20 and r["launched"] and r["samples"] == 0 and r["max_b"] is None
+    put(100 << 20)
+    U.ws_sample("rv4-seg-t")
+    put(50 << 20, shmem=1 << 20)
+    U.ws_sample("rv4-seg-t")
+    put(400 << 20, with_kernel=False)                       # an incomplete reading is no sample
+    U.ws_sample("rv4-seg-t")
+    assert r["polls"] == 3 and r["samples"] == 2 and r["max_b"] == (100 << 20) + (1 << 20)   # file cache excluded
+    assert r["events"]["oom_kill"] == 0 and r["events_terminal"] is False
+    put(10 << 20, oom_kill=1)
+    U.ws_sample("rv4-seg-t", terminal=True)                 # read after the end: a terminal reading
+    assert r["events_terminal"] is True and r["events"]["oom_kill"] == 1 and r["polls"] == 3
+    U.ws_launch("rv4-seg-u", ["x"], 2.0)                    # no MemoryMax in the command: no cap
+    shutil.rmtree(sc)
+    U.ws_sample("rv4-seg-u", terminal=True)                 # the scope already gone: nothing terminal
+    assert U.WS["rv4-seg-u"]["cap_b"] is None and U.WS["rv4-seg-u"]["events_terminal"] is False
+    assert U.ws_rec("rv4-seg-u")["launch_id"] == U.WS["rv4-seg-u"]["launch_id"]
+    assert U.ws_rec("rv4-seg-never-launched")["launched"] is None
+    assert U.ws_rec("rv4-seg-t", ran=False) == {"metric": "ws_proxy_v1", "scope": "rv4-seg-t.scope",
+                                                "launched": False, "reason": "no stage ran"}
+
+
+def test_183_a_refused_launch_is_an_explicit_no_launch(tmp_path):
+    rc, err, why, gone = U.run_watched(["true"], "rv4-seg-r", 10, Mem(pressure="MemAvailable 250 MiB below the 300 MiB "
+                                                                           "reserve"), lambda why: None)
+    assert rc is None and why and U.WS["rv4-seg-r"]["launched"] is False and "refused" in U.WS["rv4-seg-r"]["reason"]
