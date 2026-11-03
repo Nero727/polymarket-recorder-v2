@@ -159,6 +159,55 @@ E0, with both recorders on rev 7 (resize_outage.sh):
    - stopped_wall and anchor_wall are additional fields, never substitutes for the envelope boundaries.
 6. **Then the F3 measurement:** the backlog after the resize, measured under the F3(a) acceptance rules (E2).
 
+**#184 (PROPOSED): the resize happened without this procedure; an after-the-fact record (rz_record.py).**  The
+operator approved option A for one month (t3a.medium: 2 vCPU, 4 GiB, AMD, x86_64; the cheapest 4 GiB type the x86
+root volume can boot) and did the console step on 2026-11-02, before resize_outage.sh existed.  NOT done: step 1 (no
+locks, no HOLD) and step 2's gated resize-mode stops; systemd stopped both units at the shutdown.  What happened, from
+the box (read-only, 11-02 16:51-17:00):
+- the aux stopped 16:48:38-43 and the main by 16:48:50, each "Deactivated successfully" with no failure record;
+  journal stopped 16:48:50; new boot e179f66e at 16:50:15; both units started 16:50:22-23;
+- both old sessions' final manifests: clean, state closed, dropped/unwritten/rejected_after_close empty, pending 0,
+  received == written per stream (main book 33,867 ... pm 22,417,560; aux pmb 13,093,899, spot 1,532,014);
+- L gated both stops: G pass, waived [];
+- session_boot attributed both new sessions (main 1793638223_21268ad9, aux 1793638223_dc0aa06d) to the new boot at
+  16:51:03; instance type t3a.medium from the instance metadata; MemTotal 3,844 MiB; caps 600/800 (stage_caps).
+rz_record.py, root, read-only except its record soak/resize_<UTC>/ (summary.json `done` only when every check
+passes; soak_declare --resize approved needs it):
+- the instance type (IMDSv2) and MemTotal; both boot ids; the two units' stop and start journal records of the old
+  and new boots, and no failure record;
+- both old sessions' G records and final manifests (the checks above); session_boot's first record of each new
+  session on the new boot;
+- the first coverage hour of each new session `ok`;
+- steps 5-6 from evidence still on the box: the chunks of the old sessions' last hour are already deleted after the
+  Drive md5 check, so the per-feed interruption boundaries come from the coverage timelines of hours 2026110216/17
+  (built from those envelopes while they existed), with stopped_wall and anchor_wall as additional fields;
+- whether a pipeline scope was running at 16:48 (journal of the old boot), and every affected hour and window.
+The skipped steps are recorded as deviations, not repaired.  The resize precedes T0, so it is no soak fault.
+
+**#184 (PROPOSED): a main restart leaves two windows unvalidatable; F3(a) needs a bounded exemption.**  Found on the
+resize hours (read-only):
+- segments.py starts a view's range at the LATEST first record over its required streams (scan, line 313).  The new
+  main session's streams began within 5 s of its 16:50:24 start, except outcome (the ledger), whose first record came
+  608 s later, at 17:00:33.
+- A window is inside the view only if [W - 180 s, W + 930 s] is.  So 17:00 (needing data from 16:57) was not
+  reported by segments ("not reported by segments"), and 16:45 straddled the stop ("not inside the view" in the old
+  session).  The resize hours' other windows validated (25 of 28 results since the resize fully validated; the 3
+  others are exactly these hours).
+- At S4 (the main restarted at minute 4-9 of window W), W straddles both sessions and W + 900 falls in the new view's
+  warm-up.  As written, F3(a)'s "every window validated" therefore fails at S4 by construction, although the data is
+  captured.
+Proposal (E2, pipeline): a window of a dev session-hour is exempt from "validated" only when
+- a planned main restart r exists (the capture waiver's evidence: G passed, its one planned record), and
+- W + 930 > r.stop_command_t and W - 180 < r.new_start_t + WARMUP_S, with WARMUP_S = 1200 s declared (the measured
+  608 s plus a margin; the outcome poll's declared maximum gap is 960 s), and
+- its reason is exactly "not inside the view" or "not reported by segments".
+Such a window is listed as planned_restart validation exposure, per session, and stays in E5's denominators.  Every
+other window must validate, and in the exempt windows nothing else is excused: G10, deadlines and peaks still apply
+to the session-hour.  S4 then costs two dev windows of segments validation by design (W and W + 900).
+Questions: Q1 Is the bound right, or should WARMUP_S be measured per restart from the new view's start (t_lo in the
+segments result) and capped?  Q2 Is a deviation record the right treatment of the skipped resize steps, given that
+the stops were clean and gated and the resize precedes T0?
+
 ## E1. Declaration (soak_declare.py), before the interval starts
 - Start conditions, checked and recorded.  Any failure means no declaration:
   - E0 done and still current (182-R7), read under aux_mem_watch's lock so no rollback can race it: `done`, no
