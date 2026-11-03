@@ -842,11 +842,12 @@ STAGE_OF = {"g10": "g10", "g10_scope": "g10", "segments": "segments", "segments_
 SCOPE_PREFIX = {"g10": "rv4-g10-", "segments": "rv4-seg-"}
 
 
-def ws_problem(r: dict, wsdef: dict, caps_b: dict) -> Optional[str]:
+def ws_problem(r: dict, wsdef: dict, caps_b: dict, launch_t: Optional[float] = None) -> Optional[str]:
     """#183, #185 R4: one stage attempt record's working-set evidence, bound to its own launch: the scope of this
-    attempt, valid samples, a non-negative maximum, the declared cap in exact bytes, and ordered sample times inside
-    the launch's interval (the record's time minus the stage's runtime limit and 600 s, plus 60 s); None when it
-    passes."""
+    attempt, its launch record (launch_t, the record written before the launch; #185r1), valid samples, a
+    non-negative maximum, the declared cap in exact bytes, and ordered sample times inside the launch's interval
+    (from its launch record - 2 s, and the record's time minus the stage's runtime limit and 600 s, to the record's
+    time + 60 s); None when it passes."""
     ws = r.get("ws")
     if not isinstance(ws, dict):
         return "no working-set evidence (a missing or legacy record)"
@@ -865,9 +866,11 @@ def ws_problem(r: dict, wsdef: dict, caps_b: dict) -> Optional[str]:
         return "no valid working-set sample"
     if type(cap) is not int or cap != caps_b.get(kind):
         return f"cap {cap!r} B is not the declared {caps_b.get(kind)!r} B"
+    if launch_t is None:
+        return "a launched stage without its launch record"
     t = utc(r.get("utc"))
     if not (t is not None and all(isinstance(x, (int, float)) and math.isfinite(x) for x in (a, b))
-            and t - wsdef["max_stage_s"][kind] - 600 <= a <= b <= t + 60):
+            and max(launch_t - 2, t - wsdef["max_stage_s"][kind] - 600) <= a <= b <= t + 60):
         return "working-set sample times not ordered inside the launch's interval"
     if mx >= cap:
         return "the sampled working set reached the cap"
@@ -888,8 +891,13 @@ def launch_inventory(dec: list, t0: float, t1: float, now: float, wsdef: dict) -
         if r.get("stage") not in ("g10_launch", "segments_launch") or t is None or not t0 <= t < t1:
             continue
         kind = r["stage"][:-len("_launch")]
-        ends = [x for x in term.get(r.get("scope"), []) if STAGE_OF[x["stage"]] == kind
-                and not x["stage"].endswith("_scope") and x.get("outcome") != "deferred_scope_alive"]
+        mine = [x for x in term.get(r.get("scope"), []) if STAGE_OF[x["stage"]] == kind]
+        alive = [x for x in mine if x["stage"].endswith("_scope") or x.get("outcome") == "deferred_scope_alive"]
+        ends = [x for x in mine if x not in alive]
+        if alive:                                   # G10's record precedes the empty-scope wait (#185r1)
+            bad.append({"why": "the launch's scope was not confirmed empty (a scope-alive record)",
+                        "scope": r.get("scope"), "attempt": r.get("attempt")})
+            continue
         if ends:
             continue
         if now < t + wsdef["max_stage_s"][kind] + 3600:
@@ -1012,11 +1020,13 @@ def check_pipeline(p: Paths, decl: dict, D: str, now: float) -> dict:
     t0, t1 = day_t(D), day_t(D) + DAY
     kills, stops = {}, []
     caps_b = {k: v << 20 for k, v in f3["caps_in_force_mib"].items()}
+    launched_at = {x.get("scope"): utc(x.get("utc")) for x in dec
+                   if x.get("stage") in ("g10_launch", "segments_launch")}
     for r in dec:
         t = utc(r.get("utc"))
         if t is None or not t0 <= t < t1 or r.get("stage") not in STAGE_OF:
             continue
-        why = ws_problem(r, wsdef, caps_b)
+        why = ws_problem(r, wsdef, caps_b, launched_at.get((r.get("ws") or {}).get("scope")))
         if why:
             bad.append({"why": why, "attempt": r.get("attempt"), "stage": r.get("stage"), "ws": r.get("ws")})
         w = r.get("ws") or {}

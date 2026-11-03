@@ -45,6 +45,11 @@ def stub(monkeypatch, units=(), cron=(), recorder=None, started=None):
           j(B + 4, "pam_unix(cron:session): session closed", _PID=7)], True),  # a cron job cut by the shutdown
     ([], [j(B - 30, "pam_unix(cron:session): session opened", _PID=8),
           j(B - 29, "pam_unix(cron:session): session closed", _PID=8)], False),
+    ([j(B - 120, "Starting w.", UNIT="rv4prod-watch.service"), j(B - 119, "Finished w.", UNIT="rv4prod-watch.service"),
+      j(B - 1, "Starting w.", UNIT="rv4prod-watch.service")], [], True),        # a later activation, never ended
+    ([], [j(B - 9000, "pam_unix(cron:session): session opened", _PID=9),
+          j(B - 8999, "pam_unix(cron:session): session closed", _PID=9),
+          j(B - 5, "pam_unix(cron:session): session opened", _PID=9)], True),   # a reused PID, the later one cut
 ])
 def test_185_work_running_when_the_shutdown_began_is_interrupted(monkeypatch, units, cron, hit):
     stub(monkeypatch, units=units, cron=cron)

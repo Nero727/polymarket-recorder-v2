@@ -290,6 +290,20 @@ whose segments status is OK.  The harness measures exclusion through the install
 Framing corrections, adopted: "11-03 validated" meant the window dispositions, not a passing pipeline criterion; the
 earlier resize `done` came from the flawed checks; the capacity claim stays open until the soak's evidence.
 
+**#185r1 (commit 2b54835): no verdict.**  The review was cut by MY dispatch command's 10-minute timeout, not by the
+reviewer, after these words: "Two gaps remain: the interruption check can reuse an earlier activation's completion,
+and the launch inventory accepts a G10 record written before scope termination is confirmed.  The sample-time
+che[ck ...]".  Both named gaps were real, and are fixed in revision 2 (#185r2):
+- rz_record.interrupted keeps every unit's (and cron PID's) events in order: work was running at B when its last
+  event before B is a start, or when it has an end at or after B.  An earlier activation's end can no longer cover a
+  later one (rv4prod-watch.service runs every minute; cron PIDs are reused).  Tests: a later activation never
+  ended; a reused PID whose later session was cut.  On the real resize: 695 units and 3,841 cron PIDs, none at B.
+- launch_inventory fails a launch with ANY scope-alive record of its scope, even when a terminal record exists
+  (G10's decision is written before its empty-scope wait).  Test: a G10 evidence record followed by g10_scope.
+- The cut-off third point, as I read it, is the sample-time window.  ws_problem now also requires the launch's own
+  launch record, with the first sample no earlier than that record minus 2 s.  Tests: no launch record; a sample
+  before the launch.
+
 ## E1. Declaration (soak_declare.py), before the interval starts
 - Start conditions, checked and recorded.  Any failure means no declaration:
   - E0 done and still current (182-R7), read under aux_mem_watch's lock so no rollback can race it: `done`, no

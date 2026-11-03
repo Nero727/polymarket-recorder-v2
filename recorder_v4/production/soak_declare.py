@@ -259,7 +259,7 @@ def e0_state(e0: Path = E0, rv4: Path = H / "rv4", sb: Path = SB_DIR, raw: Path 
         return observe()
 
 
-RZ_TOOL_SHA = "2a7f39cfad8300dea8113b3c5e0e2486284ead69af2e3d35612cc46574432a2c"   # rz_record.py as reviewed (#185)
+RZ_TOOL_SHA = "23b375ef05422711c4a51964d3fb652b4733af69db2b6451295d96636b4f875b"   # rz_record.py as reviewed (#185)
 RZ_REQUIRED = ("host", "identity", "unit_dev", "unit_second", "old_dev", "old_second", "new_dev", "new_second",
                "interrupted_work")
 

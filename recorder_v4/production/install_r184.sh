@@ -26,8 +26,8 @@ old() { case $1 in
   esac; }
 new() { case $1 in
   segments_unit.py) echo 6d0cb883771a31ea1556ebd3a4553d9d912034c771540c40672ae685b02e3a1c;;
-  soak_check.py) echo 91b23d3b85b2749561679974b883cf6737d83561855821a47b1b42b98cb2142b;;
-  soak_declare.py) echo 1aefae071026c002e58a47ba480e9235b841b4b5a5ab7a702b296541a55db3be;;
+  soak_check.py) echo 30e9163ce474edaa8e8d7e2688b7554ead943a094ddfb3ca79f90ed7a5a85d61;;
+  soak_declare.py) echo ac22f9ae1e58372aa708fe8529c3ab8ccfa2bbb64e5614f61cfdad6bc0b619f7;;
   esac; }
 [ "$(id -u)" = 0 ] || { echo "STOP: run as root" >&2; exit 1; }
 sha() { sha256sum "$1" | cut -c1-64; }

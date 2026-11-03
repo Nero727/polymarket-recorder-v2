@@ -305,8 +305,10 @@ def test_r2_inactivity_is_exempt_only_for_the_restarted_unit(P):
 def test_r4_a_bad_peak_only_in_the_rotation_stays_visible(P):
     P.seg.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(T0 + 99))
-    (P.seg / "decisions.1.jsonl").write_text(json.dumps({"utc": stamp, "stage": "segments", "attempt": "x",
-                                                         "cap_mib": 600, "ws": ws_ok(max_b=600 << 20)}) + "\n")
+    (P.seg / "decisions.1.jsonl").write_text(
+        json.dumps({"utc": stamp, "stage": "segments_launch", "attempt": "x", "scope": "rv4-seg-x.scope"}) + "\n"
+        + json.dumps({"utc": stamp, "stage": "segments", "attempt": "x", "cap_mib": 600,
+                      "ws": ws_ok(max_b=600 << 20, first_t=T0 + 99, last_t=T0 + 120)}) + "\n")
     r = C.check_pipeline(P, decl(), D, LATE)
     assert r["status"] == "fail" and any("reached the cap" in b["why"] for b in r["detail"]["bad"])
 
@@ -712,17 +714,19 @@ def rec(stage="segments", attempt="x", t=T0 + 100, **ws):
     (rec(launched=None), "no record of this launch"),
 ])
 def test_185_working_set_evidence_is_bound_to_its_own_launch(r, why):
-    assert why in C.ws_problem(r, WSDEF, CAPS_B)
+    assert why in C.ws_problem(r, WSDEF, CAPS_B, T0 + 1)
 
 
 def test_185_working_set_passes_for_its_own_launch_and_an_explicit_no_launch():
-    assert C.ws_problem(rec(max_b=(600 << 20) - 1), WSDEF, CAPS_B) is None
-    assert C.ws_problem(rec(events_terminal=False, events=None), WSDEF, CAPS_B) is None      # a vanished scope
+    assert C.ws_problem(rec(max_b=(600 << 20) - 1), WSDEF, CAPS_B, T0 + 1) is None
+    assert C.ws_problem(rec(events_terminal=False, events=None), WSDEF, CAPS_B, T0 + 1) is None      # a vanished scope
+    assert "without its launch record" in C.ws_problem(rec(), WSDEF, CAPS_B, None)
+    assert "not ordered" in C.ws_problem(rec(), WSDEF, CAPS_B, T0 + 10)                # sampled before its launch
     nl = {**rec(stage="result"), "ws": {"metric": WSM, "scope": "rv4-seg-x.scope", "launched": False,
                                         "reason": "no stage ran"}}
-    assert C.ws_problem(nl, WSDEF, CAPS_B) is None
+    assert C.ws_problem(nl, WSDEF, CAPS_B, T0 + 1) is None
     nl["ws"].pop("reason")
-    assert "without its reason" in C.ws_problem(nl, WSDEF, CAPS_B)
+    assert "without its reason" in C.ws_problem(nl, WSDEF, CAPS_B, T0 + 1)
 
 
 def test_185_every_launch_needs_its_terminal_record(P):
@@ -737,9 +741,14 @@ def test_185_every_launch_needs_its_terminal_record(P):
             launch("e"), rec(stage="result", attempt="e")]                            # d failed, e the retry
     out = C.launch_inventory(rows, T0, T0 + 86400, LATE, WSDEF)
     assert {x["scope"] for x in out if not x.get("pending")} == {"rv4-seg-b.scope", "rv4-seg-c.scope"}
-    assert any("only a scope-alive" in x["why"] for x in out if x["scope"] == "rv4-seg-b.scope")
-    assert all(x.get("pending") for x in C.launch_inventory(rows, T0, T0 + 86400, t + 600, WSDEF))
-    bad = [C.ws_problem(r, WSDEF, CAPS_B) for r in rows if r["stage"] in C.STAGE_OF]
+    assert any("not confirmed empty" in x["why"] for x in out if x["scope"] == "rv4-seg-b.scope")
+    g = [{"utc": rec(t=t)["utc"], "stage": "g10_launch", "attempt": "f", "scope": "rv4-g10-f.scope"},
+         {**rec(stage="g10", attempt="f"), "outcome": "evidence"},
+         {**rec(stage="g10_scope", attempt="f"), "outcome": "deferred_scope_alive"}]
+    assert [x["scope"] for x in C.launch_inventory(g, T0, T0 + 86400, LATE, WSDEF)] == ["rv4-g10-f.scope"]
+    early = C.launch_inventory(rows, T0, T0 + 86400, t + 600, WSDEF)                 # before the deadline
+    assert {x["scope"] for x in early if not x.get("pending")} == {"rv4-seg-b.scope"}   # scope-alive: at once
+    bad = [C.ws_problem(r, WSDEF, CAPS_B, T0 + 1) for r in rows if r["stage"] in C.STAGE_OF]
     assert bad.count(None) == 3 and any(b and "no valid" in b for b in bad)          # the retry does not cover d
 
 

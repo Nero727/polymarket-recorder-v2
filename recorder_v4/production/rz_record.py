@@ -250,27 +250,31 @@ def interrupted(c: dict, idn: dict) -> None:
     units = [r for r in journal(old, "--since", since, "_PID=1", keep="old_systemd.jsonl")
              if str(r.get("UNIT") or "").startswith(WORK_UNITS)]
     cron = journal(old, "--since", since, "-t", "CRON", keep="old_cron.jsonl")
-    start, end = {}, {}
+    ev: dict = {}                               # per unit (or cron PID): its events in time order, per activation
     for r in units:
         m, u, t = str(r.get("MESSAGE") or ""), r["UNIT"], t_of(r)
         if m.startswith("Started") or m.startswith("Starting"):
-            start.setdefault(u, t)
+            ev.setdefault(("unit", u), []).append((t, "start"))
         elif "Deactivated successfully" in m or "Failed with result" in m or m.startswith("Stopped") \
                 or m.startswith("Finished"):
-            end[u] = max(end.get(u, 0), t)
-    cs, ce = {}, {}
+            ev.setdefault(("unit", u), []).append((t, "end"))
     for r in cron:
         m, pid, t = str(r.get("MESSAGE") or ""), r.get("_PID"), t_of(r)
         if "session opened" in m:
-            cs.setdefault(pid, t)
+            ev.setdefault(("cron", str(pid)), []).append((t, "start"))
         elif "session closed" in m:
-            ce[pid] = t
-    hit = sorted({u for u in set(start) | set(end) if (start.get(u, 0) < B and end.get(u, B) >= B)
-                  or end.get(u, 0) >= B})
-    hit_cron = sorted(str(p) for p in set(cs) | set(ce) if (cs.get(p, 0) < B and ce.get(p, B) >= B)
-                      or ce.get(p, 0) >= B)
+            ev.setdefault(("cron", str(pid)), []).append((t, "end"))
+
+    def cut(es: list) -> bool:
+        """Running at B: its last event before B is a start (that activation had not ended), or it has an end at
+        or after B.  An earlier activation's end never covers a later one (#185r1)."""
+        es = sorted(es)
+        before = [k for t, k in es if t < B]
+        return (bool(before) and before[-1] == "start") or any(k == "end" and t >= B for t, k in es)
+    hit = sorted(n for (kind, n), es in ev.items() if kind == "unit" and cut(es))
+    hit_cron = sorted(n for (kind, n), es in ev.items() if kind == "cron" and cut(es))
     check(c, "interrupted_work", not hit and not hit_cron, lookback_s=LOOKBACK_S, shutdown_start=B,
-          units_seen=len(set(start) | set(end)), cron_sessions_seen=len(set(cs) | set(ce)),
+          units_seen=sum(1 for k in ev if k[0] == "unit"), cron_pids_seen=sum(1 for k in ev if k[0] == "cron"),
           running_at_shutdown=hit, cron_sessions_at_shutdown=hit_cron)
 
 
