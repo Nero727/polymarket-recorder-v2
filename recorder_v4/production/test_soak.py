@@ -881,3 +881,24 @@ def test_185_only_the_reviewed_record_of_this_resize_satisfies_the_declaration(t
     assert not rz_state(tmp_path / "e", rz_doc(), boots=("b1", "bx", "b2"))["ok"]     # not this resize's boots
     assert not rz_state(tmp_path / "f", rz_doc(), itype="t3.small")["ok"]              # the host now differs
     assert not rz_state(tmp_path / "g", rz_doc(), caps=(300, 500))["ok"]
+
+
+def test_185r2_a_g10_launch_completes_only_after_its_scope_was_confirmed_empty():
+    """#185r2 R1: the g10 evidence record precedes the empty-scope wait and completes nothing."""
+    t = T0 + 100
+    stamp = rec(t=t)["utc"]
+    launch = lambda a: {"utc": stamp, "stage": "g10_launch", "attempt": a, "scope": f"rv4-g10-{a}.scope"}  # noqa
+    ev = lambda a, outcome="evidence", **k: {**rec(stage="g10", attempt=a, **k), "outcome": outcome}  # noqa: E731
+    done = lambda a: {**rec(stage="g10_done", attempt=a), "outcome": "scope_empty"}  # noqa: E731
+    cut = [launch("p"), ev("p")]                                    # killed in the wait, or the alive row not written
+    retry = [launch("q"), ev("q"), done("q"), rec(stage="result", attempt="q")]
+    late = C.launch_inventory(cut + retry, T0, T0 + 86400, LATE, WSDEF)
+    assert [x["scope"] for x in late if not x.get("pending")] == ["rv4-g10-p.scope"]   # the retry clears nothing
+    assert all(x.get("pending") for x in C.launch_inventory(cut, T0, T0 + 86400, t + 600, WSDEF))
+    refused = [launch("r"), {**rec(stage="g10", attempt="r"), "outcome": "deferred",
+                             "ws": {"metric": WSM, "scope": "rv4-g10-r.scope", "launched": False,
+                                    "reason": "refused before the launch: pressure"}}]
+    stopped = [launch("s"), ev("s", outcome="deferred")]           # a confirmed pressure stop
+    normal = [launch("n"), ev("n"), done("n")]
+    assert C.launch_inventory(refused + stopped + normal, T0, T0 + 86400, LATE, WSDEF) == []
+    assert C.ws_problem(done("n"), WSDEF, CAPS_B, T0 + 1) is None

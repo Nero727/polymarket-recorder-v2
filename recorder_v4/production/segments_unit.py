@@ -910,6 +910,10 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
                         reason="the finished G10 stage's scope still has a process", ws=ws_rec(name))
                     return "deferred_scope_alive"
                 sleep(0.5)
+            # #185r2 R1: the launch's completion, durably, only now that its scope is confirmed empty; without it
+            # the attempt stays unresolved (the soak's inventory fails it), and segments does not run on it
+            if not dec("g10_done", "scope_empty", wall_s=g10_s, ws=ws_rec(name)):
+                return "deferred"
         elif g10_py and "status" not in res["g10"]:
             res["g10"]["status"] = "G10 off (fallback C)" if g10_off.exists() else "G10 not run"
         kept = st["held"]

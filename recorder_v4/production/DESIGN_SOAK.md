@@ -304,6 +304,21 @@ che[ck ...]".  Both named gaps were real, and are fixed in revision 2 (#185r2):
   launch record, with the first sample no earlier than that record minus 2 s.  Tests: no launch record; a sample
   before the launch.
 
+**#185r2 (commit 0166b89): REVISE** (Astra, header-verified).  185-R1, R2 and R3 resolved; R4 resolved apart from
+one blocker.  My claim that both named #185r1 gaps were fixed was false: rejecting a PRESENT scope-alive record does
+not close the path where it is missing.
+- 185r2-R1: G10's evidence record is written before its empty-scope wait.  If the wrapper dies in that wait, or the
+  scope-alive record cannot be written, the earlier record completed the launch, and a later retry hid it.  Now:
+  - segments_unit writes `g10_done` (scope_empty, with the launch's ws) only after the wait confirms the scope is
+    empty; if that record cannot be written, the unit defers and segments does not run on that evidence;
+  - launch_inventory accepts only COMPLETING records, all written after confirmed emptiness: g10_done, a confirmed
+    stop or refusal (`deferred`, written only when the scope is gone), segments' result.  Completion is never
+    inferred from a missing scope-alive record; without a completing record the launch is pending until its
+    deadline, then fails, and another attempt's success does not complete it.
+  Tests: a pre-confirmation evidence record alone (pending, then failed), with a successful retry and its result
+  (still failed); a normal completion, an explicitly refused launch and a confirmed pressure stop (complete); g10_done
+  after the wait, and no segments launch when g10_done cannot be written.
+
 ## E1. Declaration (soak_declare.py), before the interval starts
 - Start conditions, checked and recorded.  Any failure means no declaration:
   - E0 done and still current (182-R7), read under aux_mem_watch's lock so no rollback can race it: `done`, no

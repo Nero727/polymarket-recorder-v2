@@ -837,8 +837,14 @@ def window_disposition(p: Paths, W: int, H: str, life: dict, res, rs: list, ex: 
     return {"window": W, "disposition": None, "owners": owners}
 
 
-STAGE_OF = {"g10": "g10", "g10_scope": "g10", "segments": "segments", "segments_scope": "segments",
-            "result": "segments"}
+STAGE_OF = {"g10": "g10", "g10_scope": "g10", "g10_done": "g10", "segments": "segments",
+            "segments_scope": "segments", "result": "segments"}
+# #185r2 R1: the records that complete a launch, all written only after its scope is confirmed empty: g10_done
+# (G10's normal completion; its g10 evidence record precedes the empty-scope wait and completes nothing), a confirmed
+# stop or refusal (`deferred`, written only when the scope is gone), and segments' result (after its wait)
+COMPLETES = {"g10": lambda x: x["stage"] == "g10_done" or (x["stage"] == "g10" and x.get("outcome") == "deferred"),
+             "segments": lambda x: x["stage"] == "result"
+             or (x["stage"] == "segments" and x.get("outcome") == "deferred")}
 SCOPE_PREFIX = {"g10": "rv4-g10-", "segments": "rv4-seg-"}
 
 
@@ -878,8 +884,11 @@ def ws_problem(r: dict, wsdef: dict, caps_b: dict, launch_t: Optional[float] = N
 
 
 def launch_inventory(dec: list, t0: float, t1: float, now: float, wsdef: dict) -> list:
-    """#185 R4: every launch record of the day (written before its stage starts; no record, no launch) needs a
-    terminal record of the same scope carrying its working-set evidence; a scope-alive record alone is not one."""
+    """#185 R4, #185r2 R1: every launch record of the day (written before its stage starts; no record, no launch)
+    needs a COMPLETING record of the same scope (COMPLETES: written after its scope was confirmed empty) carrying its
+    working-set evidence.  Any scope-alive record fails the launch.  Completion is never inferred from a missing
+    scope-alive record, and another attempt's success does not complete this one: without its completing record a
+    launch is pending until its deadline, then fails."""
     term: dict = {}
     for r in dec:
         sc = (r.get("ws") or {}).get("scope")
@@ -893,20 +902,18 @@ def launch_inventory(dec: list, t0: float, t1: float, now: float, wsdef: dict) -
         kind = r["stage"][:-len("_launch")]
         mine = [x for x in term.get(r.get("scope"), []) if STAGE_OF[x["stage"]] == kind]
         alive = [x for x in mine if x["stage"].endswith("_scope") or x.get("outcome") == "deferred_scope_alive"]
-        ends = [x for x in mine if x not in alive]
-        if alive:                                   # G10's record precedes the empty-scope wait (#185r1)
+        if alive:
             bad.append({"why": "the launch's scope was not confirmed empty (a scope-alive record)",
                         "scope": r.get("scope"), "attempt": r.get("attempt")})
             continue
-        if ends:
+        if any(COMPLETES[kind](x) for x in mine):
             continue
         if now < t + wsdef["max_stage_s"][kind] + 3600:
             bad.append({"pending": True, "scope": r.get("scope")})
         else:
-            alive = [x["stage"] for x in term.get(r.get("scope"), [])]
-            bad.append({"why": "an executed launch without its terminal working-set record"
-                        + (" (only a scope-alive record)" if alive else ""), "scope": r.get("scope"),
-                        "attempt": r.get("attempt")})
+            bad.append({"why": "an executed launch without its completing record (written after its scope was "
+                        "confirmed empty)", "scope": r.get("scope"), "attempt": r.get("attempt"),
+                        "records_of_the_scope": [x["stage"] for x in mine]})
     return bad
 
 

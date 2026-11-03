@@ -970,3 +970,18 @@ def test_185_every_launch_is_logged_first_and_no_log_means_no_launch(tmp_path, m
                 str(tmp_path / "b" / "reg.json"), now=NOW, clock=lambda: NOW, mem=Mem(), launcher=NO_SCOPE,
                 runner=runner, g10_py=None, alive=lambda n: False, sleep=lambda s: None)
     assert st == "deferred" and calls == []
+
+
+def test_185r2_g10_completes_only_after_its_scope_is_confirmed_empty(tmp_path, monkeypatch):
+    """#185r2 R1: g10_done follows the empty-scope wait; without it, segments does not run on that evidence."""
+    st, r = run(tmp_path, g10=True)
+    recs = [json.loads(x) for x in (tmp_path / "out" / "decisions.jsonl").read_text().splitlines()]
+    stages = [x["stage"] for x in recs]
+    assert stages.index("g10") < stages.index("g10_done") < stages.index("segments_launch")
+    done = recs[stages.index("g10_done")]
+    assert done["outcome"] == "scope_empty" and done["ws"]["scope"] == f"rv4-g10-{done['attempt']}.scope"
+    real = U.note
+    monkeypatch.setattr(U, "note", lambda out, rec: False if rec["stage"] == "g10_done" else real(out, rec))
+    st, r = run(tmp_path / "b", g10=True)
+    stages = [json.loads(x)["stage"] for x in (tmp_path / "b" / "out" / "decisions.jsonl").read_text().splitlines()]
+    assert st == "deferred" and r is None and "segments_launch" not in stages
