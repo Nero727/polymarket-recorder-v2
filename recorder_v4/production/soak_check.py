@@ -67,6 +67,7 @@ import calendar
 import gzip
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -817,11 +818,14 @@ def window_disposition(p: Paths, W: int, H: str, life: dict, res, rs: list, ex: 
             continue
         v, row = res(N)["view"], res(N)["rows"].get(W)
         tlo, thi = v.get("t_lo"), v.get("t_hi")
-        if not (isinstance(tlo, (int, float)) and isinstance(thi, (int, float)) and tlo <= thi):
+        if not (isinstance(tlo, (int, float)) and isinstance(thi, (int, float)) and math.isfinite(tlo)
+                and math.isfinite(thi) and tlo <= thi):
             continue
         reason = None if row is None else row.get("reason")
         if row is not None and (row.get("status") != "unvalidated" or reason not in ex["reasons"]):
             continue                                      # an independent failure is not excused
+        if row is None and ((res(N)["res"].get("segments") or {}).get("status") != "OK"):
+            continue                                      # an absent row only from an otherwise valid result
         if not (0 <= tlo - na <= ex["warmup_max_s"] and lo_r < tlo and hi_r <= thi):
             continue
         feeds = first_feed_evidence(p, N, sorted({hname(na), hname(tlo)}))
@@ -833,23 +837,69 @@ def window_disposition(p: Paths, W: int, H: str, life: dict, res, rs: list, ex: 
     return {"window": W, "disposition": None, "owners": owners}
 
 
-def ws_problem(r: dict, metric: str) -> Optional[str]:
-    """#183 (183-R3): the working-set evidence of one stage attempt record; None when it passes."""
+STAGE_OF = {"g10": "g10", "g10_scope": "g10", "segments": "segments", "segments_scope": "segments",
+            "result": "segments"}
+SCOPE_PREFIX = {"g10": "rv4-g10-", "segments": "rv4-seg-"}
+
+
+def ws_problem(r: dict, wsdef: dict, caps_b: dict) -> Optional[str]:
+    """#183, #185 R4: one stage attempt record's working-set evidence, bound to its own launch: the scope of this
+    attempt, valid samples, a non-negative maximum, the declared cap in exact bytes, and ordered sample times inside
+    the launch's interval (the record's time minus the stage's runtime limit and 600 s, plus 60 s); None when it
+    passes."""
     ws = r.get("ws")
     if not isinstance(ws, dict):
         return "no working-set evidence (a missing or legacy record)"
-    if ws.get("metric") != metric:
-        return f"working-set metric {ws.get('metric')!r}, not the declared {metric!r}"
+    if ws.get("metric") != wsdef["metric"]:
+        return f"working-set metric {ws.get('metric')!r}, not the declared {wsdef['metric']!r}"
+    kind = STAGE_OF.get(r.get("stage"))
+    want = f"{SCOPE_PREFIX.get(kind, '?')}{r.get('attempt')}.scope"
+    if ws.get("scope") != want:
+        return f"working-set evidence of another launch ({ws.get('scope')!r}, not {want!r})"
     if ws.get("launched") is False:
         return None if ws.get("reason") else "a no-launch record without its reason"
     if ws.get("launched") is not True:
         return "no record of this launch"
-    mx, cap, n = ws.get("max_b"), ws.get("cap_b"), ws.get("samples")
-    if not (type(n) is int and n >= 1 and type(mx) is int and type(cap) is int and cap > 0):
-        return "no valid working-set sample, or no cap"
+    mx, cap, n, a, b = ws.get("max_b"), ws.get("cap_b"), ws.get("samples"), ws.get("first_t"), ws.get("last_t")
+    if not (type(n) is int and n >= 1 and type(mx) is int and mx >= 0):
+        return "no valid working-set sample"
+    if type(cap) is not int or cap != caps_b.get(kind):
+        return f"cap {cap!r} B is not the declared {caps_b.get(kind)!r} B"
+    t = utc(r.get("utc"))
+    if not (t is not None and all(isinstance(x, (int, float)) and math.isfinite(x) for x in (a, b))
+            and t - wsdef["max_stage_s"][kind] - 600 <= a <= b <= t + 60):
+        return "working-set sample times not ordered inside the launch's interval"
     if mx >= cap:
         return "the sampled working set reached the cap"
     return None
+
+
+def launch_inventory(dec: list, t0: float, t1: float, now: float, wsdef: dict) -> list:
+    """#185 R4: every launch record of the day (written before its stage starts; no record, no launch) needs a
+    terminal record of the same scope carrying its working-set evidence; a scope-alive record alone is not one."""
+    term: dict = {}
+    for r in dec:
+        sc = (r.get("ws") or {}).get("scope")
+        if sc and r.get("stage") in STAGE_OF:
+            term.setdefault(sc, []).append(r)
+    bad = []
+    for r in dec:
+        t = utc(r.get("utc"))
+        if r.get("stage") not in ("g10_launch", "segments_launch") or t is None or not t0 <= t < t1:
+            continue
+        kind = r["stage"][:-len("_launch")]
+        ends = [x for x in term.get(r.get("scope"), []) if STAGE_OF[x["stage"]] == kind
+                and not x["stage"].endswith("_scope") and x.get("outcome") != "deferred_scope_alive"]
+        if ends:
+            continue
+        if now < t + wsdef["max_stage_s"][kind] + 3600:
+            bad.append({"pending": True, "scope": r.get("scope")})
+        else:
+            alive = [x["stage"] for x in term.get(r.get("scope"), [])]
+            bad.append({"why": "an executed launch without its terminal working-set record"
+                        + (" (only a scope-alive record)" if alive else ""), "scope": r.get("scope"),
+                        "attempt": r.get("attempt")})
+    return bad
 
 
 def check_pipeline(p: Paths, decl: dict, D: str, now: float) -> dict:
@@ -961,13 +1011,12 @@ def check_pipeline(p: Paths, decl: dict, D: str, now: float) -> dict:
     # working set per launched attempt (#183) and OOM kills per scope (183-R2)
     t0, t1 = day_t(D), day_t(D) + DAY
     kills, stops = {}, []
+    caps_b = {k: v << 20 for k, v in f3["caps_in_force_mib"].items()}
     for r in dec:
         t = utc(r.get("utc"))
-        if t is None or not t0 <= t < t1 or r.get("stage") not in ("g10", "segments", "result"):
+        if t is None or not t0 <= t < t1 or r.get("stage") not in STAGE_OF:
             continue
-        if r.get("stage") == "result" and "cap_mib" not in r and "ws" not in r:
-            continue                                    # a result without any stage record (nothing launched)
-        why = ws_problem(r, wsdef["metric"])
+        why = ws_problem(r, wsdef, caps_b)
         if why:
             bad.append({"why": why, "attempt": r.get("attempt"), "stage": r.get("stage"), "ws": r.get("ws")})
         w = r.get("ws") or {}
@@ -975,6 +1024,8 @@ def check_pipeline(p: Paths, decl: dict, D: str, now: float) -> dict:
                 and w["events"]["oom_kill"] > 0:
             kills.setdefault(w.get("scope"), []).append("memory.events")
         dec_rows.append(1)
+    for x in launch_inventory(dec, t0, t1, now, wsdef):
+        sts.append("pending") if x.get("pending") else bad.append(x)
     dd = p.samples / "daily" / D
     if read_bytes(dd / "done") is None:
         sts.append("pending") if now < t0 + 3 * DAY else \

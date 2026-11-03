@@ -54,7 +54,7 @@ KNOWN_ATTENTION = [{"manifest": "second/seals/20261024.json", "reason": "an expe
 PINS_179 = {"union_windows.py": "a2407f205de2392dce4787abc662790a552a245b4db0c111bc3556f43fa81d86",
             "rv4_research.py": "8165316387a2837b2f857e89bf53f8e5f38f086a6e1d02cf6f957c82b0b9388d",
             "rv4_summary.py": "be31dd8914d685fd0f0344e076585f732de403886c72d811ccd97df00bc7fc06",
-            "segments_unit.py": "9e6e62ad1ec567a99988bbcfec818718a8b35192bc9f69d70585f86628481bed"}  # + #183
+            "segments_unit.py": "6d0cb883771a31ea1556ebd3a4553d9d912034c771540c40672ae685b02e3a1c"}  # + #183/#185
 G10_OFF = Q / "segments" / "G10_OFF"
 USES = {"book_m": ["UP", "DN"], "trades_tape_main": ["UP", "DN"], "trades_tape_union": ["UP", "DN"],
         "binance_trades": [None]}
@@ -117,9 +117,14 @@ CRITERIA = {
                "definition": "the largest anon + kernel + shmem of the stage scope's memory.stat over polls every 2 s "
                              "(a sampled non-cache working-set proxy; kernel includes reclaimable memory; a spike "
                              "between polls is not seen); memory.peak stays recorded as cache-inclusive",
-               "rule": "every launched g10 or segments attempt record of the day has >= 1 valid sample and max_b < "
-                       "cap_b in exact bytes; an explicit no-launch record (with its reason) is exempt; a missing, "
-                       "malformed or legacy record fails (#183)"},
+               "rule": "every g10 or segments attempt record of the day carries the evidence of its OWN launch (the "
+                       "attempt's scope): >= 1 valid sample, max_b >= 0, cap_b equal to caps_in_force_mib in exact "
+                       "bytes, sample times ordered inside [record - max_stage_s - 600 s, record + 60 s], and max_b < "
+                       "cap_b; an explicit no-launch record (with its reason) is exempt; a missing, malformed, foreign "
+                       "or legacy record fails.  Every launch record (written before its stage starts; no record, no "
+                       "launch) needs a terminal record of its scope; a scope-alive record alone fails (#183, #185 R4)",
+               "max_stage_s": {"segments": 2400, "g10": 1800}},
+           "caps_in_force_mib": {"segments": 600, "g10": 800},
            "oom_scopes": ["rv4-seg-", "rv4-g10-", "rv4-union-", "run-r"],
            "zero_pipeline_oom_kills": "counted once per scope from the verified daily journal (unit results and "
                                       "kernel OOM records) and the launches' memory.events; zero OBSERVED kills, "
@@ -254,6 +259,64 @@ def e0_state(e0: Path = E0, rv4: Path = H / "rv4", sb: Path = SB_DIR, raw: Path 
         return observe()
 
 
+RZ_TOOL_SHA = "2a7f39cfad8300dea8113b3c5e0e2486284ead69af2e3d35612cc46574432a2c"   # rz_record.py as reviewed (#185)
+RZ_REQUIRED = ("host", "identity", "unit_dev", "unit_second", "old_dev", "old_second", "new_dev", "new_second",
+               "interrupted_work")
+
+
+def imds_type() -> Optional[str]:
+    import urllib.request
+    try:
+        tok = urllib.request.urlopen(urllib.request.Request(
+            "http://169.254.169.254/latest/api/token", method="PUT",
+            headers={"X-aws-ec2-metadata-token-ttl-seconds": "60"}), timeout=3).read().decode()
+        return urllib.request.urlopen(urllib.request.Request(
+            "http://169.254.169.254/latest/meta-data/instance-type",
+            headers={"X-aws-ec2-metadata-token": tok}), timeout=3).read().decode()
+    except OSError:
+        return None
+
+
+def resize_state(run: Callable = run_cmd, out: Path = OUT, itype: Callable = imds_type,
+                 caps: Optional[Callable] = None, meminfo: Path = Path("/proc/meminfo")) -> dict:
+    """#185 R3: the newest record made by the reviewed rz_record.py with every required check passed, bound to
+    this box's boot history (its old boot listed immediately before its new boot), and still true of the host now:
+    the same instance type, MemTotal >= 3500 MiB and the caps in force.  The resize's sessions need not be live."""
+    def doc_ok(d: dict) -> bool:
+        ch = d.get("checks") or {}
+        return (d.get("tool") == "rz_record.py" and d.get("tool_sha256") == RZ_TOOL_SHA and d.get("status") == "done"
+                and all((ch.get(k) or {}).get("ok") is True for k in RZ_REQUIRED))
+    recs = [(f, jload(f, {}) or {}) for f in sorted(out.glob("resize_*/summary.json"))]
+    good = [(f, d) for f, d in recs if doc_ok(d)]
+    if not good:
+        return {"ok": False, "decision": "approved", "why": "no record by the reviewed rz_record.py with every "
+                "required check passed", "records_seen": len(recs)}
+    f, d = good[-1]
+    rz = d.get("resize") or {}
+    try:
+        boots = [b.get("boot_id") for b in json.loads(run(["journalctl", "--list-boots", "-o", "json", "--no-pager"]))]
+    except Exception:  # noqa: BLE001
+        boots = []
+    i = boots.index(rz.get("new_boot")) if rz.get("new_boot") in boots else None
+    chained = i is not None and i > 0 and boots[i - 1] == rz.get("old_boot")
+    mem = next((int(x.split()[1]) // 1024 for x in meminfo.read_text().splitlines()
+                if x.startswith("MemTotal:")), None)
+    if caps is None:
+        sys.path.insert(0, str(Q))
+        import segments_unit as G                 # read-only: the caps the pipeline computes on this host
+        cap_now = list(G.stage_caps(G.host_mem_mib()))
+    else:
+        cap_now = caps()
+    want = [CRITERIA["f3"]["caps_in_force_mib"][k] for k in ("segments", "g10")]
+    now_type = itype()
+    ok = chained and now_type is not None and now_type == rz.get("instance_type") and isinstance(mem, int) \
+        and mem >= 3500 and cap_now == want
+    return {"ok": ok, "decision": "approved", "record": str(f), "record_sha256": SI.sha_file(f),
+            "boots_chained": chained, "instance_type_now": now_type, "mem_total_mib_now": mem, "caps_now_mib": cap_now,
+            "caps_declared_mib": want, "resize": rz, "deviations": d.get("deviations"),
+            "obligations": d.get("obligations")}
+
+
 def conditions(args, now: float, run: Callable = run_cmd) -> dict:
     c = {}
     c["e0_done"] = e0_state()
@@ -264,16 +327,8 @@ def conditions(args, now: float, run: Callable = run_cmd) -> dict:
     sf = newest(SAMPLES, "samples_*.jsonl")
     last = last_line(sf) if sf else None
     c["sampler_running"] = {"ok": bool(last) and now - last["t"] <= 180, "newest_t": (last or {}).get("t")}
-    if args.resize == "approved":                # #184r1 R4: the record, and the host as it is now
-        rz = sorted(OUT.glob("resize_*/summary.json"))
-        doc = (jload(rz[-1], {}) or {}) if rz else {}
-        mem = next((int(x.split()[1]) // 1024 for x in Path("/proc/meminfo").read_text().splitlines()
-                    if x.startswith("MemTotal:")), None)
-        c["resize"] = {"ok": doc.get("status") == "done" and isinstance(mem, int) and mem >= 3500,
-                       "decision": "approved", "record": str(rz[-1]) if rz else None,
-                       "record_sha256": SI.sha_file(rz[-1]) if rz else None, "mem_total_mib_now": mem,
-                       "resize": doc.get("resize"), "deviations": doc.get("deviations"),
-                       "obligations": doc.get("obligations")}
+    if args.resize == "approved":                # #184r1 R4, #185 R3: the authorized record, and the host now
+        c["resize"] = resize_state(run)
     else:
         c["resize"] = {"ok": True, "decision": args.resize,
                        "note": "F3 is measured on the 2 GiB host with the 300/500 MiB caps"}

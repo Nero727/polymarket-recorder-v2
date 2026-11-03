@@ -646,9 +646,11 @@ def free_bytes(p: Path) -> int:
     return shutil.disk_usage(str(p)).free
 
 
-def note(out_dir: Path, rec: dict) -> None:
+def note(out_dir: Path, rec: dict) -> bool:
     """One decision record appended to OUT_DIR/decisions.jsonl (QMS #137 P3, R5), rotated once at LOG_MAX_B (the
-    previous decisions.1.jsonl is replaced, so at most two files).  A failure to log never changes a decision."""
+    previous decisions.1.jsonl is replaced, so at most two files); True when it was written and fsynced.  A failure
+    to log never changes a decision, except a stage launch's own record: without it the stage is not launched
+    (#185 R4: no launch outside the inventory)."""
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
         p = out_dir / "decisions.jsonl"
@@ -657,8 +659,11 @@ def note(out_dir: Path, rec: dict) -> None:
         line = json.dumps({"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **rec}, default=str)
         with open(p, "a", encoding="utf-8") as fh:
             fh.write(line + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        return True
     except Exception:  # noqa: BLE001
-        pass
+        return False
 
 
 def fingerprint(sd: Path, names: list) -> dict:
@@ -694,14 +699,14 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
 
     st = {"held": False, "archived": False, "admission": None, "waited_s": 0}
 
-    def dec(stage: str, outcome: str, **kw) -> None:                  # QMS #137 P3, R5: one record per decision,
+    def dec(stage: str, outcome: str, **kw) -> bool:                  # QMS #137 P3, R5: one record per decision,
         rec = {"session": sid, "hour": hour, "attempt": tag, "stage": stage, "outcome": outcome, "reason": None,
                "admission": st["admission"], "fallback": None, "waited_s": st["waited_s"], "wall_s": None,
                "g10_evidence_held": st["held"],                       # always the same fields (#138)
                "g10_discarded": outcome in TERMINAL and st["held"] and not st["archived"],
                "unit_wall_s": round(time.monotonic() - t_unit, 1)}
         rec.update(kw)
-        note(out_dir, rec)
+        return note(out_dir, rec)
     hb, h, ha = hours_around(hour)
     h0 = calendar.timegm(time.strptime(hour, "%Y%m%d%H"))
     if now < h0 + 2 * 3600 + 120:
@@ -836,6 +841,8 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
             sw = (watch or StageWatch)(mem, name, swap_trial) if trial else mem
             pre = (launcher(name, g10_cap, G10_MAX_S, G10_TRIAL_SWAP_MIB) if swap_trial
                    else launcher(name, g10_cap, G10_MAX_S))
+            if not dec("g10_launch", "launching", scope=name + ".scope", cap_mib=g10_cap):
+                return "deferred"                                     # #185 R4: no launch outside the inventory
             rc, err, why, gone = runner(pre + [sys.executable, "-I", g10_py, package, str(view), str(evidence)],
                                         name, G10_MAX_S, sw, trial_stop if swap_trial else stopped)
             g10_s, w1 = round(time.monotonic() - t0, 1), clock()
@@ -882,7 +889,7 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
                 while alive(name):
                     if time.monotonic() > t_gone:
                         dec("g10_scope", "deferred_scope_alive", reason="the failed trial stage's scope still has a "
-                            "process", **tkw)
+                            "process", ws=ws_rec(name), **tkw)
                         return "deferred_scope_alive"
                     sleep(0.5)
                 dec("g10", "deferred", reason=f"swap trial: G10 exit {rc}; the trial is off, retried with the normal "
@@ -899,7 +906,8 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
             t_gone = time.monotonic() + SCOPE_GONE_S                  # #137 R1: the stage's scope must be empty
             while alive(name):
                 if time.monotonic() > t_gone:
-                    dec("g10_scope", "deferred_scope_alive", reason="the finished G10 stage's scope still has a process")
+                    dec("g10_scope", "deferred_scope_alive",
+                        reason="the finished G10 stage's scope still has a process", ws=ws_rec(name))
                     return "deferred_scope_alive"
                 sleep(0.5)
         elif g10_py and "status" not in res["g10"]:
@@ -959,6 +967,8 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
                                                          registry or "", str(out_prefix)]
         if kept:
             cmd += ["--g10-evidence", str(evidence)]
+        if not dec("segments_launch", "launching", scope=name + ".scope", cap_mib=SEG_CAP_MIB):
+            return "deferred"                                         # #185 R4: no launch outside the inventory
         t0 = time.monotonic()
         rc, err, why, gone = runner(cmd, name, RUN_MAX_S, mem, stopped)   # pressure rechecked just before launch
         seg_s = round(time.monotonic() - t0, 1)
@@ -970,7 +980,7 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
         while alive(name):
             if time.monotonic() > t_gone:
                 dec("segments_scope", "deferred_scope_alive", reason="the finished segments stage's scope still has a "
-                    "process", wall_s=seg_s)
+                    "process", wall_s=seg_s, ws=ws_rec(name))
                 return "deferred_scope_alive"
             sleep(0.5)
         seg = None

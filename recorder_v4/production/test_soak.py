@@ -685,22 +685,62 @@ def test_r3_acquisition_waiver_at_and_just_outside_the_declared_bounds(P):
 WSM = "ws_proxy_v1"
 
 
-@pytest.mark.parametrize("rec, why", [
-    ({"stage": "segments"}, "no working-set evidence"),                                  # legacy, no ws
-    ({"stage": "segments", "ws": ws_ok(metric="v0")}, "not the declared"),
-    ({"stage": "segments", "ws": {"metric": WSM, "launched": None, "reason": "x"}}, "no record of this launch"),
-    ({"stage": "segments", "ws": ws_ok(samples=0, max_b=None)}, "no valid working-set sample"),
-    ({"stage": "g10", "outcome": "failed 9", "ws": ws_ok(max_b=600 << 20)}, "reached the cap"),   # equality fails
-    ({"stage": "segments", "ws": {"metric": WSM, "launched": False}}, "without its reason"),
+WSDEF = SD.CRITERIA["f3"]["working_set"]
+CAPS_B = {k: v << 20 for k, v in SD.CRITERIA["f3"]["caps_in_force_mib"].items()}
+
+
+def rec(stage="segments", attempt="x", t=T0 + 100, **ws):
+    scope = ("rv4-g10-" if stage.startswith("g10") else "rv4-seg-") + attempt + ".scope"
+    cap = CAPS_B["g10" if stage.startswith("g10") else "segments"]
+    extra = {k: v for k, v in ws.items() if k != "ws"}
+    w = None if ws.get("ws") is False else ws_ok(**{"scope": scope, "cap_b": cap, **extra})
+    return {"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t)), "stage": stage, "attempt": attempt,
+            **({"ws": w} if w else {})}
+
+
+@pytest.mark.parametrize("r, why", [
+    (rec(ws=False), "no working-set evidence"),                                        # legacy, no ws
+    (rec(stage="result", ws=False), "no working-set evidence"),                        # a result without ws
+    (rec(metric="v0"), "not the declared"),
+    ({**rec(), "attempt": "y"}, "of another launch"),                                  # copied from another attempt
+    (rec(cap_b=900 << 20), "is not the declared"),                                     # an enlarged cap
+    (rec(max_b=-1), "no valid working-set sample"),
+    (rec(samples=0, max_b=None), "no valid working-set sample"),                       # a sub-poll launch
+    (rec(first_t=T0 + 30, last_t=T0 + 20), "not ordered"),                             # reversed
+    (rec(first_t=T0 - 4000, last_t=T0 + 20), "not ordered"),                           # an old sample
+    (rec(stage="g10", max_b=800 << 20), "reached the cap"),                            # equality fails
+    (rec(launched=None), "no record of this launch"),
 ])
-def test_183_working_set_evidence_fails_closed(rec, why):
-    assert why in C.ws_problem(rec, WSM)
+def test_185_working_set_evidence_is_bound_to_its_own_launch(r, why):
+    assert why in C.ws_problem(r, WSDEF, CAPS_B)
 
 
-def test_183_working_set_passes_below_the_cap_and_for_an_explicit_no_launch():
-    assert C.ws_problem({"stage": "segments", "ws": ws_ok(max_b=(600 << 20) - 1)}, WSM) is None
-    assert C.ws_problem({"stage": "result", "ws": {"metric": WSM, "launched": False, "reason": "no stage ran"}},
-                        WSM) is None
+def test_185_working_set_passes_for_its_own_launch_and_an_explicit_no_launch():
+    assert C.ws_problem(rec(max_b=(600 << 20) - 1), WSDEF, CAPS_B) is None
+    assert C.ws_problem(rec(events_terminal=False, events=None), WSDEF, CAPS_B) is None      # a vanished scope
+    nl = {**rec(stage="result"), "ws": {"metric": WSM, "scope": "rv4-seg-x.scope", "launched": False,
+                                        "reason": "no stage ran"}}
+    assert C.ws_problem(nl, WSDEF, CAPS_B) is None
+    nl["ws"].pop("reason")
+    assert "without its reason" in C.ws_problem(nl, WSDEF, CAPS_B)
+
+
+def test_185_every_launch_needs_its_terminal_record(P):
+    t = T0 + 100
+    launch = lambda a, stage="segments_launch": {"utc": rec(t=t)["utc"], "stage": stage, "attempt": a,  # noqa: E731
+                                                 "scope": f"rv4-seg-{a}.scope"}
+    alive = {**rec(stage="segments_scope", attempt="b"), "outcome": "deferred_scope_alive"}
+    rows = [launch("a"), rec(stage="result", attempt="a"),                            # launched and ended
+            launch("b"), alive,                                                       # only a scope-alive record
+            launch("c"),                                                              # its decision lost
+            launch("d"), {**rec(stage="segments", attempt="d", samples=0, max_b=None), "outcome": "deferred"},
+            launch("e"), rec(stage="result", attempt="e")]                            # d failed, e the retry
+    out = C.launch_inventory(rows, T0, T0 + 86400, LATE, WSDEF)
+    assert {x["scope"] for x in out if not x.get("pending")} == {"rv4-seg-b.scope", "rv4-seg-c.scope"}
+    assert any("only a scope-alive" in x["why"] for x in out if x["scope"] == "rv4-seg-b.scope")
+    assert all(x.get("pending") for x in C.launch_inventory(rows, T0, T0 + 86400, t + 600, WSDEF))
+    bad = [C.ws_problem(r, WSDEF, CAPS_B) for r in rows if r["stage"] in C.STAGE_OF]
+    assert bad.count(None) == 3 and any(b and "no valid" in b for b in bad)          # the retry does not cover d
 
 
 def test_183_oom_kills_counted_once_per_scope_union_included_and_runtime_stops_listed(P):
@@ -738,7 +778,8 @@ def restart_pipeline_world(P, warm=608, new_reason="not reported by segments", t
     NEW's view starts `warm` s later (set by the ledger feed's first record)."""
     S, na = T0 + 600, T0 + 605
     tlo = na + warm
-    write(P.raw / "dev" / f"session_{SID}" / "session_manifest.json", {"anchor_wall": T0 - 86400, "stopped_wall": S + 3})
+    write(P.raw / "dev" / f"session_{SID}" / "session_manifest.json",
+          {"anchor_wall": T0 - 86400, "stopped_wall": S + 3})
     write(P.raw / "dev" / f"session_{NEW}" / "session_manifest.json", {"anchor_wall": na})
     P.sb.mkdir(parents=True, exist_ok=True)
     (P.sb / f"session_boot_{D}.jsonl").write_text(json.dumps(
@@ -805,3 +846,29 @@ def test_184_session_hour_obligations_stay_with_exempt_windows_and_pending_befor
     (P.seg / f"session_{NEW}" / f"segments_{NEW}_{H0}.json").unlink()
     r = C.check_pipeline(P, decl(), D, T0 + 3600 + 3600)
     assert r["detail"]["stats"]["windows"].get("pending", 0) >= 1
+
+
+# ---------------------------------------------------------------- #185 R3: the declaration's resize condition
+def rz_doc(**over):
+    d = {"tool": "rz_record.py", "tool_sha256": SD.RZ_TOOL_SHA, "status": "done",
+         "checks": {k: {"ok": True} for k in SD.RZ_REQUIRED},
+         "resize": {"old_boot": "b1", "new_boot": "b2", "instance_type": "t3a.medium"}}
+    d.update(over)
+    return d
+
+
+def rz_state(tmp_path, doc, boots=("b0", "b1", "b2"), itype="t3a.medium", caps=(600, 800)):
+    write(tmp_path / "resize_20261103T200000Z" / "summary.json", doc)
+    (tmp_path / "meminfo").write_text("MemTotal:        3936496 kB\n")
+    return SD.resize_state(run=lambda a: json.dumps([{"boot_id": b} for b in boots]), out=tmp_path,
+                           itype=lambda: itype, caps=lambda: list(caps), meminfo=tmp_path / "meminfo")
+
+
+def test_185_only_the_reviewed_record_of_this_resize_satisfies_the_declaration(tmp_path):
+    assert rz_state(tmp_path / "a", rz_doc())["ok"]                                   # later restarts do not matter
+    assert not rz_state(tmp_path / "b", {"status": "done"})["ok"]                     # a legacy or minimal summary
+    assert not rz_state(tmp_path / "c", rz_doc(tool_sha256="0" * 64))["ok"]           # another tool version
+    assert not rz_state(tmp_path / "d", rz_doc(checks={"host": {"ok": True}}))["ok"]  # a required check missing
+    assert not rz_state(tmp_path / "e", rz_doc(), boots=("b1", "bx", "b2"))["ok"]     # not this resize's boots
+    assert not rz_state(tmp_path / "f", rz_doc(), itype="t3.small")["ok"]              # the host now differs
+    assert not rz_state(tmp_path / "g", rz_doc(), caps=(300, 500))["ok"]

@@ -261,6 +261,35 @@ pipeline scopes in the old boot's last two hours, none running at the shutdown);
 17:00:33.08, affected windows 16:45 and 17:00; pm reconstructed 16:48:38.068582 (+/- 0.0012 s) -> 16:50:29.312605
 (+/- 0.0003 s); aux pmb 16:48:38.331585 -> 16:50:26.169566, its other streams unknown, so its interval stays open.
 
+**#185 (commit 2fd69ac): REVISE** (Astra, header-verified).  Four required changes, answered in revision 1
+(#185r1); the record above is corrected by them:
+- 185-R1: the reconstruction is withdrawn.  The m-index's min_m/max_m are chunk extrema; nothing established that
+  they belong to the ordinal endpoints, the 1e-4 rate bound was not evidenced, and an empty step list for the old and
+  aux sessions was not evidence of no step.  My statement "the seal-to-index identity checked by gz sha256 and ordinal
+  endpoint" was also wrong: missing values compared equal and the index status was not required.  rz_record.py now
+  records only the main recorder's RECORDED view bounds (16:46:32.38 -> 17:00:33.08) and every other boundary as
+  unknown; the pm and pmb "reconstructed" times above are void.
+- 185-R2: the interrupted-work check now inventories, over [B - 24 h, the old boot's end] (B = the shutdown's start,
+  the earliest recorder "Stopping"), every pipeline scope and rv4 service unit (systemd's own records) and every cron
+  session; work running at B or ending at or after B is interrupted and keeps the summary incomplete.  The consumed
+  journal records are saved (gzip) with their sha256.  On the real resize: 695 units and 3,841 cron sessions seen,
+  none running at B.  (The earlier "58 scopes, none running" came from a check that counted a shutdown-time stop as
+  finished.)
+- 185-R3: the identity is joined from the evidence: the new boot is the current one and the old boot the one listed
+  before it; B from the units' records; the old sessions from session_boot's last record on the old boot, their
+  stopped_wall and gate times inside [B, the old boot's end]; the new sessions from its first record on the new
+  boot, anchored after the boot and within 120 s of the unit's "Started"; given sessions are only cross-checked.
+  soak_declare accepts a resize only from a record by the pinned rz_record.py (sha256 2a7f39cf) with every required
+  check passed, whose old boot is listed immediately before its new boot, while the instance type, MemTotal >= 3500
+  MiB and the caps 600/800 hold now; the resize's sessions need not be live.
+- 185-R4: see E2's working-set bullet: the evidence bound to its own launch (scope, cap, times, non-negative), a
+  durable launch record before every stage launch (no record, no launch), and every launch reconciled with its
+  terminal record; a scope-alive record alone fails; a result without ws fails.
+Non-blocking, adopted: window_disposition requires finite view bounds, and accepts an absent row only from a result
+whose segments status is OK.  The harness measures exclusion through the installer's last write, not its exit.
+Framing corrections, adopted: "11-03 validated" meant the window dispositions, not a passing pipeline criterion; the
+earlier resize `done` came from the flawed checks; the capacity claim stays open until the soak's evidence.
+
 ## E1. Declaration (soak_declare.py), before the interval starts
 - Start conditions, checked and recorded.  Any failure means no declaration:
   - E0 done and still current (182-R7), read under aux_mem_watch's lock so no rollback can race it: `done`, no
@@ -409,10 +438,15 @@ files and sha256.  A failure is never later turned into a pass.
     verified query counts (matches, or journalctl's empty result with no error); a failed query is recorded and
     retried, and without a verified snapshot the count is unknown: pending until D + 3 days, then a fault (182-R4).
     Runtime-limit stops are listed, and count only through missed deadlines.
-  - Working set (#183): every launched g10 or segments attempt record of D, over decisions.jsonl, its rotation
-    decisions.1.jsonl and every saved copy, deduplicated (182-R4), carries ws_proxy_v1 evidence: at least one valid
-    sample and max_b < cap_b in exact bytes.  An explicit no-launch record with its reason is exempt; a missing,
-    malformed or legacy record fails.  memory.peak stays recorded, as cache-inclusive.
+  - Working set (#183, #185 R4): every g10 or segments attempt record of D, over decisions.jsonl, its rotation
+    decisions.1.jsonl and every saved copy, deduplicated (182-R4), carries the ws_proxy_v1 evidence of its OWN
+    launch (the scope named by the record's attempt): at least one valid sample, max_b >= 0, cap_b equal to the
+    declared caps_in_force_mib in exact bytes, sample times ordered inside [record - the stage's runtime limit -
+    600 s, record + 60 s], and max_b < cap_b.  An explicit no-launch record with its reason is exempt; a missing,
+    malformed, foreign or legacy record fails.  Every stage launch is first recorded durably (segments_unit writes
+    `<stage>_launch` and launches only when that record is written), and each launch record needs a terminal record
+    of its scope with that evidence; a scope-alive record alone fails.  memory.peak stays recorded, as
+    cache-inclusive.
   - F1: no union republication of an hour whose contexts did not change.
   A deadline missed stays failed even when the job later recovers.
 - **Resources:**

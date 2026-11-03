@@ -1,52 +1,110 @@
-"""Tests of rz_record.py's boundary reconstruction (QMS #184r1 R1), on a fixture tree.
+"""Tests of rz_record.py (QMS #185 R2, R3): the interrupted-work inventory and the resize's identity, on stubbed
+journals and a fixture tree.
 Run: python -m pytest -q test_rz_record.py
 """
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import rz_record as R  # noqa: E402
 
-S = "1793567054_06dca8d3"
+B = 1793638118.0                                         # the shutdown's start
+OLD, NEW = "d2137d07", "e179f66e"
 
 
-def world(tmp_path, monkeypatch, gz="g1", last=200):
-    monkeypatch.setattr(R, "SEALS", tmp_path / "seals")
-    monkeypatch.setattr(R, "Q", tmp_path / "q")
-    (tmp_path / "seals" / "dev").mkdir(parents=True)
-    (tmp_path / "seals" / "dev" / "20261102.json").write_text(json.dumps({"sessions": {S: {"chunks": [
-        {"stream": "pm", "hour": "2026110216", "part": 4, "gz_sha256": "g0", "first_ordinal": 1, "last_ordinal": 99},
-        {"stream": "pm", "hour": "2026110216", "part": 5, "gz_sha256": "g1", "first_ordinal": 100,
-         "last_ordinal": 200}]}}}))
-    e = tmp_path / "q" / "mindex" / "dev" / f"session_{S}"
-    e.mkdir(parents=True)
-    (e / "pm_2026110216_005.json").write_text(json.dumps({"gz_sha256": gz, "first_ordinal": 100,
-                                                           "last_ordinal": last, "min_m": 10 ** 12,
-                                                           "max_m": 10 ** 12 + 5 * 10 ** 9}))
-    pairs = [[1000.0, 10 ** 12 + 8 * 10 ** 9, 0], [1000.000002, 10 ** 12 + 8 * 10 ** 9 + 1000, 0]]
-    return {"clocks_at_stop": {"pairs_wall_mono_ns_perf_ns": pairs}}
+def j(t, msg, **kw):
+    return {"__REALTIME_TIMESTAMP": str(int(t * 1e6)), "MESSAGE": msg, **kw}
 
 
-def test_the_last_market_chunk_is_reconstructed_through_the_sessions_own_clock_pair(tmp_path, monkeypatch):
-    m = world(tmp_path, monkeypatch)
-    b = R.reconstruct("dev", S, m, True, [])
-    assert b["status"] == "reconstructed" and b["chunk"] == "pm_2026110216_005.json" and b["ordinal"] == 200
-    assert abs(b["wall"] - 997.0) < 1e-6                              # 3 s before the pair
-    assert 0 < b["uncertainty_s"] < 0.001 and b["clock_domain"].startswith("CLOCK_MONOTONIC")
+def stub(monkeypatch, units=(), cron=(), recorder=None, started=None):
+    def journal(boot, *args, keep=""):
+        if "_PID=1" in args:
+            return list(units)
+        if "CRON" in args:
+            return list(cron)
+        if boot == NEW:
+            return [j(started or B + 105, "Started recorder")]
+        return list(recorder if recorder is not None else [j(B, "Stopping x"), j(B + 5, "x: Deactivated successfully."),
+                                                             j(B + 5, "Stopped x.")])
+    monkeypatch.setattr(R, "journal", journal)
 
 
-def test_a_chunk_the_index_does_not_match_stays_unknown(tmp_path, monkeypatch):
-    m = world(tmp_path, monkeypatch, gz="other")
-    assert R.reconstruct("dev", S, m, True, [])["status"] == "unknown"
-    m = world(tmp_path / "b", monkeypatch, last=199)                  # ordinal endpoint differs
-    assert R.reconstruct("dev", S, m, True, [])["status"] == "unknown"
-    assert R.reconstruct("dev", S, {}, True, [])["status"] == "unknown"   # no clock pairs
+@pytest.mark.parametrize("units, cron, hit", [
+    ([j(B - 60, "Started a.", UNIT="rv4-seg-a.scope"), j(B - 10, "rv4-seg-a.scope: Deactivated successfully.",
+                                                         UNIT="rv4-seg-a.scope")], [], False),
+    ([j(B - 60, "Started a.", UNIT="rv4-seg-a.scope"), j(B + 3, "Stopped rv4-seg-a.scope.", UNIT="rv4-seg-a.scope")],
+     [], True),                                                                 # stopped by the shutdown
+    ([j(B + 2, "rv4-union-b.scope: Failed with result 'signal'.", UNIT="rv4-union-b.scope")], [], True),   # older
+    ([j(B - 60, "Started c.", UNIT="run-rabc.scope")], [], True),               # never ended
+    ([], [j(B - 30, "pam_unix(cron:session): session opened", _PID=7),
+          j(B + 4, "pam_unix(cron:session): session closed", _PID=7)], True),  # a cron job cut by the shutdown
+    ([], [j(B - 30, "pam_unix(cron:session): session opened", _PID=8),
+          j(B - 29, "pam_unix(cron:session): session closed", _PID=8)], False),
+])
+def test_185_work_running_when_the_shutdown_began_is_interrupted(monkeypatch, units, cron, hit):
+    stub(monkeypatch, units=units, cron=cron)
+    c = {}
+    R.interrupted(c, {"B": B, "old": OLD})
+    assert c["interrupted_work"]["ok"] is (not hit)
 
 
-def test_a_clock_step_between_the_pair_and_the_boundary_widens_the_uncertainty(tmp_path, monkeypatch):
-    m = world(tmp_path, monkeypatch)
-    step = {"m_after": 10 ** 12 + 6 * 10 ** 9, "offset_change_s": 1.094}
-    b = R.reconstruct("dev", S, m, True, [step])
-    assert b["steps_crossed"] == [step] and b["uncertainty_s"] > 1.094
+def tree(tmp, monkeypatch, old_stop=B + 10, gate=(B, B + 10), new_anchor=B + 106):
+    monkeypatch.setattr(R, "SB", tmp / "sb")
+    monkeypatch.setattr(R, "RAW", tmp / "raw")
+    monkeypatch.setattr(R, "STOPS", tmp / "stops")
+    (tmp / "sb").mkdir()
+    rows = [{"t": B - 60, "boot_id": OLD, "units": {"recorder_v4": {"sessions": ["dev/session_o1"]},
+                                                     "recorder_v4_aux": {"sessions": ["second/session_o2"]}}},
+            {"t": B + 200, "boot_id": NEW, "units": {"recorder_v4": {"sessions": ["dev/session_n1"]},
+                                                      "recorder_v4_aux": {"sessions": ["second/session_n2"]}}},
+            {"t": B - 9000, "boot_id": "other", "units": {"recorder_v4": {"sessions": ["dev/session_x"]}}}]
+    (tmp / "sb" / "session_boot_20261102.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    for ns, o, n in (("dev", "o1", "n1"), ("second", "o2", "n2")):
+        for s, m in ((o, {"stopped_wall": old_stop}), (n, {"anchor_wall": new_anchor})):
+            (tmp / "raw" / ns / f"session_{s}").mkdir(parents=True)
+            (tmp / "raw" / ns / f"session_{s}" / "session_manifest.json").write_text(json.dumps(m))
+        (tmp / "stops" / ns / f"session_{o}").mkdir(parents=True)
+        (tmp / "stops" / ns / f"session_{o}" / "gate.json").write_text(
+            json.dumps({"pass": True, "stop_command_t": gate[0], "stopped_t": gate[1]}))
+    monkeypatch.setattr(R, "boots_of", lambda: ({"boot_id": OLD, "last_entry": (B + 12) * 1e6},
+                                                {"boot_id": NEW, "first_entry": (B + 100) * 1e6}))
+
+
+ARGS = SimpleNamespace(old_main=None, old_aux=None, new_main=None, new_aux=None)
+
+
+def test_185_the_resize_identity_is_joined_from_the_evidence(tmp_path, monkeypatch):
+    tree(tmp_path, monkeypatch)
+    stub(monkeypatch)
+    c = {}
+    idn = R.identity(c, ARGS)
+    assert c["identity"]["ok"] and idn["olds"] == {"dev": "o1", "second": "o2"} and idn["B"] == B
+    assert c["unit_dev"]["ok"] and c["unit_second"]["ok"]
+
+
+@pytest.mark.parametrize("kw, args", [
+    (dict(old_stop=B - 4000), ARGS),                                      # an unrelated, earlier clean stop
+    (dict(gate=(B - 9000, B - 8990)), ARGS),                              # another stop's gate
+    (dict(new_anchor=B + 50), ARGS),                                      # anchored before the new boot
+    ({}, SimpleNamespace(old_main="x", old_aux=None, new_main=None, new_aux=None)),   # a session given that is not it
+])
+def test_185_unrelated_or_mismatched_evidence_cannot_satisfy_the_identity(tmp_path, monkeypatch, kw, args):
+    tree(tmp_path, monkeypatch, **kw)
+    stub(monkeypatch)
+    c = {}
+    R.identity(c, args)
+    assert not c["identity"]["ok"] and c["identity"]["why"]
+
+
+def test_185_a_failure_record_of_a_recorder_unit_fails_its_unit_check(tmp_path, monkeypatch):
+    tree(tmp_path, monkeypatch)
+    stub(monkeypatch, recorder=[j(B, "Stopping x"), j(B + 4, "x: Main process exited, code=exited, status=3/NOTIMPL"),
+                                j(B + 5, "x: Failed with result 'exit-code'.")])
+    c = {}
+    R.identity(c, ARGS)
+    assert not c["unit_dev"]["ok"] and c["unit_dev"]["failure_records"]

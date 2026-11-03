@@ -948,3 +948,25 @@ def test_183_a_refused_launch_is_an_explicit_no_launch(tmp_path):
     rc, err, why, gone = U.run_watched(["true"], "rv4-seg-r", 10, Mem(pressure="MemAvailable 250 MiB below the 300 MiB "
                                                                            "reserve"), lambda why: None)
     assert rc is None and why and U.WS["rv4-seg-r"]["launched"] is False and "refused" in U.WS["rv4-seg-r"]["reason"]
+
+
+def test_185_every_launch_is_logged_first_and_no_log_means_no_launch(tmp_path, monkeypatch):
+    """#185 R4: the stage's own launch record precedes the launch; when it cannot be written nothing is launched."""
+    st, r = run(tmp_path, g10=True)
+    recs = [json.loads(x) for x in (tmp_path / "out" / "decisions.jsonl").read_text().splitlines()]
+    stages = [x["stage"] for x in recs]
+    assert stages.index("g10_launch") < stages.index("g10") and stages.index("segments_launch") < stages.index("result")
+    res = [x for x in recs if x["stage"] == "result"][0]
+    launch = [x for x in recs if x["stage"] == "segments_launch"][0]
+    assert res["ws"]["scope"] == launch["scope"] == f"rv4-seg-{res['attempt']}.scope"
+    real, calls = U.note, []
+    monkeypatch.setattr(U, "note", lambda out, rec: False if rec["stage"].endswith("_launch") else real(out, rec))
+
+    def runner(*a, **k):
+        calls.append(a)
+        return FAST(*a, **k)
+    sd = world(tmp_path / "b")
+    st = U.unit(sd, H, tmp_path / "b" / "out", "PKG", str(tmp_path / "b" / "segments_stub.py"),
+                str(tmp_path / "b" / "reg.json"), now=NOW, clock=lambda: NOW, mem=Mem(), launcher=NO_SCOPE,
+                runner=runner, g10_py=None, alive=lambda n: False, sleep=lambda s: None)
+    assert st == "deferred" and calls == []

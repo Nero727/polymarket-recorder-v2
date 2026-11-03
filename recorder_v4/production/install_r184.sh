@@ -25,9 +25,9 @@ old() { case $1 in
   soak_declare.py) echo 81ebf8960f4c3c946262f41fd4860025a3582002572e8e38427d9ec0d4a3aff8;;
   esac; }
 new() { case $1 in
-  segments_unit.py) echo 9e6e62ad1ec567a99988bbcfec818718a8b35192bc9f69d70585f86628481bed;;
-  soak_check.py) echo 8538a3b2093c089ec2064737d0a85071380eb14fabedf999288509d08a944559;;
-  soak_declare.py) echo 439f8cddf682dbeba3d67f09d442b720a1473543d357e39ede132428feef9719;;
+  segments_unit.py) echo 6d0cb883771a31ea1556ebd3a4553d9d912034c771540c40672ae685b02e3a1c;;
+  soak_check.py) echo 91b23d3b85b2749561679974b883cf6737d83561855821a47b1b42b98cb2142b;;
+  soak_declare.py) echo 1aefae071026c002e58a47ba480e9235b841b4b5a5ab7a702b296541a55db3be;;
   esac; }
 [ "$(id -u)" = 0 ] || { echo "STOP: run as root" >&2; exit 1; }
 sha() { sha256sum "$1" | cut -c1-64; }
