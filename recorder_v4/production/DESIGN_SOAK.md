@@ -178,9 +178,18 @@ passes; soak_declare --resize approved needs it):
 - both old sessions' G records and final manifests (the checks above); session_boot's first record of each new
   session on the new boot;
 - the first coverage hour of each new session `ok`;
-- steps 5-6 from evidence still on the box: the chunks of the old sessions' last hour are already deleted after the
-  Drive md5 check, so the per-feed interruption boundaries come from the coverage timelines of hours 2026110216/17
-  (built from those envelopes while they existed), with stopped_wall and anchor_wall as additional fields;
+- step 5 from evidence still on the box (#184r1, after Astra's partial #184 note: coverage timelines are availability,
+  not envelope timestamps).  The old sessions' last-hour chunks are already deleted after the Drive md5 check.  Per
+  recorder and stream:
+  - the old session's last envelope = the last chunk of the stream (ordinals from the day seal) and its max_m in the
+    m-index, mapped to wall time through the old session's own clock records (the manifest's clocks_at_stop);
+  - the new session's first envelope = its first chunk's min_m, mapped through the new session's clock records after
+    the post-boot chrony step (16:50:30, +1.094 s);
+  - each mapping's uncertainty is recorded, and a boundary whose chunk is unindexed or unmappable is unknown, never
+    estimated;
+  - the conservative envelope and the intersection, as in step 5;
+  - the coverage timelines of hours 2026110216/17, stopped_wall and anchor_wall are listed separately, as
+    availability fields only;
 - whether a pipeline scope was running at 16:48 (journal of the old boot), and every affected hour and window.
 The skipped steps are recorded as deviations, not repaired.  The resize precedes T0, so it is no soak fault.
 
@@ -196,17 +205,29 @@ resize hours (read-only):
 - At S4 (the main restarted at minute 4-9 of window W), W straddles both sessions and W + 900 falls in the new view's
   warm-up.  As written, F3(a)'s "every window validated" therefore fails at S4 by construction, although the data is
   captured.
-Proposal (E2, pipeline): a window of a dev session-hour is exempt from "validated" only when
-- a planned main restart r exists (the capture waiver's evidence: G passed, its one planned record), and
-- W + 930 > r.stop_command_t and W - 180 < r.new_start_t + WARMUP_S, with WARMUP_S = 1200 s declared (the measured
-  608 s plus a margin; the outcome poll's declared maximum gap is 960 s), and
-- its reason is exactly "not inside the view" or "not reported by segments".
-Such a window is listed as planned_restart validation exposure, per session, and stays in E5's denominators.  Every
-other window must validate, and in the exempt windows nothing else is excused: G10, deadlines and peaks still apply
-to the session-hour.  S4 then costs two dev windows of segments validation by design (W and W + 900).
-Questions: Q1 Is the bound right, or should WARMUP_S be measured per restart from the new view's start (t_lo in the
-segments result) and capped?  Q2 Is a deviation record the right treatment of the skipped resize steps, given that
-the stops were clean and gated and the resize precedes T0?
+- The present rule asks every dev session-hour (>= 60 s of overlap) for four validated windows, so ANY partial hour
+  fails by construction: the new session's hour 16 "misses" 16:00-16:30, which the old session validated.
+Proposal, revised as #184r1 after Astra's partial #184 note (an overlap with a restart does not prove that the restart
+caused the missing window).  The assessed-hour rule becomes per expected window W of each dev hour:
+- W must be `validated` in the result of a session whose lifetime (anchor_wall .. stopped_wall) contains
+  [W - 180, W + 930]; that session-hour's G10, deadline and peak obligations apply as before.  A window outside a
+  session's lifetime is not that session's to validate.
+- W may be exempt ONLY through a planned main restart r (the capture waiver's evidence: G passed, exactly one planned
+  record; old session O, new session N), and only by one of two causes, each proven from recorded fields:
+  - straddle: neither O's nor N's lifetime contains [W - 180, W + 930] (O.stopped_wall < W + 930 and N.anchor_wall >
+    W - 180), and no other session's does;
+  - warm-up: N's lifetime contains it, but N's result for W's hour has W - 180 < view.t_lo (so W is outside N's
+    view), with view.t_lo - N.anchor_wall <= WARMUP_MAX_S = 1020 s, declared (the outcome stream's declared maximum
+    gap, 960 s, plus 60 s; measured 608 s).  The reason must be "not reported by segments" or "not inside the
+    view".
+- Any other unvalidated window fails, including a warm-up longer than WARMUP_MAX_S and a straddle without a planned
+  restart.
+Exempt windows are listed as planned_restart validation exposure with their cause and fields, and stay in E5's
+denominators.  At S4 (the main restarted at minute 4-9 of W) that is W (straddle) and W + 900 (warm-up): two dev
+windows of segments validation, by design.
+Questions: Q1 Is the per-window rule with these two proven causes tight enough, and is WARMUP_MAX_S = 1020 s the
+right cap?  Q2 Is a deviation record the right treatment of the skipped resize steps, given that the stops were clean
+and gated and the resize precedes T0?
 
 ## E1. Declaration (soak_declare.py), before the interval starts
 - Start conditions, checked and recorded.  Any failure means no declaration:
