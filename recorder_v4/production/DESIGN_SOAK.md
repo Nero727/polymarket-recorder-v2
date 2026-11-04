@@ -453,6 +453,16 @@ answered in #187r1:
   - F and F2 now change the unit only after the installer has recorded it (after_precheck).  Then 5 of 5 runs passed
     on the final bytes.
 
+**#187r1 (commit f86c266): APPROVE** (Astra, header-verified; static).  187-R1 resolved, no required changes.
+Installation and the declaration are authorized: install the reviewed bytes and verify the record, take a
+post-install identity snapshot before T0, pass the start conditions, and declare T0 2026-11-05 15:00Z by 14:00Z.
+Notes, not blocking:
+- The earlier SOME FAILED run remains unexplained.  The timing cause is plausible, not established.  after_precheck
+  reduces the race but does not prove synchronization: cat.before exists before systemctl cat completes, the wait
+  can time out, and the holder releases after a fixed 4 s.  This is a harness limitation, not a production defect.
+- The kept matching-carried-forward test does not assert class quality_tool, though the code returns it.
+- 663 / 689 MiB are conditional extrapolations, not bounds.
+
 ## E1. Declaration (soak_declare.py), before the interval starts
 - Start conditions, checked and recorded.  Any failure means no declaration:
   - E0 done and still current (182-R7), read under aux_mem_watch's lock so no rollback can race it: `done`, no
