@@ -1,0 +1,16 @@
+{
+ "aborted_at": 1793820846.0884302,
+ "aborted_at_utc": "2026-11-04T19:34:06Z",
+ "decision": "operator, 2026-11-04 (chat): restart the test",
+ "declaration": "soak_declaration_1793804400.json",
+ "declaration_sha256": "482efaa1645aaf235819898aec4233cc6130594cc5b5ecb1b37490d2ae523905",
+ "moved_from": "/home/ubuntu/rv4prod_records/soak/soak_declaration_1793804400.json",
+ "moved_to": "/home/ubuntu/rv4prod_records/soak/aborted/soak_declaration_1793804400.json",
+ "no_soak_day_checked": true,
+ "reasons": [
+  "soak_check.py judges each UTC day from 00:00, not from T0: day 20261104 would fail on pre-T0 evidence (the 00:05 identity snapshot from before the #186 install; the 13:50 union timeout warning)",
+  "the main recorder's non-reclaimable memory was 89 MiB below its 527M MemoryMax at 19:20Z and falling about 2 MiB/h; at that rate the 40 MiB daily criterion fails on 11-05 and the limit is reached around 11-06; raising MemoryMax changes the declared configuration"
+ ],
+ "t0": 1793804400,
+ "tool": "abort_soak.py (operator decision)"
+}

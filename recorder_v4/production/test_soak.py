@@ -949,3 +949,127 @@ def test_185r2_a_g10_launch_completes_only_after_its_scope_was_confirmed_empty()
     normal = [launch("n"), ev("n"), done("n")]
     assert C.launch_inventory(refused + stopped + normal, T0, T0 + 86400, LATE, WSDEF) == []
     assert C.ws_problem(done("n"), WSDEF, CAPS_B, T0 + 1) is None
+
+
+# ---------------------------------------------------------------- #187: the declared interval, not the UTC day
+T15 = T0 + 15 * 3600                                                    # T0 at 15:00 UTC, as declared on 2026-11-04
+
+
+def decl15(**kw):
+    d = decl(**kw)
+    d["t0"] = T15
+    d["expected"]["hours"] = {ns: [hname(T15 + 3600 * k) for k in range(168)] for ns in ("dev", "second")}
+    return d
+
+
+def test_187_the_first_and_the_last_day_are_partial():
+    d = {"t0": T15}
+    day = lambda k: time.strftime("%Y%m%d", time.gmtime(T0 + k * 86400))  # noqa: E731
+    assert C.span(d, D) == (T15, T0 + 86400)
+    assert C.span(d, day(3)) == (T0 + 3 * 86400, T0 + 4 * 86400)
+    assert C.span(d, day(7)) == (T0 + 7 * 86400, T15 + 7 * 86400)
+    assert C.span(decl(), D) == (T0, T0 + 86400)                       # a T0 at 00:00: whole days, as before
+
+
+def test_187_identity_judges_the_snapshot_in_force_at_t0_and_later_ones_only(P):
+    items0 = {"code:rv4_quality/coverage.py": "a", "code:rv4prod/legacy_prune.py": "p"}
+    d = decl15(items=items0)
+    prev = time.strftime("%Y%m%d", time.gmtime(T0 - 86400))
+    write(P.identity / f"identity_{prev}T200000Z.json", {"t": T0 - 4 * 3600, "identity": "ID", "items": items0})
+    old = {"t": T0 + 300, "identity": "OLD", "items": {**items0, "code:rv4prod/legacy_prune.py": "q"}}
+    write(P.identity / f"identity_{D}T000500Z.json", old)                 # before the install, before T0
+    write(P.identity / f"identity_{D}T140500Z.json", {"t": T0 + 14 * 3600, "identity": "ID", "items": items0})
+    r = C.check_identity(P, d, D, T0 + 86400 + 60)
+    assert r["status"] == "pass", r["detail"]
+    assert [Path(e["path"]).name for e in r["evidence"][:-1]] == [f"identity_{D}T140500Z.json"]
+    (P.identity / f"identity_{D}T140500Z.json").unlink()                # then the 00:05 one is in force at T0
+    r = C.check_identity(P, d, D, T0 + 86400 + 60)
+    assert r["status"] == "fail" and r["class"] == "recorder_or_data"
+    write(P.identity / f"identity_{D}T140500Z.json", {"t": T0 + 14 * 3600, "identity": "ID", "items": items0})
+    write(P.identity / f"identity_{D}T200500Z.json", {**old, "t": T0 + 20 * 3600})   # a change after T0
+    assert C.check_identity(P, d, D, T0 + 86400 + 60)["status"] == "fail"
+
+
+def test_187_identity_still_needs_the_daily_snapshot_of_d(P):
+    items0 = {"code:rv4_quality/coverage.py": "a"}
+    prev = time.strftime("%Y%m%d", time.gmtime(T0 - 86400))
+    write(P.identity / f"identity_{prev}T200000Z.json", {"t": T0 - 4 * 3600, "identity": "ID", "items": items0})
+    r = C.check_identity(P, decl15(items=items0), D, T0 + 86400 + 60)    # in force, but no snapshot of D itself
+    assert r["status"] == "fail" and "no identity snapshot" in r["detail"]["why"]
+
+
+def test_187_health_resources_and_stops_ignore_evidence_before_t0(P):
+    union = "union: last run failed: exit 143 (timeout)"
+    P.health.mkdir(parents=True, exist_ok=True)
+    rows = [{"t": T0 + 13 * 3600, "warnings": [union]}, {"t": T15 + 100, "warnings": []}]
+    (P.health / "service_check.jsonl").write_text("".join(json.dumps(x) + "\n" for x in rows))
+    assert C.check_health(P, decl15(), D, T0 + 86400 + 60)["status"] == "pass"
+    rows.append({"t": T15 + 7200, "warnings": [union]})
+    (P.health / "service_check.jsonl").write_text("".join(json.dumps(x) + "\n" for x in rows))
+    assert C.check_health(P, decl15(), D, T0 + 86400 + 60)["status"] == "fail"
+
+    s = [{"t": T0 + 60 * k, "free_b": 20_000_000_000, "mem_available_mib": 900,
+          "units": {"recorder_v4": {"active": "active", "headroom_mib": 400}}} for k in range(1440)]
+    s[60]["units"]["recorder_v4"]["headroom_mib"] = 30                 # 01:00, before T0
+    P.samples.mkdir(parents=True, exist_ok=True)
+    f = P.samples / f"samples_{D}.jsonl"
+    f.write_text("".join(json.dumps(x) + "\n" for x in s))
+    r = C.check_resources(P, decl15(), D, T0 + 86400 + 60)
+    assert r["status"] == "pass" and r["detail"]["samples"] == 540, r["detail"]
+    s[960]["units"]["recorder_v4"]["headroom_mib"] = 30                # 16:00, after T0
+    f.write_text("".join(json.dumps(x) + "\n" for x in s))
+    assert C.check_resources(P, decl15(), D, T0 + 86400 + 60)["status"] == "fail"
+    s[960]["units"]["recorder_v4"]["headroom_mib"] = 400
+    f.write_text("".join(json.dumps(x) + "\n" for x in s[:900] + s[911:]))  # nothing from T0 until 15:11: an edge gap
+    assert "sampling gaps" in json.dumps(C.check_resources(P, decl15(), D, T0 + 86400 + 60)["detail"])
+
+    s[120]["units"]["recorder_v4"]["active"] = "inactive"              # 02:00, before T0
+    f.write_text("".join(json.dumps(x) + "\n" for x in s))
+    write(P.stops / "dev" / f"session_{SID}" / "gate.json", {"pass": False, "stop_command_t": T0 + 7200,
+                                                             "stopped_t": T0 + 7203})
+    assert C.check_stops(P, decl15(), D, T0 + 86400 + 7200)["status"] == "pass"
+    write(P.stops / "dev" / f"session_{SID}" / "gate.json", {"pass": False, "stop_command_t": T15 + 7200,
+                                                             "stopped_t": T15 + 7203})
+    assert C.check_stops(P, decl15(), D, T0 + 86400 + 7200)["status"] == "fail"
+
+
+def test_187_oom_kills_and_attempts_before_t0_are_not_the_soak_s(P):
+    d = P.samples / "daily" / D
+    d.mkdir(parents=True)
+    (d / "done").write_text("{}")
+    kill = "oom-kill:constraint=CONSTRAINT_MEMCG,oom_memcg=/system.slice/{},task=python3"
+    us = lambda t: str(int(t * 1e6))  # noqa: E731
+    lines = [{"MESSAGE": kill.format("rv4-seg-early.scope"), "__REALTIME_TIMESTAMP": us(T0 + 3600)},
+             {"MESSAGE": kill.format("rv4-seg-late.scope"), "__REALTIME_TIMESTAMP": us(T15 + 3600)},
+             {"MESSAGE": kill.format("rv4-seg-untimed.scope")}]
+    (d / "journal.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+    P.seg.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(T0 + 99))   # a bad attempt record before T0
+    (P.seg / "decisions.jsonl").write_text(json.dumps(
+        {"utc": stamp, "stage": "segments", "attempt": "x", "cap_mib": 600,
+         "ws": ws_ok(max_b=600 << 20, first_t=T0 + 99, last_t=T0 + 120)}) + "\n")
+    r = C.check_pipeline(P, decl15(), D, LATE)
+    assert r["detail"]["oom_kills"] == ["rv4-seg-late.scope", "rv4-seg-untimed.scope"]
+    assert not any("reached the cap" in b.get("why", "") for b in r["detail"]["bad"])
+
+
+def test_187_m_index_in_force_at_t0(P):
+    write(P.samples / "mindex_status" / f"status_{D}T010000Z.json",
+          {"needs_attention": [{"manifest": "dev/x", "reason": "new"}]})          # before T0, superseded
+    write(P.samples / "mindex_status" / f"status_{D}T140000Z.json", {"needs_attention": []})
+    assert "beyond the declared" not in json.dumps(C.check_index(P, decl15(), D, LATE)["detail"])
+    (P.samples / "mindex_status" / f"status_{D}T140000Z.json").unlink()
+    assert "beyond the declared" in json.dumps(C.check_index(P, decl15(), D, LATE)["detail"])
+
+
+def test_187_day_files_are_per_declaration_and_another_declaration_s_file_is_never_touched(P):
+    d = decl15()
+    C.check_day(P, d, D, LATE, "sha-a")
+    f = P.soak / f"checks_{T15}" / f"day_{D}.json"
+    assert json.loads(f.read_text())["declaration_sha256"] == "sha-a"
+    before = f.read_bytes()
+    with pytest.raises(RuntimeError):
+        C.check_day(P, d, D, LATE + 60, "sha-b")
+    assert f.read_bytes() == before
+    C.check_day(P, decl(), D, LATE, "sha-c")                            # another T0: its own directory
+    assert (P.soak / f"checks_{T0}" / f"day_{D}.json").is_file() and f.read_bytes() == before

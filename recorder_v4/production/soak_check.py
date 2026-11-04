@@ -1,10 +1,13 @@
 """soak_check.py -- the daily criteria of a declared soak (DESIGN_SOAK.md E2; #180r1; the capture amendment #182d;
 revised for #182 R1-R6).
 
-For one UTC day D of the declared interval it writes OUT/day_<D>.json: per criterion `pass`, `fail` or `pending`,
-its S5 class (recorder_or_data | quality_tool), its detail and the evidence it read (path and sha256), plus the
-declaration's sha256.  A failure is never later turned into a pass, and every earlier failure record is kept in the
-criterion's history.  It reads evidence only, never acts.  Criteria (the declaration's parameters):
+For one UTC day D of the declared interval it writes OUT/checks_<T0>/day_<D>.json (one directory per declaration; a
+day file of another declaration is never touched, #187): per criterion `pass`, `fail` or `pending`, its S5 class
+(recorder_or_data | quality_tool), its detail and the evidence it read (path and sha256), plus the declaration's
+sha256.  A failure is never later turned into a pass, and every earlier failure record is kept in the criterion's
+history.  It reads evidence only, never acts.  D is judged only inside the declared interval [T0, T0 + 168 h) (#187:
+the first and the last day are partial when T0 is not 00:00 UTC); day-level products made after D ends (seals,
+index, uploads, stage 3, the daily journal collection) stay whole-day.  Criteria (the declaration's parameters):
   capture   per namespace and hour of D (#182 R1): a coverage file of that namespace and hour (pending until the hour
             end + 8 h) with a readable registry; every session intersecting the hour by its manifest (anchor_wall ..
             stopped_wall, at least 60 s inside the hour), observed by session_boot in it or stopped in it, present
@@ -225,6 +228,40 @@ def hour_t(h: str) -> int:
 
 def day_t(d: str) -> int:
     return calendar.timegm(time.strptime(d, "%Y%m%d"))
+
+
+SOAK_S = 168 * 3600     # the declared interval [T0, T0 + 168 h) (soak_declare.py declares range(168) expected hours)
+
+
+def span(decl: dict, D: str) -> tuple:
+    """#187: the part of the UTC day D inside the declared interval [T0, T0 + 168 h).  With T0 not at 00:00 UTC the
+    first and the last soak day are partial: evidence of D outside the interval (before T0, or from its end on) is not
+    the soak's and is never judged.  Day-level products of D (its seals, index, uploads, stage 3 and the daily journal
+    collection) are made after D ends, inside the interval, and stay whole-day."""
+    t0 = decl["t0"]
+    return max(day_t(D), t0), min(day_t(D) + DAY, t0 + SOAK_S)
+
+
+def snap_t(f: Path) -> Optional[float]:
+    """The time in a snapshot's name (identity_<YYYYmmddTHHMMSSZ>.json, status_<...>.json); None if it has none."""
+    m = re.search(r"_(\d{8}T\d{6}Z)\.json$", f.name)
+    return calendar.timegm(time.strptime(m.group(1), "%Y%m%dT%H%M%SZ")) if m else None
+
+
+def in_force(files: list, a: float, b: float) -> list:
+    """#187: the snapshots in force during [a, b): the last one before a (carried forward), every one in [a, b), and
+    every one whose name gives no time (judged, never dropped)."""
+    timed = sorted((snap_t(f), f) for f in files if snap_t(f) is not None)
+    return ([f for t, f in timed if t < a][-1:] + [f for t, f in timed if a <= t < b]
+            + [f for f in files if snap_t(f) is None])
+
+
+def journal_t(r: dict) -> Optional[float]:
+    """A journal record's time (__REALTIME_TIMESTAMP, microseconds); None if absent or invalid."""
+    try:
+        return int(r["__REALTIME_TIMESTAMP"]) / 1e6
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def hname(t: float) -> str:
@@ -597,7 +634,7 @@ def check_capture(p: Paths, decl: dict, D: str, now: float) -> dict:
 
 # ---------------------------------------------------------------- stops
 def check_stops(p: Paths, decl: dict, D: str, now: float) -> dict:
-    t0, t1 = day_t(D), day_t(D) + DAY
+    t0, t1 = span(decl, D)                                      # inside the declared interval only (#187)
     bad, ok, evidence = [], [], []
     windows = {u: [] for u in UNIT_OF.values()}
     for ns in ("dev", "second"):
@@ -619,6 +656,8 @@ def check_stops(p: Paths, decl: dict, D: str, now: float) -> dict:
     sf = p.samples / f"samples_{D}.jsonl"
     evidence.append(ev(sf))
     for s in jsonl(sf):
+        if not t0 <= s.get("t", 0) < t1:
+            continue
         for u, v in (s.get("units") or {}).items():
             if v.get("active") != "active" and not any(a <= s["t"] <= b for a, b in windows.get(u, [])):
                 inactive.append({"t": s["t"], "unit": u, "active": v.get("active")})
@@ -670,14 +709,13 @@ def check_index(p: Paths, decl: dict, D: str, now: float) -> dict:
                 else:
                     bad.append({"chunk": f"{ns}/{sid}/{name}", "why": "not indexed ok within 24 h of the seal"})
     known = decl["criteria"]["mindex_known_attention"]
-    t0 = day_t(D)
+    a, b = span(decl, D)
     snaps = globbed(p.samples / "mindex_status", "status_*.json")
-    before = [f for f in snaps if f.name < f"status_{D}T"]
-    in_force = before[-1:] + [f for f in snaps if f.name.startswith(f"status_{D}T")]   # carried forward (#182 R4)
-    if not in_force and now >= t0 + DAY:
+    forced = in_force(snaps, a, b)                  # carried forward (#182 R4), inside the interval (#187)
+    if not forced and now >= b:
         bad.append({"why": "no m-index status snapshot in force during the day"})
     new = []
-    for f in in_force:
+    for f in forced:
         evidence.append(ev(f))
         for x in (jload(f, {}) or {}).get("needs_attention") or []:
             k = {"manifest": x.get("manifest"), "reason": x.get("reason")}
@@ -1024,8 +1062,8 @@ def check_pipeline(p: Paths, decl: dict, D: str, now: float) -> dict:
                 (sts.append("pending") if now < due else
                  bad.append({"session_hour": f"{sid}/{H}", "why": "no complete union result by the close + 24 h"
                              + ("" if vs else " (no union file)")}))
-    # working set per launched attempt (#183) and OOM kills per scope (183-R2)
-    t0, t1 = day_t(D), day_t(D) + DAY
+    # working set per launched attempt (#183) and OOM kills per scope (183-R2), inside the interval (#187)
+    t0, t1 = span(decl, D)
     kills, stops = {}, []
     caps_b = {k: v << 20 for k, v in f3["caps_in_force_mib"].items()}
     launched_at = {x.get("scope"): utc(x.get("utc")) for x in dec
@@ -1046,10 +1084,13 @@ def check_pipeline(p: Paths, decl: dict, D: str, now: float) -> dict:
         sts.append("pending") if x.get("pending") else bad.append(x)
     dd = p.samples / "daily" / D
     if read_bytes(dd / "done") is None:
-        sts.append("pending") if now < t0 + 3 * DAY else \
+        sts.append("pending") if now < day_t(D) + 3 * DAY else \
             bad.append({"why": "no verified daily journal snapshot (collection failed or missing)"})
     else:
         for r in jsonl(dd / "journal.jsonl"):
+            jt = journal_t(r)
+            if jt is not None and not t0 <= jt < t1:
+                continue                                        # outside the interval (#187); no time: counted
             msg, unit = str(r.get("MESSAGE") or ""), str(r.get("UNIT") or r.get("_SYSTEMD_UNIT") or "")
             if "Failed with result 'oom-kill'" in msg and PIPELINE_UNITS.match(unit):
                 kills.setdefault(unit, []).append("unit result")
@@ -1069,8 +1110,8 @@ def check_pipeline(p: Paths, decl: dict, D: str, now: float) -> dict:
 # ---------------------------------------------------------------- resources, identity, health
 def check_resources(p: Paths, decl: dict, D: str, now: float) -> dict:
     c = decl["criteria"]["resources"]
-    t0, t1 = day_t(D), day_t(D) + DAY
-    fp = p.samples / f"samples_{time.strftime('%Y%m%d', time.gmtime(t0 - DAY))}.jsonl"
+    t0, t1 = span(decl, D)                                      # inside the declared interval only (#187)
+    fp = p.samples / f"samples_{time.strftime('%Y%m%d', time.gmtime(day_t(D) - DAY))}.jsonl"
     fc = p.samples / f"samples_{D}.jsonl"
     s = sorted(jsonl(fp) + jsonl(fc), key=lambda x: x["t"])
     day = [x for x in s if t0 <= x["t"] < t1]
@@ -1121,8 +1162,11 @@ def check_identity(p: Paths, decl: dict, D: str, now: float) -> dict:
     """#182 R6: the inventory delta decides; only a reviewed quality-tool-only change may continue."""
     want, items0 = decl["configuration"]["identity"], decl["configuration"]["items"]
     dispositions = jload(p.soak / "deviations.json", {}) or {}
+    a, b = span(decl, D)
     t1 = day_t(D) + DAY
-    files = globbed(p.identity, f"identity_{D}T*.json")
+    every = globbed(p.identity, "identity_*T*.json")
+    files = in_force(every, a, b)               # the snapshot in force at a and every later one before b (#187)
+    daily = [f for f in every if f.name.startswith(f"identity_{D}T")]     # the poller's daily snapshot of D
     snaps = [(f, jload(f, {}) or {}) for f in files]
     dev, fatal, undisposed = [], [], []
     for f, s in snaps:
@@ -1141,9 +1185,10 @@ def check_identity(p: Paths, decl: dict, D: str, now: float) -> dict:
         if not (isinstance(d, dict) and d.get("disposition") == "quality_tool_reviewed"
                 and isinstance(d.get("review"), str) and d["review"].strip()):
             undisposed.append(rec)
-    if not snaps and now >= t1:
-        return result("fail", "quality_tool", {"why": "no identity snapshot of the day"})
-    st = "fail" if fatal or undisposed else "pending" if now < t1 else "pass"
+    if (not daily or not snaps) and now >= t1:
+        return result("fail", "quality_tool", {"why": "no identity snapshot of the day"},
+                      [ev(f) for f in files] + [ev(p.soak / "deviations.json")])
+    st = "fail" if fatal or undisposed else "pending" if now < max(b, t1) else "pass"
     return result(st, "recorder_or_data" if fatal else "quality_tool",
                   {"deviations": dev, "fatal": fatal, "undisposed": undisposed, "snapshots": len(snaps)},
                   [ev(f) for f in files] + [ev(p.soak / "deviations.json")])
@@ -1151,7 +1196,7 @@ def check_identity(p: Paths, decl: dict, D: str, now: float) -> dict:
 
 def check_health(p: Paths, decl: dict, D: str, now: float) -> dict:
     allow = {a["warning"] for a in decl["criteria"]["service_check_allowed_warnings"]}
-    t0, t1 = day_t(D), day_t(D) + DAY
+    t0, t1 = span(decl, D)                                      # inside the declared interval only (#187)
     files = [p.health / "service_check.jsonl"] + globbed(p.samples / "daily", "*/service_check.jsonl")
     recs = {}
     for f in files:
@@ -1179,8 +1224,11 @@ def check_day(p: Paths, decl: dict, D: str, now: float, decl_sha: Optional[str] 
             v = fn()
         v["evidence"] = r.evidence()            # every input read, by the bytes consumed (#182r1 R2)
         crit[k] = v
-    out_f = p.soak / f"day_{D}.json"
-    old = (jload(out_f, {}) or {}).get("criteria") or {}
+    out_f = p.soak / f"checks_{decl['t0']}" / f"day_{D}.json"        # one directory per declaration (#187)
+    prev = jload(out_f, {}) or {}
+    if prev and prev.get("declaration_sha256") != decl_sha:
+        raise RuntimeError(f"{out_f} belongs to another declaration ({prev.get('declaration_sha256')}); not touched")
+    old = prev.get("criteria") or {}
     for k, v in crit.items():                                   # failures are never lost or turned into a pass
         o = old.get(k) or {}
         hist = list(o.get("history") or [])
@@ -1199,13 +1247,13 @@ def check_day(p: Paths, decl: dict, D: str, now: float, decl_sha: Optional[str] 
            "criteria": crit, "status": worst(*(v["status"] for v in crit.values())),
            "s5": {"recorder_or_data_faults": s5,
                   "decision": "the soak FAILS (declare again after the fix)" if s5 else "continue"}}
-    p.soak.mkdir(parents=True, exist_ok=True)
+    out_f.parent.mkdir(parents=True, exist_ok=True)
     data = json.dumps(doc, indent=1, sort_keys=True, default=str) + "\n"
     tmp = out_f.with_name("." + out_f.name + ".tmp")
     tmp.write_text(data)
     os.replace(tmp, out_f)
     if p.health.is_dir():
-        (p.health / f"soak_{out_f.name}").write_text(data)
+        (p.health / f"soak_{decl['t0']}_{out_f.name}").write_text(data)
     return doc
 
 

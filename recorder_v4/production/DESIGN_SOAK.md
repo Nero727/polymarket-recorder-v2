@@ -368,6 +368,62 @@ installer adaptation and the pruning rule have no blocker.  Two required changes
 - 186-R2: check_resources records a failure for every sample whose free_b is missing, null, non-integer, boolean or
   negative, whatever the valid samples show.  Tests: each of those kinds fails; the exact-margin case still passes.
 
+**#187 (2026-11-04): the soak declared for T0 2026-11-04T15:00Z is aborted; two fixes before it is declared again.**
+The operator decided after my status check at 19:20Z ("Restart the test").  The record is
+soak/aborted/soak_aborted_1793804400.json; the declaration was moved there, not deleted.  No soak day had been
+checked.
+- Found 1, the checker: soak_check judged each UTC day from 00:00, not from T0.
+  - A read-only run of the criteria on 11-04 at 19:30Z gave two failures, both on evidence from before T0:
+    - identity failed (recorder_or_data) on the 00:05 snapshot, taken before the #186 install;
+    - health failed on "union: last run failed: exit 143 (timeout)" at 13:50.
+  - The 04:40 run would have written day 20261104 as failed, and a failure is never later turned into a pass.
+  - The fixture's T0 is at 00:00, so the tests could not show it.
+  - Also, day files were named by D only: a later declaration's day file could inherit an aborted one's failures.
+- Fix 1, soak_check.py:
+  - span(decl, D) = [max(D 00:00, T0), min(D + 24 h, T0 + 168 h)).  The criteria that use it:
+    - stops;
+    - resources;
+    - health;
+    - the pipeline's attempt records and its journal OOM kills (by __REALTIME_TIMESTAMP; a record without one is
+      counted);
+    - identity;
+    - m-index status.
+  - Identity and m-index judge the snapshot in force at the span's start (the last one before it, carried forward)
+    and every later one before its end.  Identity still requires the poller's daily snapshot of D.
+  - Unchanged:
+    - capture and the per-window rule are already by declared hours;
+    - seals, the chunk index, uploads, stage 3 and the daily journal collection are day-level products, made after
+      D ends, and stay whole-day.
+  - Day files go to soak/checks_<T0>/day_<D>.json; the health copy is soak_<T0>_day_<D>.json.  A file with another
+    declaration's sha256 stops the run and is never touched.
+- Found 2, the main's memory:
+  - The main's non-reclaimable memory (anon + kernel + shmem) grew from about 70 MiB at its start (11-02 16:50, the
+    resize) to 438 MiB of its 527M MemoryMax by 11-04 19:20, a headroom of 89 MiB.
+  - It fell 52 MiB in the last 24 h, about 2 MiB/h in the last 12 h.
+  - The previous long session (rev6e, 10-22..11-01) crossed 100 MiB of headroom at about the same age.  It then
+    levelled off at 57-60 MiB over 8 days.  Its steady-state code is the same: rev 7 changed only shutdown timing and
+    close-frame logging.  This session fell about 5x faster at the same level.
+  - This is not labelled a leak: the cause is not established.
+  - At the current rate, the 40 MiB daily criterion fails on 11-05 and the limit is reached around 11-06, before the
+    S4 restart at T0 + 84 h.  Raising the limit changes the declared configuration.
+- Fix 2, recorder_v4.service MemoryMax 527M -> 1024M:
+  - Set with systemctl set-property, live, no restart (the #163r1 CPUWeight pattern).  The drop-in is
+    /etc/systemd/system.control/recorder_v4.service.d/50-MemoryMax.conf.
+  - The budget on 3844 MiB:
+    - main 1024, aux 200, wslag 50;
+    - the stage caps 600/800, serialized by the heavy lock;
+    - the hourly 200-300 MiB scopes.
+    MemAvailable's minimum on 11-04 was 2391 MiB, with the main pinned at its limit.
+  - After the certificate, a return to t3.small needs 527M again.  It is lowered only after a main restart: lowering
+    below the main's use risks an OOM kill, and the installer refuses it above 527M - 40 MiB.
+- Built: soak_check.py f45405af, install_r187.sh, test_install_r187.sh.  Rollback: install_r187.sh --rollback.
+- Tests:
+  - test_soak.py: 78 pass, 7 of them new.  Six of the new ones fail on the old checker; the seventh guards the daily
+    identity snapshot.
+  - test_install_r187.sh, on the box as root against the real systemd with a scratch unit: ALL PASS.  Cases: success;
+    rollback; an existing drop-in; a failed import; a failed set-property; a restart inside the lock; a refused
+    lowering; the worker killed after set-property.
+
 ## E1. Declaration (soak_declare.py), before the interval starts
 - Start conditions, checked and recorded.  Any failure means no declaration:
   - E0 done and still current (182-R7), read under aux_mem_watch's lock so no rollback can race it: `done`, no
@@ -431,8 +487,10 @@ installer adaptation and the pruning rule have no blocker.  Two required changes
 ## E2. Daily criteria (soak_check.py), per soak day D
 It runs at 04:30 the next day (after seals, sync and stage 3), and again after each later deadline of D's evidence:
 the labels of D's last hour are due at D 00:00 + 52 h, and union criteria are due 24 h after their sessions close
-(revisited until resolved).  It writes soak/day_<D>.json: per criterion pass, fail or pending, with its evidence
-files and sha256.  A failure is never later turned into a pass.
+(revisited until resolved).  It writes soak/checks_<T0>/day_<D>.json (one directory per declaration; another
+declaration's file is never touched, #187): per criterion pass, fail or pending, with its evidence files and sha256.
+A failure is never later turned into a pass.  D is judged only inside the declared interval [T0, T0 + 168 h) (#187):
+with T0 at 15:00, the first and the last day are partial.
 - **Capture, reconciled per namespace and expected hour H against EVERY session (180-R4).**
   - The sessions of H are every session whose capture span intersects H, together with every lifecycle in L or
     session_boot that was alive in H.  A lifecycle without a session, or a session without coverage for an hour it
