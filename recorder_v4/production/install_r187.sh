@@ -10,9 +10,11 @@
 #      memory.max now, and a persistent drop-in /etc/systemd/system.control/recorder_v4.service.d/50-MemoryMax.conf;
 #      the pattern of apply_recorder_cpuweight.sh, #163r1).  On this t3a.medium (3844 MiB) the main's non-reclaimable
 #      memory (anon + kernel + shmem) reached 438 MiB of 527 MiB 2.1 days after its start (2026-11-04 19:20Z).
-# Before any change (outside and again inside the lock): the main is active; its MainPID, InvocationID,
-# ActiveEnterTimestamp and NRestarts, its MemoryMax setting, its live memory.max (both OLD_B), its drop-in paths (no
-# 50-MemoryMax) and its `systemctl cat` text are read and recorded; otherwise nothing changes.  After: the live
+# Before any change: the main is active; its MainPID, InvocationID, ActiveEnterTimestamp and NRestarts, its MemoryMax
+# setting, its live memory.max (both OLD_B), its drop-in paths (no 50-MemoryMax) and its `systemctl cat` text are
+# read and recorded; otherwise nothing changes.  Inside the lock, before the first change, it is active again with
+# the same identity, setting, live value and `systemctl cat` text (every drop-in path and its content), and no
+# 50-MemoryMax drop-in; otherwise nothing changes (187 note).  After: the live
 # memory.max and the setting read NEW_B, the drop-in holds MemoryMax=NEW_B, and the main's identity is unchanged.
 # The #186 pattern for the file: THIS process holds fd 7 = $Q/.heavy.lock from before the first change until it
 # exits; pinned old and new files, the replaced file backed up and verified.  Any failure after the first change, or
@@ -39,7 +41,7 @@ old() { case $1 in
   soak_check.py) echo eeaf61cc1d8ad45a5ff7300d727546670154af8f6bddb8a508a588f9e66667d9;;
   esac; }
 new() { case $1 in
-  soak_check.py) echo f45405afed6a4c29207c5bf7a087d02270c29829bb75ce9116c2835f439d79de;;
+  soak_check.py) echo 3171480ac3149015c54f81130686aa4bcd7aeb3ff4df04caf7445a907513cbc8;;
   esac; }
 [ "$(id -u)" = 0 ] || { echo "STOP: run as root" >&2; exit 1; }
 sha() { sha256sum "$1" | cut -c1-64; }
@@ -49,9 +51,10 @@ cgdir() { local cg; cg=$(systemctl show $UNIT -p ControlGroup --value) && [ -n "
 live() { local d; d=$(cgdir) && cat $d/memory.max; }
 used() { local d; d=$(cgdir) && awk '$1 == "anon" || $1 == "kernel" || $1 == "shmem" {s += $2; n++}
   END {if (n == 3) print s; else exit 1}' $d/memory.stat; }
-unit_as_before() {      # the main as recorded before any change (identity, setting, live value, no drop-in)
+unit_as_before() {      # the main as recorded before any change (identity, setting, live value, configuration text)
   [ "$(systemctl is-active $UNIT)" = active ] && [ "$(ident)" = "$(cat $L/ident.before)" ] \
-    && [ "$(setting)" = $OLD_B ] && [ "$(live)" = $OLD_B ] && [ ! -e $DROPIN ]
+    && [ "$(setting)" = $OLD_B ] && [ "$(live)" = $OLD_B ] && [ ! -e $DROPIN ] \
+    && systemctl cat $UNIT 2>/dev/null | cmp -s - $L/cat.before
 }
 
 take_lock() {           # fd 7 (see above); an inherited one is re-checked

@@ -1073,3 +1073,46 @@ def test_187_day_files_are_per_declaration_and_another_declaration_s_file_is_nev
     assert f.read_bytes() == before
     C.check_day(P, decl(), D, LATE, "sha-c")                            # another T0: its own directory
     assert (P.soak / f"checks_{T0}" / f"day_{D}.json").is_file() and f.read_bytes() == before
+
+
+def test_187r1_a_fatal_deviation_in_force_stays_fatal_without_the_daily_snapshot(P):
+    """187-R1: no identity snapshot of D, and the previous day's snapshot in force differs in a retention member."""
+    items0 = {"code:rv4_quality/coverage.py": "a", "code:rv4prod/legacy_prune.py": "p"}
+    d = decl15(items=items0)
+    prev = time.strftime("%Y%m%d", time.gmtime(T0 - 86400))
+    write(P.identity / f"identity_{prev}T200000Z.json",
+          {"t": T0 - 4 * 3600, "identity": "OLD", "items": {**items0, "code:rv4prod/legacy_prune.py": "q"}})
+    r = C.check_identity(P, d, D, T0 + 86400 + 60)                     # the first check after D ends
+    assert r["status"] == "fail" and r["class"] == "recorder_or_data", r
+    assert r["detail"]["fatal"][0]["changed"] == ["code:rv4prod/legacy_prune.py"]
+    assert "no identity snapshot" in r["detail"]["why"]
+    doc = C.check_day(P, d, D, T0 + 86400 + 60, "sha")
+    assert "identity" in doc["s5"]["recorder_or_data_faults"] and doc["s5"]["decision"].startswith("the soak FAILS")
+
+
+def test_187r1_the_last_day_ignores_evidence_from_the_interval_s_end_on(P):
+    D7 = time.strftime("%Y%m%d", time.gmtime(T0 + 7 * 86400))
+    day7, end = T0 + 7 * 86400, T15 + 7 * 86400                        # the last day: [00:00, 15:00)
+    assert C.span(decl15(), D7) == (day7, end)
+    union = "union: last run failed: exit 143 (timeout)"
+    P.health.mkdir(parents=True, exist_ok=True)
+    rows = [{"t": day7 + 100, "warnings": []}, {"t": end + 600, "warnings": [union]}]
+    (P.health / "service_check.jsonl").write_text("".join(json.dumps(x) + "\n" for x in rows))
+    assert C.check_health(P, decl15(), D7, day7 + 86400 + 60)["status"] == "pass"
+    rows.append({"t": end - 600, "warnings": [union]})
+    (P.health / "service_check.jsonl").write_text("".join(json.dumps(x) + "\n" for x in rows))
+    assert C.check_health(P, decl15(), D7, day7 + 86400 + 60)["status"] == "fail"
+
+    s = [{"t": day7 + 60 * k, "free_b": 20_000_000_000, "mem_available_mib": 900,
+          "units": {"recorder_v4": {"active": "active", "headroom_mib": 400}}} for k in range(1440)]
+    s[960]["units"]["recorder_v4"]["headroom_mib"] = 30                # 16:00, after the interval
+    P.samples.mkdir(parents=True, exist_ok=True)
+    f = P.samples / f"samples_{D7}.jsonl"
+    f.write_text("".join(json.dumps(x) + "\n" for x in s))
+    r = C.check_resources(P, decl15(), D7, day7 + 86400 + 60)
+    assert r["status"] == "pass" and r["detail"]["samples"] == 900, r["detail"]
+    f.write_text("".join(json.dumps(x) + "\n" for x in s[:900]))       # no samples after the end: no edge gap
+    assert C.check_resources(P, decl15(), D7, day7 + 86400 + 60)["status"] == "pass"
+    s[800]["units"]["recorder_v4"]["headroom_mib"] = 30                # 13:20, inside
+    f.write_text("".join(json.dumps(x) + "\n" for x in s))
+    assert C.check_resources(P, decl15(), D7, day7 + 86400 + 60)["status"] == "fail"

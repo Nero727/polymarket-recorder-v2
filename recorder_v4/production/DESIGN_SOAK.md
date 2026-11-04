@@ -424,6 +424,35 @@ checked.
     rollback; an existing drop-in; a failed import; a failed set-property; a restart inside the lock; a refused
     lowering; the worker killed after set-property.
 
+**#187 (commit 702995c): APPROVE WITH CHANGES** (Astra, header-verified; static).  Q1: a flat 1024M is acceptable on
+this host; restore the smaller limit safely before downsizing.  Q2: continue the main session without a restart.  My
+extrapolation was wrong: at 52 MiB a day it is about 663 MiB at T0 + 84 h (689 at T0 + 96 h), not 770.  These are
+conditional extrapolations, not a bound or a leak diagnosis.  Q3: T0 2026-11-05 15:00Z, after R1, the install, a
+post-install identity snapshot before T0 and passing start conditions; declare by 14:00Z.  One required change,
+answered in #187r1:
+- 187-R1: check_identity's early return for a missing daily snapshot discarded a fatal deviation already found in
+  the carried-forward snapshot and returned class quality_tool, so S5 could say "continue".  Now the missing daily
+  snapshot is one more failure in the same result.  Its "why" is kept, and recorder_or_data takes precedence whenever
+  a fatal deviation is observed.  Tests:
+  - no snapshot of D, and the previous day's snapshot in force differs in a retention member: after D ends it fails
+    as recorder_or_data with the fatal detail, and check_day lists identity among S5's recorder_or_data faults.  This
+    test fails on 702995c;
+  - the matching carried-forward snapshot without a daily one still fails as quality_tool.
+- Notes, adopted:
+  - span's docstring: the last day's day-level products arrive after the interval, with their deadlines;
+  - the installer's inside-lock recheck now also compares the full `systemctl cat` text, so every drop-in path and
+    its content is checked, as its comment says.  New harness case F2: another drop-in appears while the lock is
+    held, and it stops with nothing changed;
+  - last-day criterion tests: health and resources ignore evidence from the interval's end on, and need no samples
+    after it.
+- A harness flake, disclosed:
+  - One of the first six box runs of test_install_r187.sh, on the revised bytes, ended SOME FAILED.  I had cut its
+    output to the last lines, so the failing case is not known.  The other five passed.
+  - The likely cause is the timing of F and F2: their change fired at a fixed 1.5 s.  If the installer's pre-check
+    was slower, the change came before it was recorded, and the installer then rightly went ahead.
+  - F and F2 now change the unit only after the installer has recorded it (after_precheck).  Then 5 of 5 runs passed
+    on the final bytes.
+
 ## E1. Declaration (soak_declare.py), before the interval starts
 - Start conditions, checked and recorded.  Any failure means no declaration:
   - E0 done and still current (182-R7), read under aux_mem_watch's lock so no rollback can race it: `done`, no

@@ -7,7 +7,8 @@ day file of another declaration is never touched, #187): per criterion `pass`, `
 sha256.  A failure is never later turned into a pass, and every earlier failure record is kept in the criterion's
 history.  It reads evidence only, never acts.  D is judged only inside the declared interval [T0, T0 + 168 h) (#187:
 the first and the last day are partial when T0 is not 00:00 UTC); day-level products made after D ends (seals,
-index, uploads, stage 3, the daily journal collection) stay whole-day.  Criteria (the declaration's parameters):
+index, uploads, stage 3, the daily journal collection; for the last day, after the interval) stay whole-day, with
+their deadlines.  Criteria (the declaration's parameters):
   capture   per namespace and hour of D (#182 R1): a coverage file of that namespace and hour (pending until the hour
             end + 8 h) with a readable registry; every session intersecting the hour by its manifest (anchor_wall ..
             stopped_wall, at least 60 s inside the hour), observed by session_boot in it or stopped in it, present
@@ -237,7 +238,8 @@ def span(decl: dict, D: str) -> tuple:
     """#187: the part of the UTC day D inside the declared interval [T0, T0 + 168 h).  With T0 not at 00:00 UTC the
     first and the last soak day are partial: evidence of D outside the interval (before T0, or from its end on) is not
     the soak's and is never judged.  Day-level products of D (its seals, index, uploads, stage 3 and the daily journal
-    collection) are made after D ends, inside the interval, and stay whole-day."""
+    collection) are made after D ends -- for the last day, after the interval -- and stay whole-day, with their
+    deadlines."""
     t0 = decl["t0"]
     return max(day_t(D), t0), min(day_t(D) + DAY, t0 + SOAK_S)
 
@@ -1185,12 +1187,12 @@ def check_identity(p: Paths, decl: dict, D: str, now: float) -> dict:
         if not (isinstance(d, dict) and d.get("disposition") == "quality_tool_reviewed"
                 and isinstance(d.get("review"), str) and d["review"].strip()):
             undisposed.append(rec)
-    if (not daily or not snaps) and now >= t1:
-        return result("fail", "quality_tool", {"why": "no identity snapshot of the day"},
-                      [ev(f) for f in files] + [ev(p.soak / "deviations.json")])
-    st = "fail" if fatal or undisposed else "pending" if now < max(b, t1) else "pass"
-    return result(st, "recorder_or_data" if fatal else "quality_tool",
-                  {"deviations": dev, "fatal": fatal, "undisposed": undisposed, "snapshots": len(snaps)},
+    detail = {"deviations": dev, "fatal": fatal, "undisposed": undisposed, "snapshots": len(snaps)}
+    missing = (not daily or not snaps) and now >= t1
+    if missing:                                 # a failure too, but never over an observed fatal deviation (187-R1)
+        detail["why"] = "no identity snapshot of the day"
+    st = "fail" if fatal or undisposed or missing else "pending" if now < max(b, t1) else "pass"
+    return result(st, "recorder_or_data" if fatal else "quality_tool", detail,
                   [ev(f) for f in files] + [ev(p.soak / "deviations.json")])
 
 
