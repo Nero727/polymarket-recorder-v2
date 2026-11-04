@@ -60,6 +60,18 @@ def test_only_a_closed_old_regular_file_after_task7_is_discarded(box):
     assert intent["size"] == 100 and len(intent["sha256"]) == 64
 
 
+def test_186_an_ended_session_s_uncompressed_day_file_is_discarded_under_the_same_rules(box):
+    """#186: a session that ended mid-day leaves recorder_<s>_<day>.jsonl, never gzipped by a midnight rotation."""
+    d, f, led = box
+    orphan = mk(d, "recorder_1792650853_20261031.jsonl")                  # NOW is 11-01 19:00 UTC: a past day
+    young = mk(d, "recorder_1793567054_20261031.jsonl", mtime=NOW - 3600)
+    held = mk(d, "recorder_1793567055_20261030.jsonl")
+    with open(held, "rb"):
+        assert L.run(d, led, now=NOW, say=lambda *_: None) == 0
+    assert not orphan.exists() and young.exists() and held.exists() and f["live"].exists()   # today's: kept
+    assert {x["path"] for x in led.lines() if x["step"] == "done"} >= {str(orphan)}
+
+
 def test_a_file_a_process_holds_open_is_kept(box):
     d, f, led = box
     with open(f["closed"], "rb"):                                   # the real /proc inspection sees this descriptor

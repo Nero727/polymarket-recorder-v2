@@ -5,7 +5,9 @@ writes its old-format log (/var/lib/polybot_recorder/raw_v4: one file per day, g
 nothing uploads or reads it any more.  This is an INTENTIONAL, IRREVERSIBLE DISCARD, not a verified backup prune: the
 market data is also in the v4 raw tree, but no copy of these files is kept anywhere.
 A file is deleted only when ALL hold, in this run:
-  - it is a regular file (not a symlink, one link) directly in DIR, named recorder_<session>_<YYYYMMDD>.jsonl.gz;
+  - it is a regular file (not a symlink, one link) directly in DIR, named recorder_<session>_<YYYYMMDD>.jsonl.gz, or
+    recorder_<session>_<YYYYMMDD>.jsonl: the uncompressed day file of a session that ended before the midnight
+    rotation could gzip it (E0 on 11-01, the resize on 11-02; #186), the same log under the same decision;
   - its day is after 20261004 (Task 7 used 2026-09-16 .. 2026-10-04: nothing of that period is ever eligible) and
     before today (UTC), and its mtime is older than MIN_AGE_S (6 h);
   - no process has it open: every /proc/<pid>/fd entry is inspected; an inspection error other than a process or
@@ -29,7 +31,7 @@ import sys
 import time
 from pathlib import Path
 
-NAME_RE = re.compile(r"^recorder_\d+_(\d{8})\.jsonl\.gz$")
+NAME_RE = re.compile(r"^recorder_\d+_(\d{8})\.jsonl(?:\.gz)?$")   # #186: also an unrotated day file
 TASK7_LAST_DAY = "20261004"
 MIN_AGE_S = 6 * 3600
 REASON = ("intentional irreversible discard (operator decision 2026-11-01): the main recorder's old-format log; "

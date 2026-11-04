@@ -319,6 +319,43 @@ not close the path where it is missing.
   (still failed); a normal completion, an explicitly refused launch and a confirmed pressure stop (complete); g10_done
   after the wait, and no segments launch when g10_done cannot be written.
 
+**#185r3 (commit 202086e): APPROVE** (Astra, header-verified).  INSTALLED 2026-11-03T20:52Z (install_r184.sh exit 0
+after the heavy lock was free; segments_unit.py a4545b9f, soak_check.py 5bced7c1, soak_declare.py 885e93f1; rollback
+`sudo bash /home/ubuntu/rv4_r184_incoming/install_r184.sh --rollback`).  rz_record.py ran once at 20:53Z: `done`
+(/home/ubuntu/rv4prod_records/soak/resize_20261103T205309Z).  The declaration's dry run then failed one start
+condition, disk_margin, which led to #186.
+
+**#186 (PROPOSED, design and code together): the disk.**  Found by the declaration's dry run (2026-11-03 20:53Z) and
+the box, read-only:
+- The #180 S3 rule extrapolates the peak 1-h fall of free space over 24 h.  Since the resize the pipeline runs much
+  more per hour, and its temporary files make free space fall 0.6-1.2 GB within single hours all day.  The net fall
+  is far smaller: 19 GB after the 11-03 cleanup, 15.6 GB at 20:53, about 4 GB in 20 h.  The rule needed > 30 GB above
+  the guard on a 48 GB disk, and E2's resources criterion uses the same measure, so it would fail every day.
+- The recorders' own write, from the seals: at most 6.38 GB a day (10-29) over the last 7 sealed days, 0.41 GB in the
+  peak hour.  The main recorder's legacy log adds about 2.6 GB a day uncompressed until its midnight rotation.
+- A retention gap: legacy_prune discards only rotated `recorder_<s>_<day>.jsonl.gz`.  A session that ends mid-day
+  (E0 on 11-01, the resize on 11-02) leaves its day file uncompressed, and no rotation ever gzips it.  Two such
+  files hold 3.6 GB (1,848,693,424 and 1,787,002,574 bytes), and S4 and the closure would each leave another.
+- The operator, 2026-11-04: "bro just make sure the disk doesnt run full.  Thats why we have the G Drive.  Every night,
+  the data is supposed to be pushed there."  The nightly push is healthy: every night md5 0 missing / 0 different;
+  the 11-04 cleanup deleted 3.2 GB.
+Proposal:
+- P1 legacy_prune.py: the name rule also admits `recorder_<s>_<day>.jsonl`, under all the existing rules (a past day,
+  6 h old, a regular file with one link, open by no process, identity rechecked before the unlink) and the same
+  operator decision (2026-11-01: the legacy log is discarded, nothing reads it).  Today's file is always open by the
+  running recorder and never matches.  Dry run on the box: it would discard exactly the two orphans and the ordinary
+  11-03 .gz, and keep today's file.
+- P2 S3 (E1) and E2's resources criterion, as amended above: the reserve is the nightly push and cleanup, not 24 h
+  without them.  The projection consumes the largest daily write plus the legacy log's daily size, then the largest
+  1-h burst; the margin is 2 GB above the aux guard.  The daily criterion requires that margin in every minute
+  sample.  A missed nightly sync already fails the uploads criterion; and the main recorder keeps its own lower
+  guard.
+- On the box now: the amended S3 passes even before the orphans go (about 6 GB above guard + margin at tonight's low;
+  about 10 GB with P1).
+Built: legacy_prune.py fea50ada, soak_check.py b45416b5, soak_declare.py 429a6428; install_r186.sh (the
+install_r184.sh pattern, all three in /usr/local/lib/rv4prod) and test_install_r186.sh.  Tests: test_soak.py 71 (PC),
+test_legacy_prune.py 11 (box, as root: the real /proc inspection needs root), test_install_r186.sh ALL PASS x3.
+
 ## E1. Declaration (soak_declare.py), before the interval starts
 - Start conditions, checked and recorded.  Any failure means no declaration:
   - E0 done and still current (182-R7), read under aux_mem_watch's lock so no rollback can race it: `done`, no
@@ -326,8 +363,10 @@ not close the path where it is missing.
     every listed file matching, and the live main session (session_boot's newest record) naming the rev 7 sources;
     L running; RZ done if A was approved;
   - #176 R1: Drive free >= 9 x the measured daily upload (7 days + 2 days of finalization) + 20 GiB;
-  - S3 margins: the projected box free space at the next nightly low, minus the aux guard, >= 24 h at the measured
-    peak write rate;
+  - S3 margin, as amended at #186 (the operator, 2026-11-04: the nightly Drive push and cleanup are the reserve): the
+    free space projected to the next nightly low (00:35 UTC), consuming the recorders' largest daily write of the
+    last 7 sealed days plus the legacy log's daily size and then the largest 1-h fall of the last 24 h (the
+    pipeline's temporary files), stays >= the aux guard + 2 GB;
   - MemAvailable >= 300 MiB;
   - both recorders active, and no NEW m-index attention item (the 10-24 absent second seal predates the soak and is
     listed as known);
@@ -479,7 +518,8 @@ files and sha256.  A failure is never later turned into a pass.
   - F1: no union republication of an hour whose contexts did not change.
   A deadline missed stays failed even when the job later recovers.
 - **Resources:**
-  - the day's minimum of hours_to_aux_guard >= 24;
+  - free space >= the aux guard + 2 GB in every minute sample of the day (#186; a missed nightly sync fails the
+    uploads criterion on its own);
   - minimum MemAvailable >= 300 MiB;
   - the main recorder's non-reclaimable headroom >= 40 MiB (F2).
 - **Identity:** the configuration identity equals the declaration's, or every deviation is a quality-tool-only

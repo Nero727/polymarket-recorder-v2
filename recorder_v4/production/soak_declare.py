@@ -9,8 +9,9 @@ Start conditions, each checked and recorded with its value; the declaration is w
   resize           A approved: RZ's record present; otherwise the recorded operator decision (declined/undecided);
   drive_capacity   (#176 R1) Drive free >= 9 x the measured daily upload + 20 GiB.  The daily upload is the largest
                    sum of gz_bytes over both namespaces' day seals of the last 7 sealed days;
-  disk_margin      (S3) the projected free space at the next nightly low (now -> 00:35 UTC at the peak hourly write
-                   rate of the last 24 h of samples), minus the aux guard (6.0 GB), lasts >= 24 h at that peak rate;
+  disk_margin      (S3, amended at #186) the free space projected to the next nightly low (00:35 UTC), consuming
+                   the recorders' largest daily write of the last 7 sealed days plus the legacy log's daily size and
+                   then the largest 1-h fall of the last 24 h of samples, stays >= the aux guard (6.0 GB) + 2 GB;
   memory           the newest sample's MemAvailable >= 300 MiB;
   recorders        both units active;
   mindex           no m-index attention item beyond the declared known ones (the 10-24 absent second seal);
@@ -132,8 +133,11 @@ CRITERIA = {
            "runtime_limit_stops": "recorded and counted; non-blocking when the work still meets its deadlines",
            "capacity_claim_scope": "the measured workload, configuration (instance type and caps in force) and "
                                    "interval only; sampled observations, no proven maximum or guaranteed headroom"},
-    "resources": {"min_hours_to_aux_guard": 24, "min_mem_available_mib": 300, "min_main_headroom_mib": 40,
-                  "aux_guard_b": AUX_GUARD_B, "sampling": "soak_sampler.py, every minute"},
+    "resources": {"min_free_above_aux_guard_b": 2_000_000_000, "min_mem_available_mib": 300,
+                  "min_main_headroom_mib": 40, "aux_guard_b": AUX_GUARD_B, "sampling": "soak_sampler.py, every minute",
+                  "disk_rule": "every minute sample of the day keeps free space >= the aux guard + "
+                               "min_free_above_aux_guard_b; the nightly push and cleanup are the reserve, and a "
+                               "missed nightly sync fails the uploads criterion (#186; operator, 2026-11-04)"},
     "service_check_allowed_warnings": [
         {"warning": "m-index: 1 record(s) need attention", "why": "the known 10-24 absent second seal"},
         {"warning": "expected_not_active: trades_sidecar.service",
@@ -187,26 +191,54 @@ def daily_upload_b(seals: Path, days: list) -> Optional[int]:
     return best
 
 
-def disk_margin(samples: list, now: float) -> dict:
-    """S3: the peak hourly fall of free space over the last 24 h of samples; the free space projected to the next
-    00:35 UTC; the hours that projection, minus the aux guard, lasts at the peak rate."""
+LEGACY_DIR = Path("/var/lib/polybot_recorder/raw_v4")
+
+
+def legacy_day_b(d: Path = LEGACY_DIR, now: Optional[float] = None) -> Optional[int]:
+    """The legacy log's daily size: the largest uncompressed day file present, today's scaled to a whole day (from
+    at least 2 h after 00:00 UTC); None when there is none."""
+    now = time.time() if now is None else now
+    today = time.strftime("%Y%m%d", time.gmtime(now))
+    since = max(now % 86400, 7200)
+    best = None
+    for f in d.glob("recorder_*_*.jsonl"):
+        try:
+            b = f.stat().st_size
+        except OSError:
+            continue
+        b = int(b * 86400 / since) if f.name.endswith(f"_{today}.jsonl") else b
+        best = b if best is None else max(best, b)
+    return best
+
+
+def disk_margin(samples: list, now: float, daily_write_b: Optional[int], legacy_b: Optional[int],
+                margin_b: int) -> dict:
+    """S3, as amended at #186 (the operator, 2026-11-04: "just make sure the disk doesn't run full; that's why we
+    have the G Drive"; the nightly push and cleanup are the reserve).  The free space projected to the next nightly
+    low (00:35 UTC) consumes the recorders' largest daily write of the last 7 sealed days (both namespaces' gz_bytes)
+    plus the legacy log's daily size, at their mean rate, and then the largest fall of free space within any hour of
+    the last 24 h of samples (the pipeline's temporary files); it must stay at least margin_b above the aux guard.
+    (The #180 rule, 24 h at the peak hourly fall, extrapolated those temporary bursts over a day.)"""
     s = sorted((x["t"], x["free_b"]) for x in samples if now - 86400 <= x.get("t", 0) <= now)
     if len(s) < 120:
         return {"ok": False, "why": f"only {len(s)} samples in the last 24 h"}
-    peak = 0.0
-    j = 0
+    if daily_write_b is None or legacy_b is None:
+        return {"ok": False, "why": "the daily write or the legacy log's size is unknown",
+                "daily_write_b": daily_write_b, "legacy_day_b": legacy_b}
+    burst, j = 0, 0
     for i in range(len(s)):
         while s[i][0] - s[j][0] > 3600:
             j += 1
-        if s[i][0] - s[j][0] >= 1800:
-            peak = max(peak, (s[j][1] - s[i][1]) * 3600 / (s[i][0] - s[j][0]))
+        burst = max(burst, max(f for _, f in s[j:i + 1]) - s[i][1])
     day0 = now - now % 86400
     low_at = day0 + 35 * 60 if now < day0 + 35 * 60 else day0 + 86400 + 35 * 60
     free = s[-1][1]
-    projected = free - peak * (low_at - now) / 3600
-    hours = float("inf") if peak <= 0 else (projected - AUX_GUARD_B) / peak
-    return {"ok": hours >= 24, "peak_b_per_h": round(peak), "free_b": free, "low_at": low_at,
-            "projected_low_free_b": round(projected), "hours_to_aux_guard_at_low": round(hours, 1)}
+    rate = (daily_write_b + legacy_b) / 86400
+    projected = free - rate * (low_at - now) - burst
+    return {"ok": projected - AUX_GUARD_B >= margin_b, "free_b": free, "low_at": low_at,
+            "daily_write_b": daily_write_b, "legacy_day_b": legacy_b, "burst_b": burst,
+            "projected_low_free_b": round(projected), "above_aux_guard_b": round(projected - AUX_GUARD_B),
+            "margin_b": margin_b}
 
 
 REV7_SOURCES = {"recorder_v4_proposed.py": "dd6d87260615e4fbbbd17fbe494001c5e53aa7b4f87ddd532ca806b05cba762b",
@@ -346,7 +378,8 @@ def conditions(args, now: float, run: Callable = run_cmd) -> dict:
     samples = []
     for f in sorted(SAMPLES.glob("samples_*.jsonl"))[-2:]:
         samples += [json.loads(x) for x in f.read_bytes().split(b"\n")[:-1]]
-    c["disk_margin"] = disk_margin(samples, now)
+    c["disk_margin"] = disk_margin(samples, now, up, legacy_day_b(LEGACY_DIR, now),
+                                   CRITERIA["resources"]["min_free_above_aux_guard_b"])
     mem = (last or {}).get("mem_available_mib")
     c["memory"] = {"ok": isinstance(mem, int) and mem >= 300, "mem_available_mib": mem}
     act = {u: run(["systemctl", "show", f"{u}.service", "-p", "ActiveState", "--value"]).strip()

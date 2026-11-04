@@ -46,8 +46,9 @@ criterion's history.  It reads evidence only, never acts.  Criteria (the declara
             exempt, a missing or legacy record fails); zero OBSERVED OOM kills of pipeline scopes (rv4-seg-, rv4-g10-,
             rv4-union-, run-r), counted once per scope from the verified daily journal (a collection error is not a
             zero) and the launches' memory.events; runtime-limit stops are listed, not counted against it.
-  resources the minute samples of D: hours to the aux guard at the trailing-24-h peak fall rate >= 24; MemAvailable
-            >= 300 MiB; the main's non-reclaimable headroom >= 40 MiB while it is active; no sampling gap > 10 min.
+  resources the minute samples of D: free space >= the aux guard + min_free_above_aux_guard_b in every sample (#186;
+            the nightly push and cleanup are the reserve); MemAvailable >= 300 MiB; the main's non-reclaimable
+            headroom >= 40 MiB while it is active; no sampling gap > 10 min.
   identity  (#182 R6, #182r1 R1) every identity snapshot of D equal to the declaration's; otherwise the changed
             inventory members are classified by explicit lists: any recorder, unit, capture, control (what stops or
             starts a recorder) or retention member, or a member in no list, fails the soak (a new declaration is
@@ -1082,23 +1083,17 @@ def check_resources(p: Paths, decl: dict, D: str, now: float) -> dict:
         gaps.append(("edge", None))
     if gaps:
         bad.append({"why": "sampling gaps over 10 min", "gaps": gaps[:20]})
-    mins = {"hours_to_aux_guard": None, "mem_available_mib": None, "main_headroom_mib": None}
+    mins = {"free_above_aux_guard_b": None, "mem_available_mib": None, "main_headroom_mib": None}
     for x in day:
-        win = [y for y in s if x["t"] - DAY <= y["t"] <= x["t"]]
-        peak, j = 0.0, 0
-        for i in range(len(win)):
-            while win[i]["t"] - win[j]["t"] > 3600:
-                j += 1
-            if win[i]["t"] - win[j]["t"] >= 1800:
-                peak = max(peak, (win[j]["free_b"] - win[i]["free_b"]) * 3600 / (win[i]["t"] - win[j]["t"]))
-        hrs = float("inf") if peak <= 0 else (x["free_b"] - c["aux_guard_b"]) / peak
         hr = (x.get("units") or {}).get("recorder_v4") or {}
-        for k, v in (("hours_to_aux_guard", hrs), ("mem_available_mib", x.get("mem_available_mib")),
+        above = x["free_b"] - c["aux_guard_b"] if isinstance(x.get("free_b"), int) else None
+        for k, v in (("free_above_aux_guard_b", above), ("mem_available_mib", x.get("mem_available_mib")),
                      ("main_headroom_mib", hr.get("headroom_mib") if hr.get("active") == "active" else None)):
             if v is not None and (mins[k] is None or v < mins[k]):
                 mins[k] = v
-    if mins["hours_to_aux_guard"] is not None and mins["hours_to_aux_guard"] < c["min_hours_to_aux_guard"]:
-        bad.append({"why": "hours to the aux guard below 24", "min": mins["hours_to_aux_guard"]})
+    if mins["free_above_aux_guard_b"] is None or mins["free_above_aux_guard_b"] < c["min_free_above_aux_guard_b"]:
+        bad.append({"why": "free space within the margin above the aux guard, or unknown (#186)",
+                    "min": mins["free_above_aux_guard_b"]})
     if mins["mem_available_mib"] is None or mins["mem_available_mib"] < c["min_mem_available_mib"]:
         bad.append({"why": "MemAvailable below 300 MiB or unknown", "min": mins["mem_available_mib"]})
     if mins["main_headroom_mib"] is None or mins["main_headroom_mib"] < c["min_main_headroom_mib"]:

@@ -435,6 +435,13 @@ def test_resources_from_minute_samples(P):
     f.write_text("".join(json.dumps(r) + "\n" for r in rows))
     assert C.check_resources(P, decl(), D, T0 + 86400 + 60)["status"] == "fail"
     rows[500]["units"]["recorder_v4"]["headroom_mib"] = 400
+    rows[700]["free_b"] = 7_999_999_999                                    # 1 B inside the 2 GB margin (#186)
+    f.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    r = C.check_resources(P, decl(), D, T0 + 86400 + 60)
+    assert r["status"] == "fail" and "margin above the aux guard" in json.dumps(r["detail"])
+    rows[700]["free_b"] = 8_000_000_000                                    # exactly the margin passes
+    f.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    assert C.check_resources(P, decl(), D, T0 + 86400 + 60)["status"] == "pass"
     del rows[600:700]
     f.write_text("".join(json.dumps(r) + "\n" for r in rows))
     assert "sampling gaps" in json.dumps(C.check_resources(P, decl(), D, T0 + 86400 + 60)["detail"])
@@ -456,11 +463,26 @@ def test_seals_and_health_allow_list(P):
 
 
 def test_disk_margin_and_daily_upload(tmp_path):
-    now = T0 + 12 * 3600
-    s = [{"t": now - 86400 + 60 * k, "free_b": 20_000_000_000 - 100_000 * k} for k in range(1440)]
-    m = SD.disk_margin(s, now)
-    assert m["peak_b_per_h"] == pytest.approx(6_000_000, rel=0.01) and m["ok"]
-    assert not SD.disk_margin(s[:50], now)["ok"]
+    now = T0 + 12 * 3600                                                   # low at T0 + 86400 + 2100: 12.6 h ahead
+    s = [{"t": now - 86400 + 60 * k, "free_b": 20_000_000_000} for k in range(1441)]
+    for k in range(300, 330):                                              # a 1.2 GB temporary burst, freed again
+        s[k]["free_b"] -= 1_200_000_000
+    g = 2_000_000_000
+    m = SD.disk_margin(s, now, 6_000_000_000, 2_600_000_000, g)            # 8.6 GB/day: 4.5 GB until the low
+    assert m["burst_b"] == 1_200_000_000 and m["ok"]
+    assert m["projected_low_free_b"] == pytest.approx(20e9 - 8.6e9 * (86400 + 2100 - 12 * 3600) / 86400 - 1.2e9)
+    assert not SD.disk_margin(s, now, 20_000_000_000, 2_600_000_000, g)["ok"]   # a larger daily write: no margin
+    assert not SD.disk_margin(s, now, None, 2_600_000_000, g)["ok"]               # unknown: never a pass
+    assert not SD.disk_margin(s[:50], now, 6_000_000_000, 2_600_000_000, g)["ok"]
+
+
+def test_186_the_legacy_log_s_daily_size(tmp_path):
+    now = T0 + 6 * 3600
+    (tmp_path / f"recorder_1_{D}.jsonl").write_bytes(b"x" * 600)              # today's, 6 h in: 2400 a day
+    (tmp_path / "recorder_0_20261104.jsonl").write_bytes(b"x" * 1800)        # an older, uncompressed day file
+    (tmp_path / "recorder_0_20261103.jsonl.gz").write_bytes(b"x" * 9999)     # rotated files are not counted
+    assert SD.legacy_day_b(tmp_path, now) == 2400
+    assert SD.legacy_day_b(tmp_path / "none", now) is None
     seals = tmp_path / "seals"
     for ns, n in (("dev", 3), ("second", 2)):
         write(seals / ns / "20261101.json", {"sessions": {"a": {"chunks": [{"gz_bytes": 10}] * n}}})
