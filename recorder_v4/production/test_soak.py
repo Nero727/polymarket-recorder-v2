@@ -442,6 +442,15 @@ def test_resources_from_minute_samples(P):
     rows[700]["free_b"] = 8_000_000_000                                    # exactly the margin passes
     f.write_text("".join(json.dumps(r) + "\n" for r in rows))
     assert C.check_resources(P, decl(), D, T0 + 86400 + 60)["status"] == "pass"
+    for bad_free in (None, "20000000000", 2.5e10, -1, True):                # #186r1 R2: unknown is never a pass
+        rows[701]["free_b"] = bad_free
+        f.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        r = C.check_resources(P, decl(), D, T0 + 86400 + 60)
+        assert r["status"] == "fail" and "missing or invalid" in json.dumps(r["detail"]), bad_free
+    del rows[701]["free_b"]                                                # missing
+    f.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    assert C.check_resources(P, decl(), D, T0 + 86400 + 60)["status"] == "fail"
+    rows[701]["free_b"] = 20_000_000_000
     del rows[600:700]
     f.write_text("".join(json.dumps(r) + "\n" for r in rows))
     assert "sampling gaps" in json.dumps(C.check_resources(P, decl(), D, T0 + 86400 + 60)["detail"])
@@ -476,13 +485,29 @@ def test_disk_margin_and_daily_upload(tmp_path):
     assert not SD.disk_margin(s[:50], now, 6_000_000_000, 2_600_000_000, g)["ok"]
 
 
-def test_186_the_legacy_log_s_daily_size(tmp_path):
-    now = T0 + 6 * 3600
-    (tmp_path / f"recorder_1_{D}.jsonl").write_bytes(b"x" * 600)              # today's, 6 h in: 2400 a day
-    (tmp_path / "recorder_0_20261104.jsonl").write_bytes(b"x" * 1800)        # an older, uncompressed day file
-    (tmp_path / "recorder_0_20261103.jsonl.gz").write_bytes(b"x" * 9999)     # rotated files are not counted
-    assert SD.legacy_day_b(tmp_path, now) == 2400
-    assert SD.legacy_day_b(tmp_path / "none", now) is None
+def legacy(d, name, t, size):
+    """A legacy day file whose first record is at t, padded to size bytes."""
+    head = json.dumps({"t": t}).encode() + b"\n"
+    (d / name).write_bytes(head + b"x" * (size - len(head)))
+
+
+def test_186r1_the_legacy_log_s_daily_size(tmp_path):
+    d = tmp_path / "a"
+    d.mkdir()
+    noon = T0 + 12 * 3600
+    legacy(d, f"recorder_1_{D}.jsonl", T0 + 1, 600)                          # a day split across two sessions
+    legacy(d, f"recorder_2_{D}.jsonl", T0 + 8 * 3600, 600)
+    (d / "recorder_0_20261103.jsonl.gz").write_bytes(b"x" * 9999)            # rotated files are not counted
+    assert SD.legacy_day_b(d, noon) == pytest.approx(1200 * 86400 / (noon - T0 - 1), abs=1)   # 2400, not 1200
+    legacy(d, "recorder_0_20261104.jsonl", T0 - 9 * 3600, 5000)              # an older day can only raise it
+    assert SD.legacy_day_b(d, noon) == 5000
+    assert SD.legacy_day_b(d, T0 + 3600) is None                              # before 02:00: unknown, not scaled
+    e = tmp_path / "b"
+    e.mkdir()
+    legacy(e, f"recorder_3_{D}.jsonl", noon - 3600, 300)                     # a new start 1 h ago, nothing older
+    assert SD.legacy_day_b(e, noon) is None and SD.legacy_day_b(tmp_path / "none", noon) is None
+    s = [{"t": noon - 86400 + 60 * k, "free_b": 20_000_000_000} for k in range(1441)]
+    assert not SD.disk_margin(s, noon, 6_000_000_000, SD.legacy_day_b(e, noon), 2_000_000_000)["ok"]   # unknown
     seals = tmp_path / "seals"
     for ns, n in (("dev", 3), ("second", 2)):
         write(seals / ns / "20261101.json", {"sessions": {"a": {"chunks": [{"gz_bytes": 10}] * n}}})

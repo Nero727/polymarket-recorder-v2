@@ -194,21 +194,40 @@ def daily_upload_b(seals: Path, days: list) -> Optional[int]:
 LEGACY_DIR = Path("/var/lib/polybot_recorder/raw_v4")
 
 
+LEGACY_MIN_OBS_S = 7200
+
+
+def first_t(f: Path) -> Optional[float]:
+    """The wall time `t` of a legacy file's first record, or None."""
+    try:
+        with open(f, "rb") as fh:
+            t = json.loads(fh.readline()).get("t")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return t if isinstance(t, (int, float)) else None
+
+
 def legacy_day_b(d: Path = LEGACY_DIR, now: Optional[float] = None) -> Optional[int]:
-    """The legacy log's daily size: the largest uncompressed day file present, today's scaled to a whole day (from
-    at least 2 h after 00:00 UTC); None when there is none."""
+    """The legacy log's daily size (#186r1 R1): today's uncompressed day files of every session, summed, over the time
+    they cover (from the earliest first record to now), scaled to a whole day; at least LEGACY_MIN_OBS_S of that
+    observation is required.  Older uncompressed day files, summed per day, can only raise the estimate.  None (an
+    unknown, which fails the start condition) without a sufficient observation of today."""
     now = time.time() if now is None else now
     today = time.strftime("%Y%m%d", time.gmtime(now))
-    since = max(now % 86400, 7200)
-    best = None
+    by_day: dict = {}
+    starts = []
     for f in d.glob("recorder_*_*.jsonl"):
+        day = f.name.rsplit("_", 1)[-1][:-len(".jsonl")]
         try:
-            b = f.stat().st_size
+            by_day[day] = by_day.get(day, 0) + f.stat().st_size
         except OSError:
-            continue
-        b = int(b * 86400 / since) if f.name.endswith(f"_{today}.jsonl") else b
-        best = b if best is None else max(best, b)
-    return best
+            return None
+        if day == today:
+            starts.append(first_t(f))
+    if today not in by_day or not starts or None in starts or now - min(starts) < LEGACY_MIN_OBS_S:
+        return None
+    est = int(by_day[today] * 86400 / (now - min(starts)))
+    return max([est] + [b for k, b in by_day.items() if k != today])
 
 
 def disk_margin(samples: list, now: float, daily_write_b: Optional[int], legacy_b: Optional[int],

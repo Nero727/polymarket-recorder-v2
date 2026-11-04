@@ -1084,9 +1084,13 @@ def check_resources(p: Paths, decl: dict, D: str, now: float) -> dict:
     if gaps:
         bad.append({"why": "sampling gaps over 10 min", "gaps": gaps[:20]})
     mins = {"free_above_aux_guard_b": None, "mem_available_mib": None, "main_headroom_mib": None}
+    unknown_free = [x.get("t") for x in day if type(x.get("free_b")) is not int or x["free_b"] < 0]
+    if unknown_free:                                # #186r1 R2: every sample counts; unknown is never a pass
+        bad.append({"why": "free space missing or invalid in minute samples", "n": len(unknown_free),
+                    "t": unknown_free[:20]})
     for x in day:
         hr = (x.get("units") or {}).get("recorder_v4") or {}
-        above = x["free_b"] - c["aux_guard_b"] if isinstance(x.get("free_b"), int) else None
+        above = x["free_b"] - c["aux_guard_b"] if type(x.get("free_b")) is int and x["free_b"] >= 0 else None
         for k, v in (("free_above_aux_guard_b", above), ("mem_available_mib", x.get("mem_available_mib")),
                      ("main_headroom_mib", hr.get("headroom_mib") if hr.get("active") == "active" else None)):
             if v is not None and (mins[k] is None or v < mins[k]):

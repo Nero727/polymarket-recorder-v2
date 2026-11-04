@@ -356,6 +356,18 @@ Built: legacy_prune.py fea50ada, soak_check.py b45416b5, soak_declare.py 429a642
 install_r184.sh pattern, all three in /usr/local/lib/rv4prod) and test_install_r186.sh.  Tests: test_soak.py 71 (PC),
 test_legacy_prune.py 11 (box, as root: the real /proc inspection needs root), test_install_r186.sh ALL PASS x3.
 
+**#186 (commit aa71a81): APPROVE WITH CHANGES** (Astra, header-verified).  The nightly-cleanup reserve is
+authorized; calling the forecast a guarantee against a full disk would be wrong (it observes, it does not act).  The
+installer adaptation and the pruning rule have no blocker.  Two required changes, answered in #186r1:
+- 186-R1: legacy_day_b now sums today's uncompressed day files of every session, over the time they cover (from the
+  earliest first record's `t` to now), scaled to a day.  It needs at least 2 h of that observation; otherwise the
+  estimate is unknown, and unknown fails disk_margin (no silent two-hour floor).  Older day files, summed per day,
+  can only raise it.  Tests: a day split across two sessions (2400, not 1200), before 02:00 (unknown), a new start 1
+  h ago with nothing older (unknown, and disk_margin fails).  On the box now: 2.62 GB a day, daily write 6.38 GB,
+  burst 1.15 GB, projected low 12.6 GB, 6.6 GB above the guard.
+- 186-R2: check_resources records a failure for every sample whose free_b is missing, null, non-integer, boolean or
+  negative, whatever the valid samples show.  Tests: each of those kinds fails; the exact-margin case still passes.
+
 ## E1. Declaration (soak_declare.py), before the interval starts
 - Start conditions, checked and recorded.  Any failure means no declaration:
   - E0 done and still current (182-R7), read under aux_mem_watch's lock so no rollback can race it: `done`, no
