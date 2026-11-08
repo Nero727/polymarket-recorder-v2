@@ -55,7 +55,7 @@ KNOWN_ATTENTION = [{"manifest": "second/seals/20261024.json", "reason": "an expe
 PINS_179 = {"union_windows.py": "a2407f205de2392dce4787abc662790a552a245b4db0c111bc3556f43fa81d86",
             "rv4_research.py": "8165316387a2837b2f857e89bf53f8e5f38f086a6e1d02cf6f957c82b0b9388d",
             "rv4_summary.py": "be31dd8914d685fd0f0344e076585f732de403886c72d811ccd97df00bc7fc06",
-            "segments_unit.py": "a4545b9fe255682801d85d09a9860f2430e37d5712684ebf34ccc537c099065b"}  # + #183/#185
+            "segments_unit.py": "0462b72078f23abf53dea5944bd451eb459fb35599548e836595844e4da984a6"}  # + #183/#185/#188r2
 G10_OFF = Q / "segments" / "G10_OFF"
 USES = {"book_m": ["UP", "DN"], "trades_tape_main": ["UP", "DN"], "trades_tape_union": ["UP", "DN"],
         "binance_trades": [None]}
