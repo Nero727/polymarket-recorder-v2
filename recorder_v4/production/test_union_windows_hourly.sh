@@ -11,8 +11,8 @@
 #   U5  a result that does not parse: status errors, its attempt record says error, the run goes on;
 #   U6  a failed scope (exit 137, Result oom-kill): status failed with the Result, and then the scope is reset;
 #   U7  a killed run's leftover scratch is removed under the lock; with the lock busy it is left alone;
-#   U8-U11 (#188r1 R3) a failed scope while an older successful status exists, with the status write, the status
-#       rename, the outcome record's write or its sync failing: never a reset.
+#   U8-U12 (#188r1 R3) a failed scope while an older successful status exists, with the status write, the status
+#       rename, the outcome record's write, its sync (U11), or the status's sync (U12) failing: never a reset.
 # Run on the box from recorder_v4/production:  bash test_union_windows_hourly.sh
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -49,7 +49,9 @@ case "$*" in show*) cat $SB/result 2>/dev/null || echo success;;
       || echo unrecorded >> $SB/order;;
 esac
 EOF
-  printf '#!/bin/bash\n[ -e $SB/sync_fail ] && exit 1\nexec /usr/bin/sync "$@"\n' > $SB/bin/sync
+  # sync fails only for the path named in $SB/sync_fail (#188r2 note: U11 and U12 each fail one of the two syncs)
+  printf '#!/bin/bash\n[ -e $SB/sync_fail ] && [[ "$*" == *"$(cat $SB/sync_fail)"* ]] && exit 1\nexec /usr/bin/sync "$@"\n' \
+    > $SB/bin/sync
   printf '#!/bin/bash\n[ -e $SB/mv_fail ] && [[ "$*" == *last_run.json* ]] && exit 1\nexec /usr/bin/mv "$@"\n' > $SB/bin/mv
   cat > $SB/bin/date <<'EOF'
 #!/bin/bash
@@ -127,9 +129,13 @@ check "no reset; the older status is still there" '[ "$(nres)" = 0 ] && [ "$(las
 echo "U10 the outcome record cannot be written"
 failed_scope; mkdir $Q/health/scope_outcomes.jsonl; run
 check "no reset" '[ "$(nres)" = 0 ] && [ "$(lastrun)" = "failed exit 137 (oom-kill)" ]'
-echo "U11 the outcome record cannot be synced"
-failed_scope; touch $SB/sync_fail; run
-check "no reset" '[ "$(nres)" = 0 ]'
+echo "U11 the outcome record cannot be synced (the status can)"
+failed_scope; echo scope_outcomes.jsonl > $SB/sync_fail; run
+check "no reset, after the outcome record was written" \
+  '[ "$(nres)" = 0 ] && grep -q "\"scope\": \"rv4-union-" $Q/health/scope_outcomes.jsonl'
+echo "U12 the status cannot be synced"
+failed_scope; echo last_run.json > $SB/sync_fail; run
+check "no reset, no outcome record appended" '[ "$(nres)" = 0 ] && [ ! -s $Q/health/scope_outcomes.jsonl ]'
 
 [ $fail = 0 ] && echo "ALL PASS" || echo "SOME FAILED"
 exit $fail

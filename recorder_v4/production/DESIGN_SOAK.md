@@ -550,6 +550,31 @@ core, the named label scopes in the OOM sets, and the five exact historical rese
     the watch lock not obtained) ALL PASS.
   - The new harness cases fail on cca0f56's scripts.
 
+**#188r2 (commit 65e63cc): APPROVE** (Astra, header-verified; static).  188r1-R1 and R3 are closed; the hashes, the
+installer pins, the aux locking and the restore inclusion were verified.
+- Corrected misframing: U11 tested the STATUS file's sync, not the outcome record's.  Its sync stub failed on every
+  call, so union stopped at `sync last_run.json` first.  The stub now fails only for the named path:
+  - U11 fails the outcome record's sync after it was written;
+  - U12 fails the status's sync.
+  Both give no reset (ALL PASS on the box against the installed script).
+- Notes, not blocking:
+  - install_r188.sh's comments say six files; its inventory, which is what runs, has seven.  The installed bytes are
+    kept as reviewed.
+  - In segments_unit, an exception in reset_own still returns None, without an attempt record.
+- **INSTALLED 2026-11-08 20:37:24Z:** install_r188.sh exit 0; records /home/ubuntu/rv4prod_records/install_r188.
+  - The seven files are at their new pins.  The five failed scopes were recorded, then reset; there were no failed
+    units after.
+  - The recorders were untouched (main MainPID 592, aux 779575, NRestarts 0).
+  - The first new-format sample has q0, q1 and since for both units.
+  - Rollback: `sudo bash /home/ubuntu/rv4_r188_incoming/install_r188.sh --rollback`.
+- Next (R4): observe the Monday 2026-11-09 US peak under these changes before declaring T0 2026-11-10 15:00Z (by
+  14:00Z).  Observe:
+  - G10 plus segments time per hour;
+  - the result age and backlog;
+  - capture and resources;
+  - union at one core;
+  - maintenance compatibility.
+
 ## E1. Declaration (soak_declare.py), before the interval starts
 - Start conditions, checked and recorded.  Any failure means no declaration:
   - E0 done and still current (182-R7), read under aux_mem_watch's lock so no rollback can race it: `done`, no
