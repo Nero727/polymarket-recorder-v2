@@ -1116,3 +1116,97 @@ def test_187r1_the_last_day_ignores_evidence_from_the_interval_s_end_on(P):
     s[800]["units"]["recorder_v4"]["headroom_mib"] = 30                # 13:20, inside
     f.write_text("".join(json.dumps(x) + "\n" for x in s))
     assert C.check_resources(P, decl15(), D7, day7 + 86400 + 60)["status"] == "fail"
+
+
+# ---------------------------------------------------------------- #188 R1: each unit's own observation time
+def test_188_the_sampler_times_each_query_and_the_state_s_start():
+    ticks = iter([100.0, 100.25])
+    out = "ActiveState=deactivating\nStateChangeTimestamp=Sat 2026-11-07 14:42:01.715234 UTC\n"
+    v = SS.active("recorder_v4_aux", lambda a: out, clock=lambda: next(ticks))
+    assert v["active"] == "deactivating" and (v["q0"], v["q1"]) == (100.0, 100.25)
+    assert v["since"] == pytest.approx(calendar.timegm((2026, 11, 7, 14, 42, 1)) + 0.715234, abs=1e-6)
+
+    def boom(a):
+        raise OSError("no systemctl")
+    v = SS.active("recorder_v4", boom)
+    assert v["active"] is None and v["since"] is None and v["q0"] <= v["q1"]
+    assert SS.since_t("n/a") is None and SS.since_t("") is None and SS.since_t(None) is None
+    assert SS.since_t("Sat 2026-11-07 14:42:01 UTC") is None                       # no microseconds: not trusted
+
+
+def aux_restart_world(P, issued, stop_cmd=None, new_start=None):
+    """A planned aux_mem_watch restart of AUX: issued (before the restart call), the journal's Stopping, a new start."""
+    stop_cmd, new_start = stop_cmd or issued + 0.06, new_start or issued + 12
+    write(P.stops / "second" / f"session_{AUX}" / "gate.json",
+          {"pass": True, "stop_command_t": stop_cmd, "stopped_t": stop_cmd + 11})
+    P.health.mkdir(parents=True, exist_ok=True)
+    (P.health / "aux_interruptions.jsonl").write_text(
+        json.dumps({"kind": "planned", "id": "planned-1", "old_session": f"session_{AUX}", "restart_rc": 0,
+                    "issued_t": issued, "active_t": new_start}) + "\n"
+        + json.dumps({"kind": "resolved", "of": "planned", "id": "planned-1", "old_session": f"session_{AUX}",
+                      "new_session": f"session_{AUXNEW}"}) + "\n")
+
+
+def samples(P, day, rows):
+    P.samples.mkdir(parents=True, exist_ok=True)
+    (P.samples / f"samples_{day}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+def obs(t, aux, main="active", aux_q=(0.04, 0.06), since=None):
+    a = {"active": aux, "q0": t + aux_q[0], "q1": t + aux_q[1], "since": since}
+    return {"t": t, "units": {"recorder_v4": {"active": main, "q0": t + 0.001, "q1": t + 0.03, "since": T0 - 9e5},
+                              "recorder_v4_aux": a}}
+
+
+def test_188_the_11_07_case_is_planned_when_the_state_began_after_the_issue_record(P):
+    I = T0 + 600.656                                                    # aux_mem_watch's issue record (11-07: .656)
+    aux_restart_world(P, I)
+    rows = [obs(T0 + 60 * k, "active") for k in range(1440)]
+    rows[10] = obs(I + 0.026, "deactivating", since=I + 0.059)         # t .682, the stop job began at .715
+    samples(P, D, rows)
+    late = T0 + 86400 + 7200
+    assert C.check_stops(P, decl(), D, late)["status"] == "pass"
+    rows[10] = obs(I + 0.026, "deactivating", since=I - 0.5)           # began BEFORE the issue record: a straddle
+    samples(P, D, rows)
+    assert C.check_stops(P, decl(), D, late)["status"] == "fail"
+    rows[10] = obs(I + 0.026, None, since=None)                        # a failed query is not planned inactivity
+    samples(P, D, rows)
+    assert C.check_stops(P, decl(), D, late)["status"] == "fail"
+    rows[10] = obs(I + 0.026, "deactivating", main="inactive", since=I + 0.059)
+    rows[10]["units"]["recorder_v4"]["since"] = I + 0.05               # the main, inside the AUX's window: a fault
+    samples(P, D, rows)
+    assert C.check_stops(P, decl(), D, late)["status"] == "fail"
+    rows[10] = obs(I + 200, "activating", since=I + 20)                # seen after the window's end (new start + 120)
+    samples(P, D, rows)
+    assert C.check_stops(P, decl(), D, late)["status"] == "fail"
+
+
+def test_188_a_window_across_midnight_and_an_observation_in_the_previous_day_s_file(P):
+    I = T0 - 20                                                         # issued 23:59:40 of D-1, stopped 23:59:51
+    aux_restart_world(P, I, stop_cmd=I + 0.06)
+    prev = time.strftime("%Y%m%d", time.gmtime(T0 - 86400))
+    samples(P, prev, [obs(T0 - 0.01, "deactivating", aux_q=(0.02, 0.03), since=I + 0.06)])   # q0 on D, in D-1's file
+    samples(P, D, [obs(T0 + 60 * k, "active") for k in range(1, 1440)] + [obs(T0 + 3, "activating", since=I + 7)])
+    r = C.check_stops(P, decl(), D, T0 + 86400 + 7200)
+    assert r["status"] == "pass", r["detail"]                         # the D-1 restart's window covers D's start
+    assert r["detail"]["planned"] == []                               # its stop is judged on D-1, not on D
+    samples(P, prev, [obs(T0 - 0.01, "deactivating", aux_q=(0.02, 0.03), since=I - 3)])
+    assert C.check_stops(P, decl(), D, T0 + 86400 + 7200)["status"] == "fail"   # read from D-1's file, judged on D
+
+
+def test_188_samples_from_before_188_are_judged_as_then(P):
+    write(P.stops / "second" / f"session_{AUX}" / "gate.json", {"pass": True, "stop_command_t": T0 + 600,
+                                                                "stopped_t": T0 + 603})
+    write(P.stopev / "operations" / "2.json", {"namespace": "second", "old_session": AUX, "mode": "restart",
+                                               "start_rc": 0, "new_session": AUXNEW, "start_reference": T0 + 604,
+                                               "stages": [{"stage": "stop_issued", "t": T0 + 599.9},
+                                                          {"stage": "started"}]})
+    rows = [{"t": T0 + 60 * k, "units": {"recorder_v4": {"active": "active"}, "recorder_v4_aux": {"active": "active"}}}
+            for k in range(1440)]
+    rows[10]["units"]["recorder_v4_aux"]["active"] = "deactivating"   # t = the stop command: exempt, as before
+    samples(P, D, rows)
+    assert C.check_stops(P, decl(), D, T0 + 86400 + 7200)["status"] == "pass"
+    rows[10]["t"] = T0 + 599.95                                        # before the stop command: a fault, as before
+    samples(P, D, rows)
+    assert C.check_stops(P, decl(), D, T0 + 86400 + 7200)["status"] == "fail"
+    assert C.restarts(P, "second")[0]["issued_t"] == T0 + 599.9      # E3's stop_issued time is the new start

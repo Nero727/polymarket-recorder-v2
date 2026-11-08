@@ -5,7 +5,9 @@
 #   - Silent in the nightly maintenance window (00:00-02:59 UTC), like the worker.  CUTOFF is 23:58 UTC: the scope is
 #     launched with RuntimeMaxSec chosen so that its enforced end (RuntimeMaxSec + TimeoutStopSec, SIGTERM then
 #     SIGKILL) lies before CUTOFF; with less than MIN_S left nothing is launched.
-#   - One capped scope: 300 MiB, no swap, half a core, nice 19, ionice idle, RuntimeMaxSec at most 900.  The Python
+#   - One capped scope: 300 MiB, no swap, one core (#188: half a core until 2026-11; it timed out at 900 s on 10-25
+#     twice, 10-28 and 11-04, and holds the heavy lock while it runs), nice 19, ionice idle, RuntimeMaxSec at most
+#     900.  #188 R3: its own failed scope is cleared only after the outcome is logged and the status written.  The Python
 #     process takes the heavy lock (flock -n) on its own descriptor for its whole life (busy: exit 75, deferred), so
 #     the worker's G10 and the m-index batch never run at the same time; rclone (the Drive reads of chunks that left
 #     the box) runs as its child inside the scope and inherits the descriptor.
@@ -34,17 +36,17 @@ l=$(( CUTOFF - $(date +%s) - STOP_S ))
 s=900; [ $l -lt $s ] && s=$l
 U=rv4-union-$(date +%s%N)
 t=$(date +%s)
-sudo -n systemd-run --quiet --scope --unit $U -p MemoryMax=300M -p MemorySwapMax=0 -p CPUQuota=50% \
+sudo -n systemd-run --quiet --scope --unit $U -p MemoryMax=300M -p MemorySwapMax=0 -p CPUQuota=100% \
   -p RuntimeMaxSec=$s -p TimeoutStopSec=$STOP_S sudo -n -u ubuntu nice -n 19 ionice -c3 \
   /usr/bin/python3 -I $Q/union_windows.py run $Q/segments $OUT --raw $RAW --mindex $Q/mindex --cov $Q/coverage \
   --boot $Q/health --seals $SEALS --drive "$DRIVE" --lock $LOCK --max $MAX --deadline $(( t + s - 30 ))
 rc=$?
 res=$(systemctl show -p Result --value $U.scope 2>/dev/null)
-case $res in success|"") ;; *) sudo -n systemctl reset-failed $U.scope 2>/dev/null;; esac
 case $rc in
   0) status done "" ;;
   2) echo "$(now) some results raised; see their attempt records"; status errors "some results raised" ;;
   75) echo "$(now) the heavy lock is busy; deferred"; status deferred "heavy lock busy" ;;
   *) echo "$(now) exit $rc ($res)"; status failed "exit $rc (${res:-unknown})" ;;
 esac
+case $res in success|"") ;; *) sudo -n systemctl reset-failed $U.scope 2>/dev/null;; esac   # #188 R3: after the record
 exit 0

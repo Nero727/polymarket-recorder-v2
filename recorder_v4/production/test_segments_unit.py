@@ -693,8 +693,33 @@ def test_the_cpu_quota_follows_the_stage():                                     
     assert "CPUQuota=100%" in U.scope_cmd("rv4-g10-x", 500, 1800)
     assert "CPUQuota=100%" in U.scope_cmd("rv4-g10-x", 300, 1800, 512)             # the swap trial is a G10 stage too
     seg = U.scope_cmd("rv4-seg-x", 300, 2400)
-    assert "CPUQuota=50%" in seg and "CPUQuota=100%" not in seg
+    assert "CPUQuota=100%" in seg                                                  # #188 R2: one core for segments
     assert sum(1 for x in seg if x.startswith("CPUQuota=")) == 1
+    assert U.G10_MAX_S == 3000 and U.RUN_MAX_S == 2400
+
+
+def test_188_reset_own_clears_only_its_own_failed_scope():
+    """#188 R3: the exact scope, only when its Result is not success; any error resets nothing."""
+    calls = []
+
+    class Out:
+        def __init__(self, s):
+            self.stdout = s
+
+    def fake(result):
+        def run(args, **kw):
+            calls.append(args)
+            return Out(result + "\n") if args[:2] == ["systemctl", "show"] else Out("")
+        return run
+    assert U.reset_own("rv4-g10-a", run=fake("success")) is None and calls[-1][0] == "systemctl"
+    assert U.reset_own("rv4-g10-a", run=fake("")) is None                         # no such unit: nothing to reset
+    calls.clear()
+    assert U.reset_own("rv4-g10-a", run=fake("timeout")) == "timeout"
+    assert calls[-1] == ["sudo", "-n", "systemctl", "reset-failed", "rv4-g10-a.scope"]
+
+    def boom(args, **kw):
+        raise OSError("no systemctl")
+    assert U.reset_own("rv4-g10-a", run=boom) is None
 
 
 def test_the_trial_state_comes_from_the_flag_and_the_log(tmp_path):
@@ -985,3 +1010,22 @@ def test_185r2_g10_completes_only_after_its_scope_is_confirmed_empty(tmp_path, m
     st, r = run(tmp_path / "b", g10=True)
     stages = [json.loads(x)["stage"] for x in (tmp_path / "b" / "out" / "decisions.jsonl").read_text().splitlines()]
     assert st == "deferred" and r is None and "segments_launch" not in stages
+
+
+def test_188_a_failed_scope_is_reset_only_after_its_durable_record(tmp_path, monkeypatch):
+    """#188 R3: each stage's own scope, after g10_done / the result were written; never when the record failed."""
+    seen = []
+    monkeypatch.setattr(U, "reset_own", lambda name, run=None: seen.append(name) or "timeout")
+    st, r = run(tmp_path, g10=True)
+    recs = [json.loads(x) for x in (tmp_path / "out" / "decisions.jsonl").read_text().splitlines()]
+    stages = [x["stage"] for x in recs]
+    resets = [x for x in recs if x["stage"] == "scope_reset"]
+    assert [x["scope"] for x in resets] == [n + ".scope" for n in seen] and len(seen) == 2
+    assert seen[0].startswith("rv4-g10-") and seen[1].startswith("rv4-seg-")
+    assert stages.index("g10_done") < stages.index("scope_reset") < stages.index("segments_launch")
+    assert stages[-1] == "scope_reset" and stages[-2] == "result" and resets[0]["result"] == "timeout"
+    seen.clear()
+    real = U.note
+    monkeypatch.setattr(U, "note", lambda out, rec: False if rec["stage"] == "g10_done" else real(out, rec))
+    st, r = run(tmp_path / "b", g10=True)
+    assert seen == []                                                    # no durable completion: nothing reset

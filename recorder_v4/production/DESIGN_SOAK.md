@@ -463,6 +463,58 @@ Notes, not blocking:
 - The kept matching-carried-forward test does not assert class quality_tool, though the code returns it.
 - 663 / 689 MiB are conditional extrapolations, not bounds.
 
+**#188 (2026-11-08): the soak of T0 2026-11-05T15:00Z failed by its own rules.**  Its declaration and day files
+(soak/checks_1793890800) are kept unchanged.
+- 20261107 stops: fail, recorder_or_data, so S5 said the soak FAILS.
+  - One minute sample (t 1794062521.682) read the aux as "deactivating".  aux_mem_watch's planned restart had its
+    issue record at .656 and the journal's "Stopping" at .715.  G passed, and the new session started 12 s later.
+  - sample() took t BEFORE its reads, and the window started at the journal's Stopping.
+  - An ordering artifact is plausible, not proven: the read time was not recorded.
+- 20261105 pipeline: fail.  G10 for hours 14-16 was killed at 1800 s (21.9-24.3 CPU-min at about 0.8 core).
+  Segments in the same hours was pinned at its 50% quota, while the CPU was 30-45% idle in its phase.
+- Health failed on every day: systemd kept the killed scopes and two eligibility runs (03:00 on 11-06 and 11-08, over
+  their 300 s) in the failed state, and service_check listed them every hour.
+- Since 10-20, the timeouts were: eligibility 19, union 4, G10 4.  The main's memory stayed stable (headroom 539 of
+  1024 MiB).
+- **#188 design: APPROVE WITH CHANGES** (Astra, header-verified; design only).
+  - R1: time each unit's query (start and end).  A straddle of the window's start is not exempt, nor is a failed
+    query or an invalid time.  An observation belongs to the day of its own time; windows come from every verified
+    planned restart, on any day.  The t fallback is for legacy samples only.
+  - R2: segments CPUQuota 100%, G10_MAX_S 3000, max_stage_s.g10 3000.  The last combined admission is 22:28 UTC, not
+    my 23:10.
+  - R3: no generic run-r exemption.  Use exact ownership with a recorded disposition, or have an owner reset only its
+    own scope after its durable record.
+  - R4: observe the Monday 11-09 peak under the new settings, then declare T0 2026-11-10 15:00Z if capture and
+    backlog support it.  21 h a day allow 52.5 min of work per incoming hour before overhead.
+  - P3: 900 s for both label scopes (eligibility.py and rv4_summary.py).
+- Built (#188 code, for review):
+  - soak_sampler.py: each unit's state with its query's q0 and q1 and `since`, systemd's StateChangeTimestamp in
+    microseconds.  A failed query gives active None; an unparsable time gives since None.
+  - soak_check.py:
+    - restarts() carries each plan's issue time: E3's stop_issued, and aux_mem_watch's issued_t, both written before
+      the stop command.
+    - A non-active observation is exempt only when since >= the issue time and q1 <= new start + 120 s, in that
+      unit's own windows (any day).  Observations are placed by q0 (the D-1 file is read too).  Legacy samples (no
+      q0) are judged as then: t against [the stop command, new start + 120 s].
+    - The label scopes are added to PIPELINE_UNITS and KERNEL_OOM_SCOPE.
+  - soak_declare.py: max_stage_s.g10 3000; cpu_quota_pct; oom_scopes with rv4-elig- and rv4-summ-.
+  - segments_unit.py: G10_MAX_S 3000, STAGE_CPU_PCT 100, and reset_own().  reset_own() runs only after the stage's
+    durable record (g10_done, or the result) is written, and only for its exact scope; each reset writes a
+    scope_reset record.
+  - union_windows_hourly.sh: CPUQuota 100%, an addition this review was not asked about.  Union takes the heavy lock
+    and timed out 4 times at 50%.  The reset of its own failed scope now comes after the logged outcome and the
+    status.
+  - eligibility_run.sh: RuntimeMaxSec 900; named scopes rv4-elig-<ns> and rv4-summ-<ns>.  A failed one is logged
+    first, then only it is reset.
+  - install_r188.sh installs the six files under the heavy lock.  Then, once, it resets exactly the five failed scopes
+    the failed soak left, each recorded first.
+- Tests:
+  - test_soak.py: 84 pass (4 new for #188; all 4 fail on the old code).
+  - test_segments_unit.py: 58 pass (2 new).
+  - test_union_windows_hourly.sh: ALL PASS (CPUQuota 100%; the reset after the recorded outcome).
+  - test_eligibility_run.sh (new): ALL PASS.  Both harnesses fail on the old scripts.
+  - test_install_r188.sh: 3 of 3 ALL PASS on the box.
+
 ## E1. Declaration (soak_declare.py), before the interval starts
 - Start conditions, checked and recorded.  Any failure means no declaration:
   - E0 done and still current (182-R7), read under aux_mem_watch's lock so no rollback can race it: `done`, no

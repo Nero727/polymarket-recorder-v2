@@ -28,7 +28,10 @@ their deadlines.  Criteria (the declaration's parameters):
             `unknown` evidenced, no part without evidence, ends at its verified window's end, <= the tolerance, the
             hour's structure intact); anything else is a fault.
   stops     every stop of D gated, passing G and planned as above; no lifecycle failure record; each unit active in
-            every minute sample outside ITS OWN planned restarts.
+            every minute sample outside ITS OWN planned restarts (#188 R1: a non-active observation is exempt only
+            when the state it shows began at or after one of that unit's verified planned restarts' issue record --
+            written before the stop command, on any day -- and was seen by that window's end; a failed query or an
+            invalid time is not exempt; an observation belongs to the day of its own query start).
   seals     both namespaces' seal of D complete (pending until D + 1 day 01:00 UTC).
   index     every pm/pmb chunk of D's seals indexed (ledger `written`, entry `ok`) within 24 h of the seal; no
             m-index attention item beyond the declared ones in the status in force during D (the last snapshot before
@@ -48,7 +51,7 @@ their deadlines.  Criteria (the declaration's parameters):
             union republication with an unchanged dependency digest (F1).  Every launched g10 or segments attempt
             record of D with valid working-set evidence below its cap in exact bytes (#183; an explicit no-launch is
             exempt, a missing or legacy record fails); zero OBSERVED OOM kills of pipeline scopes (rv4-seg-, rv4-g10-,
-            rv4-union-, run-r), counted once per scope from the verified daily journal (a collection error is not a
+            rv4-union-, rv4-elig-, rv4-summ- (#188: the label scopes, named), run-r), counted once per scope from the verified daily journal (a collection error is not a
             zero) and the launches' memory.events; runtime-limit stops are listed, not counted against it.
   resources the minute samples of D: free space >= the aux guard + min_free_above_aux_guard_b in every sample (#186;
             the nightly push and cleanup are the reserve); MemAvailable >= 300 MiB; the main's non-reclaimable
@@ -81,8 +84,9 @@ from pathlib import Path
 from typing import Callable, Optional
 
 DAY = 86400
-PIPELINE_UNITS = re.compile(r"^(rv4-seg-|rv4-g10-|rv4-union-|run-r[0-9a-f]+\.scope)")   # union too (183-R2)
-KERNEL_OOM_SCOPE = re.compile(r"oom_memcg=/system\.slice/((?:rv4-seg-|rv4-g10-|rv4-union-|run-r[0-9a-f]+)[^,\s]*)")
+PIPELINE_UNITS = re.compile(r"^(rv4-seg-|rv4-g10-|rv4-union-|rv4-elig-|rv4-summ-|run-r[0-9a-f]+\.scope)")  # 183-R2, #188
+KERNEL_OOM_SCOPE = re.compile(
+    r"oom_memcg=/system\.slice/((?:rv4-seg-|rv4-g10-|rv4-union-|rv4-elig-|rv4-summ-|run-r[0-9a-f]+)[^,\s]*)")
 WS_FEEDS = {"dev": ("BIN", "BIN_TRADE", "CB", "POLYBOLT"), "second": ("BIN_TRADE",)}
 MARKET_PREFIX = {"dev": "PM:", "second": "PMB:"}
 ACQ_FEEDS = {"dev": ("BOOK", "clob", "clob_markets", "gamma", "ledger"), "second": ()}
@@ -258,6 +262,11 @@ def in_force(files: list, a: float, b: float) -> list:
             + [f for f in files if snap_t(f) is None])
 
 
+def num(x) -> bool:
+    """A finite int or float (not a bool)."""
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
 def journal_t(r: dict) -> Optional[float]:
     """A journal record's time (__REALTIME_TIMESTAMP, microseconds); None if absent or invalid."""
     try:
@@ -347,8 +356,10 @@ def restarts(p: Paths, ns: str) -> list:
         if op.get("namespace") == ns and op.get("mode") == "restart" and "stop_issued" in stages \
                 and "started" in stages and op.get("start_rc") == 0 and op.get("new_session") \
                 and isinstance(op.get("start_reference"), (int, float)):
+            issued = [s.get("t") for s in op.get("stages") or [] if s.get("stage") == "stop_issued"]
             plans.setdefault(op["old_session"], []).append(
-                {"by": f"operation {f.name}", "new_session": op["new_session"], "new_start_t": op["start_reference"]})
+                {"by": f"operation {f.name}", "new_session": op["new_session"], "new_start_t": op["start_reference"],
+                 "issued_t": issued[0] if len(issued) == 1 and num(issued[0]) else None})   # before `systemctl stop`
     if ns == "second":
         recs = jsonl(p.health / "aux_interruptions.jsonl")
         resolved = {r.get("id"): r for r in recs if r.get("kind") == "resolved" and r.get("of") == "planned"}
@@ -359,7 +370,8 @@ def restarts(p: Paths, ns: str) -> list:
                 old = str(r["old_session"]).replace("session_", "", 1)
                 plans.setdefault(old, []).append({"by": f"aux_mem_watch {r['id']}",
                                                   "new_session": str(res.get("new_session")).replace("session_", "", 1),
-                                                  "new_start_t": r["active_t"]})
+                                                  "new_start_t": r["active_t"],   # issued_t: before the restart call
+                                                  "issued_t": r.get("issued_t") if num(r.get("issued_t")) else None})
     out = []
     for g in globbed(p.stops / ns, "session_*/gate.json"):
         gate = jload(g, {}) or {}
@@ -370,7 +382,8 @@ def restarts(p: Paths, ns: str) -> list:
                     "stopped_t": gate.get("stopped_t"), "planned": one is not None,
                     "planned_by": one["by"] if one else (f"{len(pl)} candidate records" if pl else None),
                     "new_session": one["new_session"] if one else None,
-                    "new_start_t": one["new_start_t"] if one else None, "gate": ev(g)})
+                    "new_start_t": one["new_start_t"] if one else None,
+                    "issued_t": one["issued_t"] if one else None, "gate": ev(g)})
     return out
 
 
@@ -635,6 +648,28 @@ def check_capture(p: Paths, decl: dict, D: str, now: float) -> dict:
 
 
 # ---------------------------------------------------------------- stops
+def obs_time(s: dict, v: dict) -> Optional[float]:
+    """#188 R1: when a unit was observed -- its own query's start q0; the sample's t for samples from before #188."""
+    if "q0" not in v and "since" not in v:
+        return s.get("t") if num(s.get("t")) else None
+    return v["q0"] if num(v.get("q0")) else None
+
+
+def planned_obs(s: dict, v: dict, wins: list) -> bool:
+    """#188 R1: a non-active observation is planned only when the state it shows BEGAN (systemd's StateChangeTimestamp)
+    inside one of the unit's own verified planned restarts -- at or after that restart's issue record, which is
+    written before its stop command -- and was seen (q1) by that window's end.  A failed query, a missing or invalid
+    time, or a state that began before the issue record (a straddle) is not planned inactivity.  Samples from before
+    #188 (no q0) are judged as they were then: the sample's t against [the stop command, new start + 120 s]."""
+    if "q0" not in v and "since" not in v:
+        return num(s.get("t")) and any(num(w["legacy_start"]) and w["legacy_start"] <= s["t"] <= w["end"]
+                                       for w in wins)
+    since, q0, q1 = v.get("since"), v.get("q0"), v.get("q1")
+    if v.get("active") is None or not (num(since) and num(q0) and num(q1)) or not since <= q1 or not q0 <= q1:
+        return False
+    return any(num(w["start"]) and w["start"] <= since and q1 <= w["end"] for w in wins)
+
+
 def check_stops(p: Paths, decl: dict, D: str, now: float) -> dict:
     t0, t1 = span(decl, D)                                      # inside the declared interval only (#187)
     bad, ok, evidence = [], [], []
@@ -642,11 +677,13 @@ def check_stops(p: Paths, decl: dict, D: str, now: float) -> dict:
     for ns in ("dev", "second"):
         for r in restarts(p, ns):
             evidence.append(r["gate"])
+            if r["pass"] and r["planned"] and num(r.get("new_start_t")):   # every verified one, any day (#188 R1)
+                windows[UNIT_OF[ns]].append({"start": r.get("issued_t"), "legacy_start": r.get("stop_command_t"),
+                                             "end": r["new_start_t"] + 120, "session": r["session"]})
             if r["stopped_t"] is None or not t0 <= r["stopped_t"] < t1:
-                continue
+                continue                                        # a stop is judged on its own day
             if r["pass"] and r["planned"]:
                 ok.append(r)
-                windows[UNIT_OF[ns]].append((r["stop_command_t"], r["new_start_t"] + 120))
             else:
                 bad.append({**r, "why": "G failed" if not r["pass"] else "not a planned restart (#182 R2)"})
         for f in globbed(p.stops / ns, "lifecycle_*.json"):
@@ -655,14 +692,24 @@ def check_stops(p: Paths, decl: dict, D: str, now: float) -> dict:
                 bad.append({"why": "an observed lifecycle without a session", "record": ev(f)})
     pend = jload(p.stopev / "pending.json", {}) or {}
     inactive = []
-    sf = p.samples / f"samples_{D}.jsonl"
-    evidence.append(ev(sf))
-    for s in jsonl(sf):
-        if not t0 <= s.get("t", 0) < t1:
-            continue
+    rows = []
+    for d in (time.strftime("%Y%m%d", time.gmtime(day_t(D) - DAY)), D):   # an observation of D may sit in D-1's file
+        sf = p.samples / f"samples_{d}.jsonl"
+        evidence.append(ev(sf))
+        rows += jsonl(sf)
+    for s in rows:
         for u, v in (s.get("units") or {}).items():
-            if v.get("active") != "active" and not any(a <= s["t"] <= b for a, b in windows.get(u, [])):
-                inactive.append({"t": s["t"], "unit": u, "active": v.get("active")})
+            when = obs_time(s, v)
+            if when is None:
+                if v.get("active") != "active" and t0 <= (s.get("t") if num(s.get("t")) else -1) < t1:
+                    inactive.append({"t": s.get("t"), "unit": u, "active": v.get("active"),
+                                     "why": "an observation without a valid time"})
+                continue
+            if not t0 <= when < t1 or v.get("active") == "active":
+                continue
+            if not planned_obs(s, v, windows.get(u, [])):
+                inactive.append({"t": s.get("t"), "unit": u, "active": v.get("active"), "q0": v.get("q0"),
+                                 "q1": v.get("q1"), "since": v.get("since")})
     if inactive:
         bad.append({"why": "a unit not active outside its own planned restart", "samples": inactive[:20],
                     "n": len(inactive)})

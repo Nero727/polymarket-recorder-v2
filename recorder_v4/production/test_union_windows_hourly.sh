@@ -4,12 +4,12 @@
 # RuntimeMaxSec, TimeoutStopSec, CPUQuota and MemoryMax), and the real nice, ionice and union_windows.py run (it takes
 # the real heavy lock); a systemctl stub gives the Result from $SB/result; a date stub gives `date +%s` from $SB/clock
 # when that file exists.
-#   U1  a run over an empty segments tree: status done; one scope, 300M, 50%, TimeoutStopSec 10, RuntimeMaxSec 900;
+#   U1  a run over an empty segments tree: status done; one scope, 300M, 100% (#188), TimeoutStopSec 10, RuntimeMaxSec 900;
 #   U2  the heavy lock is held elsewhere: exit 75, deferred, no attempt recorded;
 #   U3  the previous run is still active: skipped, no scope;
 #   U4  at 23:45 the scope's enforced end lies before 23:58; at 23:50 nothing is launched (deferred);
 #   U5  a result that does not parse: status errors, its attempt record says error, the run goes on;
-#   U6  a failed scope (exit 137, Result oom-kill): status failed with the Result, and the scope is reset;
+#   U6  a failed scope (exit 137, Result oom-kill): status failed with the Result, and then the scope is reset;
 #   U7  a killed run's leftover scratch is removed under the lock; with the lock busy it is left alone.
 # Run on the box from recorder_v4/production:  bash test_union_windows_hourly.sh
 set -u
@@ -40,7 +40,11 @@ exec "$@"
 EOF
   cat > $SB/bin/systemctl <<'EOF'
 #!/bin/bash
-case "$*" in show*) cat $SB/result 2>/dev/null || echo success;; reset-failed*) echo "$2" >> $SB/resets;; esac
+case "$*" in show*) cat $SB/result 2>/dev/null || echo success;;
+  reset-failed*) echo "$2" >> $SB/resets          # #188 R3: is the outcome already recorded when the reset comes?
+    grep -q '"outcome": "failed"' $SB/q/union/.status/last_run.json 2>/dev/null && echo recorded >> $SB/order \
+      || echo unrecorded >> $SB/order;;
+esac
 EOF
   cat > $SB/bin/date <<'EOF'
 #!/bin/bash
@@ -56,8 +60,8 @@ nscopes() { [ -e $SB/scopes ] && wc -l < $SB/scopes || echo 0; }
 echo "U1 an empty segments tree"
 setup; run
 check "status done" '[ "$(lastrun)" = "done " ]'
-check "one scope: RuntimeMaxSec 900, TimeoutStopSec 10, CPUQuota 50%, MemoryMax 300M" \
-  '[ "$(nscopes)" = 1 ] && [ "$(cut -d" " -f3- $SB/scopes)" = "900 10 50% 300M" ]'
+check "one scope: RuntimeMaxSec 900, TimeoutStopSec 10, CPUQuota 100% (#188), MemoryMax 300M" \
+  '[ "$(nscopes)" = 1 ] && [ "$(cut -d" " -f3- $SB/scopes)" = "900 10 100% 300M" ]'
 
 echo "U2 the heavy lock is held elsewhere"
 setup; ( exec 9> $Q/.heavy.lock; flock 9; touch $SB/held; sleep 30 ) & H=$!
@@ -91,6 +95,7 @@ setup; printf 'exit 137\n' > $Q/stub.sh; echo oom-kill > $SB/result
 sed -i 's#/usr/bin/python3 -I $Q/union_windows.py#/bin/sh $Q/stub.sh#' $SB/run.sh; run
 check "status failed with the Result" '[ "$(lastrun)" = "failed exit 137 (oom-kill)" ]'
 check "the scope was reset" 'grep -q "^rv4-union-.*\.scope$" $SB/resets'
+check "the reset came after the outcome was recorded (#188 R3)" '[ "$(cat $SB/order)" = recorded ]'
 
 echo "U7 a killed run's leftover scratch"
 setup; mkdir -p $Q/union/.scratch/u1/work; touch $Q/union/.scratch/u1/work/x; run

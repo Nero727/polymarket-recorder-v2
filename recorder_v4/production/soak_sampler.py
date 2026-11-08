@@ -4,8 +4,9 @@ records for the pipeline jobs, a rotating decisions.jsonl, text-only sync and st
 status).  root, cron every minute.
 
 Every run:
-  - a sample appended to OUT/samples_<YYYYMMDD>.jsonl: t, free_b of /, MemAvailable and swap used (MiB), and per
-    recorder unit its ActiveState, memory.max, memory.current and non-reclaimable bytes (anon + kernel + shmem of
+  - a sample appended to OUT/samples_<YYYYMMDD>.jsonl: t (taken BEFORE the reads below), free_b of /, MemAvailable
+    and swap used (MiB), and per recorder unit its ActiveState with its own query's start q0 and end q1 and the time
+    systemd entered that state, `since` (#188 R1), memory.max, memory.current and non-reclaimable bytes (anon + kernel + shmem of
     memory.stat, the formula of aux_mem_watch.py:105) with headroom_mib = (max - non-reclaimable) / MiB;
   - the m-index status (MINDEX_STATUS, overwritten by every chunk_mindex run) copied to
     OUT/mindex_status/status_<UTC>.json when its sha256 changed.
@@ -81,11 +82,32 @@ def unit_mem(cg: Path, unit: str) -> dict:
             "headroom_mib": None if mxi is None else (mxi - nonrec) // MIB}
 
 
-def active(unit: str, run: Callable) -> Optional[str]:
+def since_t(s: Optional[str]) -> Optional[float]:
+    """systemd's `--timestamp=us+utc` form ("Sat 2026-11-07 14:42:13.369283 UTC") as epoch seconds; None otherwise."""
     try:
-        return run(["systemctl", "show", f"{unit}.service", "-p", "ActiveState", "--value"]).strip()
-    except Exception:  # noqa: BLE001
+        _, d, hms, tz = s.split()
+        whole, _, frac = hms.partition(".")
+        if tz != "UTC" or len(frac) != 6:
+            return None
+        return calendar.timegm(time.strptime(f"{d} {whole}", "%Y-%m-%d %H:%M:%S")) + int(frac) / 1e6
+    except (AttributeError, ValueError):
         return None
+
+
+def active(unit: str, run: Callable, clock: Callable = time.time) -> dict:
+    """#188 R1: the unit's ActiveState, observed by ONE query, with the query's start q0 and end q1 (the state was
+    read somewhere in [q0, q1]) and `since`, the time systemd entered that state (StateChangeTimestamp, us).  A failed
+    query gives active None; a missing or unparsable timestamp gives since None."""
+    q0 = clock()
+    try:
+        out = run(["systemctl", "show", f"{unit}.service", "-p", "ActiveState", "-p", "StateChangeTimestamp",
+                   "--timestamp=us+utc"])
+    except Exception:  # noqa: BLE001
+        return {"active": None, "q0": q0, "q1": clock(), "since": None}
+    q1 = clock()
+    kv = dict(x.split("=", 1) for x in out.splitlines() if "=" in x)
+    return {"active": kv.get("ActiveState", "").strip() or None, "q0": q0, "q1": q1,
+            "since": since_t(kv.get("StateChangeTimestamp"))}
 
 
 def run_cmd(args: list) -> str:
@@ -96,7 +118,7 @@ def sample(now: float, cg: Path = CG, run: Callable = run_cmd, root: str = "/") 
     mi = meminfo()
     return {"t": now, "free_b": shutil.disk_usage(root).free, "mem_available_mib": mi.get("MemAvailable"),
             "swap_used_mib": (mi.get("SwapTotal") or 0) - (mi.get("SwapFree") or 0),
-            "units": {u: {"active": active(u, run), **unit_mem(cg, u)} for u in UNITS}}
+            "units": {u: {**active(u, run), **unit_mem(cg, u)} for u in UNITS}}
 
 
 def append_sample(out: Path, health: Optional[Path], rec: dict) -> None:

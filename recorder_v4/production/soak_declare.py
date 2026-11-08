@@ -124,9 +124,10 @@ CRITERIA = {
                        "cap_b; an explicit no-launch record (with its reason) is exempt; a missing, malformed, foreign "
                        "or legacy record fails.  Every launch record (written before its stage starts; no record, no "
                        "launch) needs a terminal record of its scope; a scope-alive record alone fails (#183, #185 R4)",
-               "max_stage_s": {"segments": 2400, "g10": 1800}},
+               "max_stage_s": {"segments": 2400, "g10": 3000}},                 # g10 1800 -> 3000 (#188 R2)
            "caps_in_force_mib": {"segments": 600, "g10": 800},
-           "oom_scopes": ["rv4-seg-", "rv4-g10-", "rv4-union-", "run-r"],
+           "cpu_quota_pct": {"g10": 100, "segments": 100, "union": 100, "eligibility": 50, "summary": 50},  # #188
+           "oom_scopes": ["rv4-seg-", "rv4-g10-", "rv4-union-", "rv4-elig-", "rv4-summ-", "run-r"],
            "zero_pipeline_oom_kills": "counted once per scope from the verified daily journal (unit results and "
                                       "kernel OOM records) and the launches' memory.events; zero OBSERVED kills, "
                                       "not a proof that no spike reached a cap",

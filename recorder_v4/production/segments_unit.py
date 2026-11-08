@@ -93,11 +93,14 @@ from typing import Optional
 
 FILE_RE = re.compile(r"^(?P<stream>[a-z]+)_(?P<session>.+)_(?P<hour>\d{10})_(?P<part>\d{3})\.(?P<rest>.+)$")
 RUN_MAX_S = 2400                                    # segments.py measured 16 min wall for a 3-hour view at half a core
-G10_MAX_S = 1800                                    # g10_bound.py measured 6.6 min CPU for a 3-hour view (one core)
-# The G10 stage's CPU quota (QMS #162; DESIGN_QUALITY_OPS.md A20): one full core.  Since the data volume doubled
+# G10_MAX_S (#188 R2): 1800 -> 3000.  On 2026-11-05 (a weekday) the G10 of hours 14-16 was killed at 1800 s after
+# 21.9-24.3 CPU-min at about 0.8 core; a peak hour needs more than 30 min of wall.
+G10_MAX_S = 3000
+# The CPU quotas (QMS #162; DESIGN_QUALITY_OPS.md A20): one full core for G10.  Since the data volume doubled
 # (10-18 20:00), a busy hour needs ~1000 s of CPU (2026102015: 1008 s), more than half a core gives in G10_MAX_S.
-# The total CPU is the same; it ends sooner.  The segments stage keeps half a core.
-G10_CPU_PCT, STAGE_CPU_PCT = 100, 50
+# The total CPU is the same; it ends sooner.  #188 R2: the segments stage gets one core too -- on 2026-11-05 it used
+# exactly its half core (14.2-14.7 CPU-min in about 1790 s) while 30-45% of the CPU was idle in its phase.
+G10_CPU_PCT, STAGE_CPU_PCT = 100, 100
 SEG_CAP_MIB, G10_CAP_MIB = 300, 500                 # segments.py 220 MB, g10_bound.py 426 MB measured peaks; segments
                                                     # at 300 MiB without swap (QMS #144 Q3; DESIGN A7)
 G10_TRIAL_RAM_MIB, G10_TRIAL_SWAP_MIB = 300, 512    # the guarded G10 swap trial (QMS #144 R2-R4; DESIGN A7)
@@ -326,6 +329,22 @@ def scope_cmd(name: str, cap_mib: int, max_s: int, swap_mib: int = 0) -> list:
             "-p", f"MemorySwapMax={swap_mib}M" if swap_mib else "MemorySwapMax=0", "-p", f"CPUQuota={cpu}%",
             "-p", f"RuntimeMaxSec={max_s}",
             "sudo", "-n", "-u", "ubuntu", "nice", "-n", "19", "ionice", "-c3"]
+
+
+def reset_own(name: str, run=subprocess.run) -> Optional[str]:
+    """#188 R3: called only after this stage's outcome is durably recorded.  It clears systemd's failed state of THIS
+    stage's own scope (its exact name), so one failure is not carried into every later service check; the failure
+    stays in the decisions record and the journal.  Returns the scope's Result when it was reset, else None (success,
+    no such unit, or an unreadable state: nothing is reset)."""
+    try:
+        res = run(["systemctl", "show", "-p", "Result", "--value", name + ".scope"], capture_output=True, text=True,
+                  timeout=30).stdout.strip()
+        if not res or res == "success":
+            return None
+        run(["sudo", "-n", "systemctl", "reset-failed", name + ".scope"], capture_output=True, timeout=30)
+        return res
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def scope_kill(name: str) -> bool:
@@ -914,6 +933,8 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
             # the attempt stays unresolved (the soak's inventory fails it), and segments does not run on it
             if not dec("g10_done", "scope_empty", wall_s=g10_s, ws=ws_rec(name)):
                 return "deferred"
+            if (was := reset_own(name)) is not None:                  # #188 R3: after the durable completion only
+                dec("scope_reset", "reset_failed", scope=name + ".scope", result=was)
         elif g10_py and "status" not in res["g10"]:
             res["g10"]["status"] = "G10 off (fallback C)" if g10_off.exists() else "G10 not run"
         kept = st["held"]
@@ -1001,8 +1022,10 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
             res["windows"] = [{"window_ts": w, "status": "unvalidated", "reason": "run failed",
                                "g10": res["g10"].get("status")} for w in windows]
             write_once(dest, res)
-            dec("result", "unvalidated", reason="run failed", segments_exit=rc, wall_s=seg_s,
-                peak_mib=peak_mib(name), cap_mib=SEG_CAP_MIB, ws=ws_rec(name))
+            if dec("result", "unvalidated", reason="run failed", segments_exit=rc, wall_s=seg_s,
+                   peak_mib=peak_mib(name), cap_mib=SEG_CAP_MIB, ws=ws_rec(name)) \
+                    and (was := reset_own(name)) is not None:         # #188 R3: after the durable result only
+                dec("scope_reset", "reset_failed", scope=name + ".scope", result=was)
             return res["status"]
         if kept:                                                     # archived only with a completed result
             target = out_dir / sd.name / f"segments_{sid}_{hour}.g10.json"
@@ -1033,9 +1056,11 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
             res["segments_file"] = {"file": target.name, "sha256": sha256_file(target)}
     res["status"] = "validated" if all(w["status"] == "validated" for w in res["windows"]) else "partly_unvalidated"
     write_once(dest, res)
-    dec("result", res["status"], wall_s=seg_s, g10=res["g10"].get("status"),
-        peak_mib=peak_mib(name) if not skip_seg_peak(res) else None, cap_mib=SEG_CAP_MIB,
-        ws=ws_rec(f"rv4-seg-{tag}", ran=not skip_seg_peak(res)))
+    if dec("result", res["status"], wall_s=seg_s, g10=res["g10"].get("status"),
+           peak_mib=peak_mib(name) if not skip_seg_peak(res) else None, cap_mib=SEG_CAP_MIB,
+           ws=ws_rec(f"rv4-seg-{tag}", ran=not skip_seg_peak(res))) and not skip_seg_peak(res) \
+            and (was := reset_own(f"rv4-seg-{tag}")) is not None:     # #188 R3: after the durable result only
+        dec("scope_reset", "reset_failed", scope=f"rv4-seg-{tag}.scope", result=was)
     return res["status"]
 
 
