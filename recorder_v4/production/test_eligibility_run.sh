@@ -2,10 +2,13 @@
 # Harness for eligibility_run.sh (QMS #188 P3, R3), on Linux, in a sandbox: the runner with its paths moved into the
 # sandbox and the hour fixed at 12 UTC; a sudo stub records each systemd-run scope (unit, RuntimeMaxSec, CPUQuota,
 # MemoryMax) and exits with $SB/rc_<label> instead of running Python; a systemctl stub gives the Result from
-# $SB/result_<label> and records each reset-failed with whether its outcome line was already in the log.
+# $SB/result_<label> and records each reset-failed with whether that scope's outcome record was already in
+# health/scope_outcomes.jsonl; a sync stub fails while $SB/sync_fail exists.
 #   E1  both scopes named rv4-elig-<ns> and rv4-summ-<ns>, RuntimeMaxSec 900, CPUQuota 50%, MemoryMax 200M; no reset;
-#   E2  the eligibility scope fails (Result timeout, exit 143): its outcome is logged, then only that scope is reset;
-#   E3  the summary scope fails (Result oom-kill): the same for that scope only.
+#   E2  the eligibility scope fails (Result timeout, exit 143): its outcome is recorded, then only that scope is reset;
+#   E3  the summary scope fails (Result oom-kill): the same for that scope only;
+#   E4  the outcome record cannot be written: no reset, the scope stays failed (#188r1 R3);
+#   E5  the outcome record cannot be synced: no reset (#188r1 R3).
 # Run from recorder_v4/production:  bash test_eligibility_run.sh
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -13,7 +16,8 @@ fail=0
 check() { if eval "$2"; then echo "  ok   $1"; else echo "  FAIL $1"; fail=1; fi; }
 setup() {
   SB=$(mktemp -d); export SB
-  Q=$SB/q; mkdir -p $Q/labels $SB/bin
+  Q=$SB/q; mkdir -p $Q/labels $Q/health $SB/bin
+  printf '#!/bin/bash\n[ -e $SB/sync_fail ] && exit 1\nexec /usr/bin/sync "$@"\n' > $SB/bin/sync
   sed -e "s#^Q=/home/ubuntu/rv4_quality; OUT=\$Q/labels#Q=$Q; OUT=\$Q/labels#" -e 's#$(date -u +%H)#12#g' \
       $HERE/eligibility_run.sh > $SB/run.sh
   grep -q "^Q=$Q;" $SB/run.sh || { echo "sandbox rewrite failed"; exit 1; }
@@ -40,7 +44,8 @@ case "$*" in
   show*) for l in eligibility summary; do
            [ "$(cat $SB/unit_$l 2>/dev/null).scope" = "${@: -1}" ] && { cat $SB/result_$l 2>/dev/null || echo success; exit 0; }
          done; echo success;;
-  reset-failed*) grep -q "scope $2 result" $SB/log && echo "$2 logged-first" >> $SB/resets || echo "$2 unlogged" >> $SB/resets;;
+  reset-failed*) grep -q "\"scope\": \"$2\"" $SB/q/health/scope_outcomes.jsonl 2>/dev/null \
+                   && echo "$2 recorded-first" >> $SB/resets || echo "$2 unrecorded" >> $SB/resets;;
 esac
 EOF
   chmod +x $SB/bin/*
@@ -57,14 +62,24 @@ rm -rf $SB
 
 echo "E2 the eligibility scope fails"
 setup; echo 143 > $SB/rc_eligibility; echo timeout > $SB/result_eligibility; run
-check "its outcome logged, then only its own scope reset" \
-  '[ "$(nres)" = 1 ] && [ "$(cat $SB/resets)" = "$(cat $SB/unit_eligibility).scope logged-first" ] && grep -q "eligibility scope .* result timeout (exit 143); reset-failed" $SB/log'
+check "its outcome recorded (scope, exit, Result), then only its own scope reset" \
+  '[ "$(nres)" = 1 ] && [ "$(cat $SB/resets)" = "$(cat $SB/unit_eligibility).scope recorded-first" ] && grep -q "\"exit\": 143, \"result\": \"timeout\"" $Q/health/scope_outcomes.jsonl && grep -q "eligibility scope .* result timeout (exit 143): recorded; reset-failed" $SB/log'
 rm -rf $SB
 
 echo "E3 the summary scope fails"
 setup; echo 137 > $SB/rc_summary; echo oom-kill > $SB/result_summary; run
-check "only the summary scope, after its outcome line" \
-  '[ "$(nres)" = 1 ] && [ "$(cat $SB/resets)" = "$(cat $SB/unit_summary).scope logged-first" ] && grep -q "summary scope .* result oom-kill (exit 137); reset-failed" $SB/log'
+check "only the summary scope, after its outcome record" \
+  '[ "$(nres)" = 1 ] && [ "$(cat $SB/resets)" = "$(cat $SB/unit_summary).scope recorded-first" ] && grep -q "summary scope .* result oom-kill (exit 137): recorded; reset-failed" $SB/log'
+rm -rf $SB
+
+echo "E4 the outcome record cannot be written"
+setup; mkdir $Q/health/scope_outcomes.jsonl; echo 143 > $SB/rc_eligibility; echo timeout > $SB/result_eligibility; run
+check "no reset; left failed, said so" '[ "$(nres)" = 0 ] && grep -q "outcome NOT recorded; left failed" $SB/log'
+rm -rf $SB
+
+echo "E5 the outcome record cannot be synced"
+setup; touch $SB/sync_fail; echo 143 > $SB/rc_eligibility; echo timeout > $SB/result_eligibility; run
+check "no reset; left failed" '[ "$(nres)" = 0 ] && grep -q "outcome NOT recorded; left failed" $SB/log'
 rm -rf $SB
 
 [ $fail = 0 ] && echo "ALL PASS" || echo "SOME FAILED"

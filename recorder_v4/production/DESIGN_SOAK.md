@@ -515,6 +515,41 @@ Notes, not blocking:
   - test_eligibility_run.sh (new): ALL PASS.  Both harnesses fail on the old scripts.
   - test_install_r188.sh: 3 of 3 ALL PASS on the box.
 
+**#188r1 (commit cca0f56): REVISE** (Astra, header-verified; static).  R2, P3 and A1-A3 were accepted: union at one
+core, the named label scopes in the OOM sets, and the five exact historical resets.  Two required changes:
+- 188r1-R1: aux_mem_watch's issued_t is the watch run's START, before its systemctl show, memory and session reads
+  and the restart decision, so a state change between them could be waived.  Now:
+  - run_once takes a fresh intent_t after every check;
+  - it writes intent_t in planned_start (fsynced by rec.add) and in the pending state before `systemctl restart`,
+    and carries it into planned and planned_incomplete;
+  - issued_t keeps its old meaning;
+  - soak_check's aux window starts at intent_t, and a record without intent_t gives no new-format waiver;
+  - aux_mem_watch.py joins install_r188.sh (pins, backup, rollback), installed under its own lock as well (fd 5,
+    as install_main_rev7.sh does).
+  Tests:
+  - the run starts at a and the intent comes at b > a: a state begun in (a, b) is not waived, one begun after b is,
+    and a record without intent_t is not;
+  - in the producer, intent_t > t, it is on disk when `systemctl restart` is called, and it is carried into
+    planned.
+- 188r1-R3: the shell runners reset even when recording failed.  Now a failed scope is reset only after its outcome
+  record (exact scope, time, exit, Result) was appended AND fsynced to health/scope_outcomes.jsonl (`sync FILE`).
+  For union, its status must also have been written, renamed and synced.  On any error the scope stays failed, with a
+  log line.  Harness cases where nothing may be reset:
+  - eligibility E4/E5: the record cannot be written; it cannot be synced;
+  - union U8-U11, each with an older successful status in place: the status write fails; its rename fails; the
+    record's write fails; its sync fails.
+- Note, adopted: reset_own returns (Result, whether reset-failed exited 0), and the scope_reset record says
+  reset_failed or reset_attempt_failed.
+- Framing corrections, adopted:
+  - the cron rewrites the failed soak's existing day files, with their failures kept sticky (not "unchanged");
+  - a union timeout fails health only if an hourly check sees its failed status or scope;
+  - "logged first" was not "durably recorded first".
+- Tests:
+  - PC: test_soak.py, test_segments_unit.py and test_aux_mem_watch.py, 162 passed.
+  - Box: test_eligibility_run.sh, test_union_windows_hourly.sh, and test_install_r188.sh 3 of 3 (15 checks, with H2:
+    the watch lock not obtained) ALL PASS.
+  - The new harness cases fail on cca0f56's scripts.
+
 ## E1. Declaration (soak_declare.py), before the interval starts
 - Start conditions, checked and recorded.  Any failure means no declaration:
   - E0 done and still current (182-R7), read under aux_mem_watch's lock so no rollback can race it: `done`, no

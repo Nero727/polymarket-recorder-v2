@@ -7,7 +7,7 @@
 #     SIGKILL) lies before CUTOFF; with less than MIN_S left nothing is launched.
 #   - One capped scope: 300 MiB, no swap, one core (#188: half a core until 2026-11; it timed out at 900 s on 10-25
 #     twice, 10-28 and 11-04, and holds the heavy lock while it runs), nice 19, ionice idle, RuntimeMaxSec at most
-#     900.  #188 R3: its own failed scope is cleared only after the outcome is logged and the status written.  The Python
+#     900.  #188r1 R3: its own failed scope is cleared only after its status and outcome record are durable.  The Python
 #     process takes the heavy lock (flock -n) on its own descriptor for its whole life (busy: exit 75, deferred), so
 #     the worker's G10 and the m-index batch never run at the same time; rclone (the Drive reads of chunks that left
 #     the box) runs as its child inside the scope and inherits the descriptor.
@@ -48,5 +48,17 @@ case $rc in
   75) echo "$(now) the heavy lock is busy; deferred"; status deferred "heavy lock busy" ;;
   *) echo "$(now) exit $rc ($res)"; status failed "exit $rc (${res:-unknown})" ;;
 esac
-case $res in success|"") ;; *) sudo -n systemctl reset-failed $U.scope 2>/dev/null;; esac   # #188 R3: after the record
+sok=$?                                  # the status publication (its tmp write and rename)
+# #188r1 R3: this run's own failed scope is reset only after the status was published and synced AND its outcome
+# record (exact scope, time, exit, Result) was appended and fsynced; on any error it stays failed.
+case $res in success|"") ;; *)
+  O=$Q/health/scope_outcomes.jsonl
+  if [ $sok = 0 ] && sync $OUT/.status/last_run.json \
+     && printf '{"t": %s, "job": "union", "scope": "%s.scope", "exit": %s, "result": "%s"}\n' "$(date +%s.%N)" "$U" \
+          "$rc" "$res" >> $O && sync $O; then
+    sudo -n systemctl reset-failed $U.scope 2>/dev/null
+  else
+    echo "$(now) scope $U.scope result $res: status or outcome NOT recorded; left failed"
+  fi;;
+esac
 exit 0

@@ -1134,15 +1134,18 @@ def test_188_the_sampler_times_each_query_and_the_state_s_start():
     assert SS.since_t("Sat 2026-11-07 14:42:01 UTC") is None                       # no microseconds: not trusted
 
 
-def aux_restart_world(P, issued, stop_cmd=None, new_start=None):
-    """A planned aux_mem_watch restart of AUX: issued (before the restart call), the journal's Stopping, a new start."""
+def aux_restart_world(P, issued, stop_cmd=None, new_start=None, run_start=None, intent=True):
+    """A planned aux_mem_watch restart of AUX as its producer records it (#188r1 R1): issued_t = the watch run's start
+    (run_start, by default 1 s before), intent_t = `issued` (after the checks, before the restart call; absent with
+    intent=False), the journal's Stopping, a new start."""
     stop_cmd, new_start = stop_cmd or issued + 0.06, new_start or issued + 12
     write(P.stops / "second" / f"session_{AUX}" / "gate.json",
           {"pass": True, "stop_command_t": stop_cmd, "stopped_t": stop_cmd + 11})
     P.health.mkdir(parents=True, exist_ok=True)
     (P.health / "aux_interruptions.jsonl").write_text(
         json.dumps({"kind": "planned", "id": "planned-1", "old_session": f"session_{AUX}", "restart_rc": 0,
-                    "issued_t": issued, "active_t": new_start}) + "\n"
+                    "issued_t": issued - 1 if run_start is None else run_start, "active_t": new_start,
+                    **({"intent_t": issued} if intent else {})}) + "\n"
         + json.dumps({"kind": "resolved", "of": "planned", "id": "planned-1", "old_session": f"session_{AUX}",
                       "new_session": f"session_{AUXNEW}"}) + "\n")
 
@@ -1210,3 +1213,20 @@ def test_188_samples_from_before_188_are_judged_as_then(P):
     samples(P, D, rows)
     assert C.check_stops(P, decl(), D, T0 + 86400 + 7200)["status"] == "fail"
     assert C.restarts(P, "second")[0]["issued_t"] == T0 + 599.9      # E3's stop_issued time is the new start
+
+
+def test_188r1_a_state_begun_after_the_watch_run_started_but_before_its_intent_is_not_waived(P):
+    """#188r1 R1: the run starts at a, the restart intent is recorded at b > a; a state beginning in (a, b) is not
+    waived even though the planned restart passes G; one beginning at or after b and seen in time is."""
+    a, b = T0 + 600.0, T0 + 600.4
+    aux_restart_world(P, b, run_start=a)
+    rows = [obs(T0 + 60 * k, "active") for k in range(1440)]
+    rows[10] = obs(b + 0.03, "deactivating", since=a + 0.2)             # began between the run's start and the intent
+    samples(P, D, rows)
+    late = T0 + 86400 + 7200
+    assert C.check_stops(P, decl(), D, late)["status"] == "fail"
+    rows[10] = obs(b + 0.03, "deactivating", since=b + 0.05)            # began after the intent
+    samples(P, D, rows)
+    assert C.check_stops(P, decl(), D, late)["status"] == "pass"
+    aux_restart_world(P, b, run_start=a, intent=False)                  # a record without intent_t: no waiver
+    assert C.check_stops(P, decl(), D, late)["status"] == "fail"

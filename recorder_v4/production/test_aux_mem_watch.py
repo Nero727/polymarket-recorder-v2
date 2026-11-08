@@ -411,3 +411,28 @@ def test_guard_recovery_is_off_by_default(tmp_path, capsys):
     assert "automatic recovery is off" in capsys.readouterr().out
     assert b.kinds() == ["inactive", "open"]                                          # the gap keeps its coverage
 
+
+
+def test_188r1_the_intent_time_is_fresh_and_persisted_before_the_restart_command(tmp_path):
+    """#188r1 R1: intent_t is taken after the run's start (a later clock reading than t), written (fsynced) in
+    planned_start before `systemctl restart` is called, and carried into `planned`; issued_t stays the run's start."""
+    b = Box(tmp_path)
+    b.once()
+    b.set_mem(172, kernel_mib=4)
+    seen = {}
+
+    def run(cmd, **kw):
+        if cmd[:2] == ["systemctl", "restart"]:
+            seen["records"] = b.records()
+        return b.run(cmd, **kw)
+
+    def now():
+        b.t += 0.001
+        return b.t
+    A.run_once(run=run, now=now, wait=b.wait, cg=b.cg, raw=b.raw, rec=b.rec, free_b=lambda: 10_000_000_000,
+               health_dir=b.health, hold=b.hold)
+    s, p = b.records()[:2]
+    assert s["kind"] == "planned_start" and p["kind"] == "planned"
+    assert s["intent_t"] > s["t"] and p["intent_t"] == s["intent_t"] and p["issued_t"] == s["t"]
+    assert seen["records"] and seen["records"][-1]["kind"] == "planned_start"
+    assert seen["records"][-1]["intent_t"] == s["intent_t"]             # on disk when the command was issued

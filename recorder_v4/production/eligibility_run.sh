@@ -8,17 +8,26 @@
 # Then rv4_summary.py (QMS #147 f) writes labels/summary_<D>.json for every day whose 24 hours have labels (at most 2
 # per run, in its own capped scope), uploaded with the labels.  Silent in the nightly maintenance window.
 # #188 R3: both scopes are named (rv4-elig-<ns>, rv4-summ-<ns>).  A scope that did not end in success has its outcome
-# logged first, then only its own failed state is cleared (systemctl reset-failed <that scope>); the journal keeps it.
+# appended and fsynced to health/scope_outcomes.jsonl first (#188r1 R3); only then is its own failed state cleared
+# (systemctl reset-failed <that scope>).  If the record cannot be written or synced, the scope stays failed.
 # cron (ubuntu): */10 * * * * /home/ubuntu/rv4_quality/eligibility_run.sh >> /home/ubuntu/rv4_quality/eligibility_run.log 2>&1
 set -u -o pipefail
 Q=/home/ubuntu/rv4_quality; OUT=$Q/labels
 case $(date -u +%H) in 00|01|02) exit 0;; esac
 exec 9>$Q/.eligibility.lock; flock -n 9 || { echo "$(date -u +%FT%TZ) previous run still active; skipped"; exit 0; }
 mkdir -p "$OUT"
-own() {                 # $1 label, $2 scope, $3 exit: a failed scope's outcome logged, then only it reset (#188 R3)
-  local res; res=$(systemctl show -p Result --value $2.scope 2>/dev/null)
-  case $res in success|"") ;; *) echo "$(date -u +%FT%TZ) $1 scope $2.scope result $res (exit $3); reset-failed"
-    sudo -n systemctl reset-failed $2.scope 2>/dev/null;; esac
+OUTCOMES=$Q/health/scope_outcomes.jsonl
+own() {                 # $1 job, $2 scope, $3 exit (#188r1 R3): a failed scope is reset only after its outcome record
+  local res             # (exact scope, time, exit, Result) was appended AND fsynced; on any error it stays failed
+  res=$(systemctl show -p Result --value $2.scope 2>/dev/null) || return 0
+  case $res in success|"") return 0;; esac
+  if printf '{"t": %s, "job": "%s", "scope": "%s.scope", "exit": %s, "result": "%s"}\n' "$(date +%s.%N)" "$1" "$2" \
+       "$3" "$res" >> $OUTCOMES && sync $OUTCOMES; then
+    echo "$(date -u +%FT%TZ) $1 scope $2.scope result $res (exit $3): recorded; reset-failed"
+    sudo -n systemctl reset-failed $2.scope 2>/dev/null
+  else
+    echo "$(date -u +%FT%TZ) $1 scope $2.scope result $res (exit $3): outcome NOT recorded; left failed"
+  fi
 }
 E=rv4-elig-$(date +%s%N)
 sudo -n systemd-run --quiet --scope --unit $E -p MemoryMax=200M -p MemorySwapMax=0 -p CPUQuota=50% -p RuntimeMaxSec=900 \

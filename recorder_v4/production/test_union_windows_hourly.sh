@@ -10,7 +10,9 @@
 #   U4  at 23:45 the scope's enforced end lies before 23:58; at 23:50 nothing is launched (deferred);
 #   U5  a result that does not parse: status errors, its attempt record says error, the run goes on;
 #   U6  a failed scope (exit 137, Result oom-kill): status failed with the Result, and then the scope is reset;
-#   U7  a killed run's leftover scratch is removed under the lock; with the lock busy it is left alone.
+#   U7  a killed run's leftover scratch is removed under the lock; with the lock busy it is left alone;
+#   U8-U11 (#188r1 R3) a failed scope while an older successful status exists, with the status write, the status
+#       rename, the outcome record's write or its sync failing: never a reset.
 # Run on the box from recorder_v4/production:  bash test_union_windows_hourly.sh
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -41,11 +43,14 @@ EOF
   cat > $SB/bin/systemctl <<'EOF'
 #!/bin/bash
 case "$*" in show*) cat $SB/result 2>/dev/null || echo success;;
-  reset-failed*) echo "$2" >> $SB/resets          # #188 R3: is the outcome already recorded when the reset comes?
-    grep -q '"outcome": "failed"' $SB/q/union/.status/last_run.json 2>/dev/null && echo recorded >> $SB/order \
+  reset-failed*) echo "$2" >> $SB/resets          # #188 R3: are the status AND the outcome record there first?
+    grep -q '"outcome": "failed"' $SB/q/union/.status/last_run.json 2>/dev/null \
+      && grep -q "\"scope\": \"$2\"" $SB/q/health/scope_outcomes.jsonl 2>/dev/null && echo recorded >> $SB/order \
       || echo unrecorded >> $SB/order;;
 esac
 EOF
+  printf '#!/bin/bash\n[ -e $SB/sync_fail ] && exit 1\nexec /usr/bin/sync "$@"\n' > $SB/bin/sync
+  printf '#!/bin/bash\n[ -e $SB/mv_fail ] && [[ "$*" == *last_run.json* ]] && exit 1\nexec /usr/bin/mv "$@"\n' > $SB/bin/mv
   cat > $SB/bin/date <<'EOF'
 #!/bin/bash
 if [ -e $SB/clock ]; then case "$*" in +%s) cat $SB/clock; exit;; +%s%N) echo "$(cat $SB/clock)$(/bin/date +%N)"; exit;; esac; fi
@@ -105,6 +110,26 @@ setup; mkdir -p $Q/union/.scratch/u1/work; touch $Q/union/.scratch/u1/work/x
 while [ ! -e $SB/held ]; do sleep 0.05; done
 run; kill $H 2>/dev/null; wait $H 2>/dev/null
 check "left alone while the lock is busy" '[ -e $Q/union/.scratch/u1/work/x ]'
+
+failed_scope() {                        # an older successful status, then a run whose scope fails (exit 137, oom-kill)
+  setup; mkdir -p $Q/union/.status
+  printf '{"tool": "union_windows_hourly.sh", "at_utc": "x", "outcome": "done", "detail": ""}\n' > $Q/union/.status/last_run.json
+  printf 'exit 137\n' > $Q/stub.sh; echo oom-kill > $SB/result
+  sed -i 's#/usr/bin/python3 -I $Q/union_windows.py#/bin/sh $Q/stub.sh#' $SB/run.sh
+}
+nres() { [ -e $SB/resets ] && wc -l < $SB/resets || echo 0; }
+echo "U8 the status cannot be written"
+failed_scope; chmod 555 $Q/union/.status; run; chmod 755 $Q/union/.status
+check "no reset; the older status is still there" '[ "$(nres)" = 0 ] && [ "$(lastrun)" = "done " ] && grep -q "NOT recorded; left failed" $SB/log'
+echo "U9 the status cannot be renamed into place"
+failed_scope; touch $SB/mv_fail; run
+check "no reset; the older status is still there" '[ "$(nres)" = 0 ] && [ "$(lastrun)" = "done " ]'
+echo "U10 the outcome record cannot be written"
+failed_scope; mkdir $Q/health/scope_outcomes.jsonl; run
+check "no reset" '[ "$(nres)" = 0 ] && [ "$(lastrun)" = "failed exit 137 (oom-kill)" ]'
+echo "U11 the outcome record cannot be synced"
+failed_scope; touch $SB/sync_fail; run
+check "no reset" '[ "$(nres)" = 0 ]'
 
 [ $fail = 0 ] && echo "ALL PASS" || echo "SOME FAILED"
 exit $fail

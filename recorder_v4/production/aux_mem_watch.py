@@ -16,8 +16,9 @@ Every run (root, cron every 5 min at minutes 2, 7, ...: the start times avoid qu
                             interruption covers its session yet;
   - planned restart: when the unit is active, its unreclaimable memory (anon + kernel + shmem) >= RESTART_MIB, the free
     space on / is above the aux disk guard plus a margin (so this never fights rv4prod-watch's guard), and no planned
-    restart happened in the last MIN_INTERVAL_S: an intent record `planned_start` is written and the state saved first,
-    then `systemctl restart` (clean SIGTERM shutdown; TimeoutStopSec 3 min), then capture is verified to have resumed
+    restart happened in the last MIN_INTERVAL_S: an intent record `planned_start` is written and the state saved first
+    (#188r1 R1: with intent_t, a fresh time taken after every check, carried into `planned`; `t` and issued_t stay the
+    run's start), then `systemctl restart` (clean SIGTERM shutdown; TimeoutStopSec 3 min), then capture is verified to have resumed
     within VERIFY_S (a new session whose pmb and spot chunks have a first envelope and keep growing), and a record
     `planned` with the result; it opens an interruption like the kinds above;
   - reconciliation of EVERY open interruption, every run, whether or not anything else changed (#145 R1, #145r1):
@@ -362,7 +363,7 @@ def run_once(run: Callable = subprocess.run, now: Callable = time.time, wait: Ca
     pend = st.get("planned_pending")
     if pend:                                                          # a planned restart whose run did not finish
         open_interruption(st, rec, "planned_incomplete", pend["id"], t, pend.get("old_session"), pend["t"],
-                          issued_t=pend["t"], active_t=u["ActiveEnterTimestamp"])
+                          issued_t=pend["t"], intent_t=pend.get("intent_t"), active_t=u["ActiveEnterTimestamp"])
         st.update(planned_pending=None, active_enter=u["ActiveEnterTimestamp"])
     elif u["ActiveEnterTimestamp"] is not None and u["ActiveEnterTimestamp"] != st.get("active_enter"):
         if st.get("session") not in covered:                          # else: the restart of an open interruption
@@ -428,10 +429,11 @@ def run_once(run: Callable = subprocess.run, now: Callable = time.time, wait: Ca
             line += f"; restart due but suppressed: {why}"
         else:
             iid, old = f"planned-{int(t)}", (sess[-1].name if sess else None)
-            rec.add({"kind": "planned_start", "id": iid, "t": t, "unit": UNIT, "resident_mib": mem // MIB,
-                     "threshold_mib": RESTART_MIB, "old_session": old})
-            st.update(planned_pending={"id": iid, "t": t, "old_session": old}, last_planned=t)
-            rec.save(st)
+            ti = now()                    # #188r1 R1: the restart intent, after every check, before the command
+            rec.add({"kind": "planned_start", "id": iid, "t": t, "intent_t": ti, "unit": UNIT,
+                     "resident_mib": mem // MIB, "threshold_mib": RESTART_MIB, "old_session": old})
+            st.update(planned_pending={"id": iid, "t": t, "intent_t": ti, "old_session": old}, last_planned=t)
+            rec.save(st)                  # the intent record is fsynced (rec.add) before `systemctl restart`
             try:
                 restart_rc = run(["systemctl", "restart", UNIT], capture_output=True, text=True, timeout=300).returncode
             except subprocess.TimeoutExpired:
@@ -440,7 +442,7 @@ def run_once(run: Callable = subprocess.run, now: Callable = time.time, wait: Ca
             after = sessions(raw)
             new = after[-1] if after and (old is None or after[-1].name > old) else None
             ok = new is not None and resumed(new, wait, now)
-            open_interruption(st, rec, "planned", iid, now(), old, t, issued_t=t, restart_rc=restart_rc,
+            open_interruption(st, rec, "planned", iid, now(), old, t, issued_t=t, intent_t=ti, restart_rc=restart_rc,
                               resident_mib_before=mem // MIB, active_t=u2["ActiveEnterTimestamp"],
                               new_session=new.name if new else None, resumed=ok)
             st.update(active_enter=u2["ActiveEnterTimestamp"], planned_pending=None)

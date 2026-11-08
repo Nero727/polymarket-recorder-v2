@@ -331,20 +331,27 @@ def scope_cmd(name: str, cap_mib: int, max_s: int, swap_mib: int = 0) -> list:
             "sudo", "-n", "-u", "ubuntu", "nice", "-n", "19", "ionice", "-c3"]
 
 
-def reset_own(name: str, run=subprocess.run) -> Optional[str]:
+def reset_own(name: str, run=subprocess.run) -> Optional[tuple]:
     """#188 R3: called only after this stage's outcome is durably recorded.  It clears systemd's failed state of THIS
     stage's own scope (its exact name), so one failure is not carried into every later service check; the failure
-    stays in the decisions record and the journal.  Returns the scope's Result when it was reset, else None (success,
-    no such unit, or an unreadable state: nothing is reset)."""
+    stays in the decisions record and the journal.  Returns (the scope's Result, whether reset-failed exited 0) when
+    a reset was attempted (#188r1 note: attempted vs confirmed), else None (success, no such unit, or an unreadable
+    state: nothing is reset)."""
     try:
         res = run(["systemctl", "show", "-p", "Result", "--value", name + ".scope"], capture_output=True, text=True,
                   timeout=30).stdout.strip()
         if not res or res == "success":
             return None
-        run(["sudo", "-n", "systemctl", "reset-failed", name + ".scope"], capture_output=True, timeout=30)
-        return res
+        rc = run(["sudo", "-n", "systemctl", "reset-failed", name + ".scope"], capture_output=True,
+                 timeout=30).returncode
+        return res, rc == 0
     except Exception:  # noqa: BLE001
         return None
+
+
+def reset_rec(was: tuple) -> tuple:
+    """The scope_reset record's outcome and Result for reset_own()'s answer."""
+    return ("reset_failed" if was[1] else "reset_attempt_failed"), was[0]
 
 
 def scope_kill(name: str) -> bool:
@@ -934,7 +941,7 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
             if not dec("g10_done", "scope_empty", wall_s=g10_s, ws=ws_rec(name)):
                 return "deferred"
             if (was := reset_own(name)) is not None:                  # #188 R3: after the durable completion only
-                dec("scope_reset", "reset_failed", scope=name + ".scope", result=was)
+                dec("scope_reset", reset_rec(was)[0], scope=name + ".scope", result=reset_rec(was)[1])
         elif g10_py and "status" not in res["g10"]:
             res["g10"]["status"] = "G10 off (fallback C)" if g10_off.exists() else "G10 not run"
         kept = st["held"]
@@ -1025,7 +1032,7 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
             if dec("result", "unvalidated", reason="run failed", segments_exit=rc, wall_s=seg_s,
                    peak_mib=peak_mib(name), cap_mib=SEG_CAP_MIB, ws=ws_rec(name)) \
                     and (was := reset_own(name)) is not None:         # #188 R3: after the durable result only
-                dec("scope_reset", "reset_failed", scope=name + ".scope", result=was)
+                dec("scope_reset", reset_rec(was)[0], scope=name + ".scope", result=reset_rec(was)[1])
             return res["status"]
         if kept:                                                     # archived only with a completed result
             target = out_dir / sd.name / f"segments_{sid}_{hour}.g10.json"
@@ -1060,7 +1067,7 @@ def unit(sd: Path, hour: str, out_dir: Path, package: str, segments_py: str, reg
            peak_mib=peak_mib(name) if not skip_seg_peak(res) else None, cap_mib=SEG_CAP_MIB,
            ws=ws_rec(f"rv4-seg-{tag}", ran=not skip_seg_peak(res))) and not skip_seg_peak(res) \
             and (was := reset_own(f"rv4-seg-{tag}")) is not None:     # #188 R3: after the durable result only
-        dec("scope_reset", "reset_failed", scope=f"rv4-seg-{tag}.scope", result=was)
+        dec("scope_reset", reset_rec(was)[0], scope=f"rv4-seg-{tag}.scope", result=reset_rec(was)[1])
     return res["status"]
 
 

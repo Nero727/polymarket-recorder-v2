@@ -2,22 +2,22 @@
 # Offline harness for install_r188.sh (QMS #188) in a sandbox with the REAL flock: paths and pins set by sed; python3
 # and cp stubbed only to kill at a chosen point; a systemctl stub for the one-time reset of the five failed scopes
 # (it reports ActiveState=failed for the listed ones except $SB/not_failed, and records each reset-failed).
-# Cases: A success (the six files in their directories, the five scopes recorded then reset, a scope not failed left
+# Cases: A success (the seven files in their directories, the five scopes recorded then reset, a scope not failed left
 # alone); D a new file does not import; E not the reviewed file; F an installed file not the expected version; G a file
 # changes while another process holds the heavy lock; H the lock not obtained in time; I the worker killed after
-# installing; J die() killed inside its restore; K --rollback after a success; M --rollback with a competitor.
+# installing; H2 aux_mem_watch's lock not obtained in time; J die() killed inside its restore; K --rollback after a success; M --rollback with a competitor.
 # I, J, M: a competing client (flock -n on the heavy lock, every few ms) must never hold it between the installer
 # taking it and its last write.  Linux (the box): bash test_install_r188.sh, beside the six files and the installer.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
-FILES="soak_sampler.py soak_check.py soak_declare.py segments_unit.py union_windows_hourly.sh eligibility_run.sh"
+FILES="soak_sampler.py soak_check.py soak_declare.py aux_mem_watch.py segments_unit.py union_windows_hourly.sh eligibility_run.sh"
 fail=0
 check() { if eval "$2"; then echo "  ok   $1"; else echo "  FAIL $1"; fail=1; fi; }
-dst() { case $1 in soak_*) echo $RL;; *) echo $Q;; esac; }
+dst() { case $1 in soak_*|aux_mem_watch.py) echo $RL;; *) echo $Q;; esac; }
 setup() {                               # $1: an alternative soak_check.py to install (default: the real one)
   SB=$(mktemp -d); export SB
   Q=$SB/home/rv4_quality; I=$SB/home/rv4_r188_incoming; RL=$SB/lib
-  mkdir -p $SB/bin $Q $I $RL $SB/home/rv4prod_records
+  mkdir -p $SB/bin $Q $I $RL $SB/home/rv4prod_records $SB/auxwatch
   for f in $FILES; do echo "x = 'old $f'" > $(dst $f)/$f; cp $HERE/$f $I/; done
   cp $HERE/soak_identity.py $RL/
   [ -n "${1:-}" ] && cp $1 $I/soak_check.py
@@ -46,13 +46,13 @@ EOF
 import sys, re, hashlib, pathlib
 src, sb, inc = pathlib.Path(sys.argv[1]), sys.argv[2], pathlib.Path(sys.argv[3])
 s = src.read_text()
-for a, b in (("/home/ubuntu", f"{sb}/home"), ("/usr/local/lib/rv4prod", f"{sb}/lib"), ('[ "$(id -u)" = 0 ]', "true"),
+for a, b in (("/var/lib/rv4_auxwatch", f"{sb}/auxwatch"), ("/home/ubuntu", f"{sb}/home"), ("/usr/local/lib/rv4prod", f"{sb}/lib"), ('[ "$(id -u)" = 0 ]', "true"),
              ("-o $(own $f) -g $(own $f) ", ""), ("mkdir -p -m 700", "mkdir -p"), ("/usr/bin/python3", "python3")):
     assert a in s, a
     s = s.replace(a, b)
-dirs = {f: f"{sb}/lib" if f.startswith("soak_") else f"{sb}/home/rv4_quality" for f in
-        ("soak_sampler.py", "soak_check.py", "soak_declare.py", "segments_unit.py", "union_windows_hourly.sh",
-         "eligibility_run.sh")}
+dirs = {f: f"{sb}/lib" if f.startswith(("soak_", "aux_")) else f"{sb}/home/rv4_quality" for f in
+        ("soak_sampler.py", "soak_check.py", "soak_declare.py", "aux_mem_watch.py", "segments_unit.py",
+         "union_windows_hourly.sh", "eligibility_run.sh")}
 for name, d in (("old", None), ("new", inc)):
     a = s.index(f"{name}() {{ case"); b = s.index("esac; }", a); body = s[a:b]
     for f in dirs:
@@ -83,7 +83,7 @@ no_gap() {                              # $1: the installer's lock time file
 
 echo "A: success"
 setup; echo "run-r76ae17e15d5c47a5b5fb011ec46bb237.scope" > $SB/not_failed; rc=$(inst)
-check "exit 0, done, the six new files in their directories" '[ "$rc" = 0 ] && [ -e $(L)/done ] && news'
+check "exit 0, done, the seven new files in their directories" '[ "$rc" = 0 ] && [ -e $(L)/done ] && news'
 check "the four failed scopes recorded first, then reset; the one not failed left alone" \
   '[ "$(grep -c recorded-first $SB/resets)" = 4 ] && ! grep -q unrecorded $SB/resets && grep -q "run-r76ae17e15d5c47a5b5fb011ec46bb237.scope not failed; left alone" $(L)/reset.txt && [ "$(ls $(L)/reset_*.scope.txt | wc -l)" = 5 ]'
 rm -rf $SB
@@ -113,6 +113,11 @@ rm -rf $SB
 echo "H: the lock is not obtained in time -> STOP"
 setup; ( flock 5; sleep 6 ) 5>>$Q/.heavy.lock & sleep 0.2; rc=$(LW=1 inst); wait
 check "exit 1, the old files, nothing changed" '[ "$rc" = 1 ] && olds && grep -q "nothing changed" $SB/out.txt'
+rm -rf $SB
+
+echo "H2: aux_mem_watch's lock is not obtained in time -> STOP, nothing changed"
+setup; ( flock 5; sleep 6 ) 5>>$SB/auxwatch/.lock & sleep 0.2; rc=$(LW=1 inst); wait
+check "exit 1, the old files, nothing changed" '[ "$rc" = 1 ] && olds && [ ! -e $(L)/mutated ] && grep -q "nothing changed" $SB/out.txt'
 rm -rf $SB
 
 echo "I: the worker is killed after installing -> restored under the same lock, no competitor in between"

@@ -370,8 +370,11 @@ def restarts(p: Paths, ns: str) -> list:
                 old = str(r["old_session"]).replace("session_", "", 1)
                 plans.setdefault(old, []).append({"by": f"aux_mem_watch {r['id']}",
                                                   "new_session": str(res.get("new_session")).replace("session_", "", 1),
-                                                  "new_start_t": r["active_t"],   # issued_t: before the restart call
-                                                  "issued_t": r.get("issued_t") if num(r.get("issued_t")) else None})
+                                                  "new_start_t": r["active_t"],
+                                                  # #188r1 R1: intent_t, taken after the watch's checks and fsynced
+                                                  # before the restart call.  Its issued_t is the run's START, before
+                                                  # those checks; a record without intent_t gives no new-format waiver
+                                                  "issued_t": r.get("intent_t") if num(r.get("intent_t")) else None})
     out = []
     for g in globbed(p.stops / ns, "session_*/gate.json"):
         gate = jload(g, {}) or {}
