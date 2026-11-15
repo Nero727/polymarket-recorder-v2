@@ -653,6 +653,28 @@ the #189 change set, with the operator's label rule r3.**
   identity change gets a typed quality_tool_reviewed disposition.
 - Start: install, let the relabel finish (about 170 hours), then declare T0 at the next full hour at least 1 h later.
 
+**#190 (commit c926d20): APPROVE** (Astra, header-verified; static; prompt and answer v10/sol_exchange/qms190_*).  No
+required changes.  Rule r3 is approved as the operator's explicit amendment of #189's every-miss exclusion: it admits
+known incomplete tapes with disclosed certain-miss counts; the ratio is no upper bound on all missed notifications
+and no completeness guarantee.  Superseding labels does not rehabilitate the failed soak.
+- Corrections adopted (non-blocking, no code change):
+  - test_190's restart_world(new_start=95) tests resumption before the new lifecycle starts, not beyond its upper
+    bound; the upper bound is tested by the acquisition case first_new = 4 + 121, and the websocket upper-bound
+    comparison is unchanged;
+  - install_r190.sh's comment that the old producer never supersedes r3 labels is too broad: after a rollback it
+    rebuilds an hour when its evidence changes (under the stricter r2 rule); keeping the new reader keeps every
+    label readable;
+  - in_certified_scope means membership in the prospective scope, not that an export or an historical hour earned a
+    certificate.
+- During the soak: the Drive-only restore of one soak day per namespace inside the interval with the installed
+  restore machinery; soak_e4_reader.py and soak_report.py reviewed before installation or use (not approved here),
+  with quality_tool_reviewed dispositions; S4 and the closing G repeated; E4/E5 for the three uses.
+- **INSTALLED 2026-11-15 11:29:40Z:** install_r190.sh exit 0; records /home/ubuntu/rv4prod_records/install_r190
+  (the five files' backups, crontab.before/.new, union_last_run.before, failed_soak_1794182400_checks.tar).  The five
+  files are at their pins; the ubuntu crontab has 28 lines, none the union runner's; union/.status/last_run.json is
+  `retired`.  The recorders were untouched (main 1261040, aux 1572402, NRestarts 0).  Rollback: `sudo bash
+  /home/ubuntu/rv4_r190_incoming/install_r190.sh --rollback` (it keeps the new reader once a label was written).
+
 ## E1. Declaration (soak_declare.py), before the interval starts
 - Start conditions, checked and recorded.  Any failure means no declaration:
   - E0 done and still current (182-R7), read under aux_mem_watch's lock so no rollback can race it: `done`, no
