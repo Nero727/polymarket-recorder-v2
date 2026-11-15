@@ -235,7 +235,8 @@ def test_r1_a_session_intersecting_the_hour_by_its_manifest_needs_coverage(P):
 
 
 # ---------------------------------------------------------------- R2: the waiver bound to the actual restart
-def restart_world(P, op_extra=None, new_span_from=90, stop_cmd=0, new_start=4, new_owner=NEW):
+def restart_world(P, op_extra=None, new_span_from=90, stop_cmd=0, new_start=4, new_owner=NEW, issued=0):
+    """issued: the operation's stop_issued stage time relative to a (#190: the waiver's lower bound; None: absent)."""
     a = T0 + 600
     old = dev_feeds(T0, T0 + 3600, {"CB": {"timeline": [[T0, a + 1, "connected"], [a + 1, T0 + 3600, "disconnected"]],
                                           "epochs": {}}})
@@ -248,7 +249,9 @@ def restart_world(P, op_extra=None, new_span_from=90, stop_cmd=0, new_start=4, n
     write(P.stops / "dev" / f"session_{SID}" / "gate.json", {"pass": True, "stop_command_t": a + stop_cmd,
                                                              "stopped_t": a + 3})
     op = {"namespace": "dev", "old_session": SID, "mode": "restart", "start_rc": 0, "new_session": NEW,
-          "start_reference": a + new_start, "stages": [{"stage": s} for s in ("stop_issued", "stopped", "started")]}
+          "start_reference": a + new_start,
+          "stages": [{"stage": "stop_issued", **({"t": a + issued} if issued is not None else {})},
+                     {"stage": "stopped"}, {"stage": "started"}]}
     op.update(op_extra or {})
     write(P.stopev / "operations" / "1.json", op)
     return cap(P)
@@ -261,7 +264,7 @@ def test_r2_the_waiver_needs_the_actual_planned_restart_and_its_own_boundaries(P
     assert restart_world(P, {"stages": [{"stage": "precheck_failed"}]})["status"] == "fail"   # precheck only
     assert restart_world(P, {"mode": "stop"})["status"] == "fail"                             # a stop operation
     assert restart_world(P, new_start=95)["status"] == "fail"           # the hole ends before the new lifecycle
-    assert restart_world(P, stop_cmd=2)["status"] == "fail"             # the hole starts before the stop command
+    assert restart_world(P, issued=2)["status"] == "fail"               # the hole starts before the issue record
     assert restart_world(P, new_owner="1793600000_cccc0009")["status"] == "fail"   # not the new session's span
     write(P.stops / "dev" / f"session_{SID}" / "gate.json", {"pass": False, "stop_command_t": T0 + 600,
                                                              "stopped_t": T0 + 603})
@@ -358,14 +361,25 @@ def test_r4_uploads_replay_from_the_saved_log(P):
 
 
 # ---------------------------------------------------------------- R5: union completeness
+def decl_union(**kw):
+    """A declaration made before #190: its criteria still declare union obligations."""
+    d = decl(**kw)
+    d["criteria"] = json.loads(json.dumps(SD.CRITERIA))
+    d["criteria"]["f3"]["union_by_s_after_session_close"] = 86400
+    return d
+
+
 def test_r5_every_hour_of_a_closed_session_needs_its_union_result(P):
     write(P.raw / "dev" / f"session_{SID}" / "session_manifest.json",
           {"anchor_wall": T0 - 3600, "stopped_wall": T0 + 1800})
-    r = C.check_pipeline(P, decl(), D, T0 + 1800 + 3600)
+    r = C.check_pipeline(P, decl_union(), D, T0 + 1800 + 3600)
     assert r["status"] != "pass"
-    r = C.check_pipeline(P, decl(), D, T0 + 1800 + 86400 + 60)
+    r = C.check_pipeline(P, decl_union(), D, T0 + 1800 + 86400 + 60)
     assert any("no complete union result" in b.get("why", "") and "(no union file)" in b["why"]
                for b in r["detail"]["bad"])
+    r = C.check_pipeline(P, decl(), D, T0 + 1800 + 86400 + 60)       # #190: the current criteria owe no union result
+    assert not any("union" in str(b) for b in r["detail"]["bad"])
+    assert "union_by_s_after_session_close" not in SD.CRITERIA["f3"]
 
 
 # ---------------------------------------------------------------- R6: identity
@@ -681,10 +695,10 @@ def test_r2_index_and_union_name_their_inputs_and_history_keeps_them(P):
     assert e[str(led)] and e[str(ent)]
     man = P.raw / "dev" / f"session_{sid}" / "session_manifest.json"
     write(man, {"anchor_wall": T0 - 3600, "stopped_wall": T0 + 1800})
-    _, e = read_ids(lambda: C.check_pipeline(P, decl(), D, T0 + 3 * 86400))
+    _, e = read_ids(lambda: C.check_pipeline(P, decl_union(), D, T0 + 3 * 86400))
     assert e[str(man)] and str(P.union / f"session_{sid}" / f"union_{sid}_{H0}_v*.json") in e
-    d1 = C.check_day(P, decl(), D, T0 + 3 * 86400)
-    d2 = C.check_day(P, decl(), D, T0 + 3 * 86400 + 60)
+    d1 = C.check_day(P, decl_union(), D, T0 + 3 * 86400)
+    d2 = C.check_day(P, decl_union(), D, T0 + 3 * 86400 + 60)
     h = d2["criteria"]["pipeline"]["history"][0]
     assert d1["criteria"]["pipeline"]["status"] == "fail" and {x["path"] for x in h["evidence"]} >= {str(man)}
 
@@ -700,8 +714,9 @@ def test_r2_an_earlier_fatal_failure_stays_fatal(P):
 
 
 # ---------------------------------------------------------------- #182r1 R3: the declared acquisition bounds
-def acq_world(P, last_old, first_new, new_owner=NEW):
-    """BOOK split by a planned restart: stop command S = T0+600, stopped S+3, new start S+4; everything else whole."""
+def acq_world(P, last_old, first_new, new_owner=NEW, issued=0, stop_cmd=0):
+    """BOOK split by a planned restart: issue record S + issued (#190; None: absent), journal stop S + stop_cmd,
+    S = T0+600, stopped S+3, new start S+4; everything else whole."""
     S = T0 + 600
     old = dev_feeds(T0, T0 + 3600, {"BOOK": acq(list(range(T0, S + last_old + 1, 10)) if last_old % 10 == 0 else
                                                 [*range(T0, S + last_old, 10), S + last_old])})
@@ -710,22 +725,27 @@ def acq_world(P, last_old, first_new, new_owner=NEW):
           hour_doc("dev", T0, {f"session_{SID}": {"status": "ok", "absent_windows": [], "feeds": old},
                                f"session_{new_owner}": {"status": "ok", "absent_windows": [], "feeds": newf}},
                    [market(w) for w in range(T0, T0 + 3600, 900)]))
-    write(P.stops / "dev" / f"session_{SID}" / "gate.json", {"pass": True, "stop_command_t": S, "stopped_t": S + 3})
-    write(P.stopev / "operations" / "1.json", {"namespace": "dev", "old_session": SID, "mode": "restart", "start_rc": 0,
-                                               "new_session": NEW, "start_reference": S + 4,
-                                               "stages": [{"stage": "stop_issued"}, {"stage": "started"}]})
+    write(P.stops / "dev" / f"session_{SID}" / "gate.json", {"pass": True, "stop_command_t": S + stop_cmd,
+                                                             "stopped_t": S + 3})
+    write(P.stopev / "operations" / "1.json",
+          {"namespace": "dev", "old_session": SID, "mode": "restart", "start_rc": 0, "new_session": NEW,
+           "start_reference": S + 4,
+           "stages": [{"stage": "stop_issued", **({"t": S + issued} if issued is not None else {})},
+                      {"stage": "started"}]})
     r = cap(P)
     return r["status"], r["detail"]["exposure_by_feed"].get("dev/BOOK", {})
 
 
 def test_r3_acquisition_waiver_at_and_just_outside_the_declared_bounds(P):
     b = SD.CRITERIA["restart_waiver"]["acquisition_bounds_s"]
-    assert b["BOOK"] == {"old_attempt_before_stop_command": 30, "new_attempt_after_new_start": 120}
-    assert b["ledger"] == {"old_attempt_before_stop_command": 960, "new_attempt_after_new_start": 960}
-    assert "acquisition_bounds_s.old_attempt_before_stop_command" in SD.CRITERIA["restart_waiver"]["bound_to"]
+    assert b["BOOK"] == {"old_attempt_before_issue": 30, "new_attempt_after_new_start": 120}          # #190
+    assert b["ledger"] == {"old_attempt_before_issue": 960, "new_attempt_after_new_start": 960}
+    assert {k: v["old_attempt_before_issue"] for k, v in b.items()} == {"BOOK": 30, "clob": 120, "clob_markets": 120,
+                                                                         "gamma": 120, "ledger": 960}
+    assert "acquisition_bounds_s.old_attempt_before_issue before I" in SD.CRITERIA["restart_waiver"]["bound_to"]
     st, ex = acq_world(P, last_old=-30, first_new=4 + 120)              # both exactly at the bounds
     assert st == "pass" and ex["planned_restart"]["count"] == 1
-    assert acq_world(P, last_old=-31, first_new=4 + 120)[0] == "fail"   # 31 s before the stop command
+    assert acq_world(P, last_old=-31, first_new=4 + 120)[0] == "fail"   # 31 s before the issue record
     assert acq_world(P, last_old=-30, first_new=4 + 121)[0] == "fail"   # 121 s after the new start
     assert acq_world(P, last_old=-30, first_new=4 + 60, new_owner="1793600000_cccc0009")[0] == "fail"   # not NEW's
 
@@ -1230,3 +1250,76 @@ def test_188r1_a_state_begun_after_the_watch_run_started_but_before_its_intent_i
     assert C.check_stops(P, decl(), D, late)["status"] == "pass"
     aux_restart_world(P, b, run_start=a, intent=False)                  # a record without intent_t: no waiver
     assert C.check_stops(P, decl(), D, late)["status"] == "fail"
+
+
+# ---------------------------------------------------------------- #190 (QMS #189): the waiver from the issue record
+def test_190_the_11_13_case_a_close_before_the_journal_stopping_but_after_the_issue_is_planned(P):
+    r = restart_world(P, stop_cmd=2, issued=0)       # the hole starts at a + 1: after I = a, before the journal a + 2
+    assert r["status"] == "pass", json.dumps(bad_of(r))[:400]
+    assert r["detail"]["exposure_by_feed"]["dev/CB"]["planned_restart"]["count"] == 1
+    assert restart_world(P, stop_cmd=2, issued=None)["status"] == "fail"      # no issue record: no waiver, no fallback
+    assert restart_world(P, stop_cmd=0, issued=None)["status"] == "fail"      # not even after the journal time
+    st = lambda t: {"stages": [{"stage": "stop_issued", **t}, {"stage": "stopped"}, {"stage": "started"}]}  # noqa
+    assert restart_world(P, st({"t": "x"}))["status"] == "fail"                # a non-numeric issue time
+    assert restart_world(P, st({"t": None}))["status"] == "fail"
+    two = {"stages": [{"stage": "stop_issued", "t": T0 + 600}, {"stage": "stop_issued", "t": T0 + 600},
+                      {"stage": "started"}]}
+    assert restart_world(P, two)["status"] == "fail"                           # an ambiguous issue record
+    assert restart_world(P, stop_cmd=2, issued=2)["status"] == "fail"          # a failure before the issue record
+    assert restart_world(P, stop_cmd=2, issued=0, new_start=95)["status"] == "fail"   # resumption beyond the bound
+    assert restart_world(P, stop_cmd=2, issued=0, new_owner="1793600000_cccc0009")["status"] == "fail"
+    write(P.stops / "dev" / f"session_{SID}" / "gate.json", {"pass": False, "stop_command_t": T0 + 602,
+                                                             "stopped_t": T0 + 603})
+    assert cap(P)["status"] == "fail"                                          # G failed
+
+
+def aux_cap_world(P, intent_shift=0.0, intent=True, run_start=None):
+    """The 11-13 19:22 aux case in the second namespace: the old session's PMB close c = T0+600, the watch's intent
+    c - 0.05 + intent_shift (absent with intent=False), the journal's Stopping c + 0.0047, BIN_TRADE closed c + 0.27,
+    the new lifecycle at c + 10 and its connections from c + 12; the stop record via aux_restart_world."""
+    c = T0 + 600.0
+    n = c + 10
+    ws_ = [T0 + 900 * k for k in range(4)]
+    old = {"BIN_TRADE": {"timeline": [[T0, c + 0.27, "connected"], [c + 0.27, T0 + 3600, "unknown"]], "epochs": {}},
+           f"PMB:btc-updown-15m-{ws_[0]}": {"timeline": [[T0, c, "connected"], [c, T0 + 900, "unknown"]],
+                                             "epochs": {}}}
+    new = {"BIN_TRADE": {"timeline": [[T0, n + 2, "unknown"], [n + 2, T0 + 3600, "connected"]], "epochs": {}},
+           f"PMB:btc-updown-15m-{ws_[0]}": {"timeline": [[T0, n + 2, "unknown"], [n + 2, T0 + 900, "connected"]],
+                                             "epochs": {}}}
+    for w in ws_[1:]:
+        new[f"PMB:btc-updown-15m-{w}"] = ws(w, w + 900)
+    write(P.cov / f"coverage_second_{H0}.json",
+          hour_doc("second", T0, {f"session_{AUX}": {"status": "ok", "absent_windows": [], "feeds": old},
+                                  f"session_{AUXNEW}": {"status": "ok", "absent_windows": [], "feeds": new}},
+                   [market(w) for w in ws_]))
+    aux_restart_world(P, c - 0.05 + intent_shift, stop_cmd=c + 0.0047, new_start=n, intent=intent,
+                      run_start=run_start)
+    h = C.check_capture(P, decl(1), D, LATE)["detail"]["hours"][f"second/{H0}"]
+    return h["status"], h
+
+
+def test_190_an_aux_restart_is_waived_from_its_fsynced_intent(P):
+    st, h = aux_cap_world(P)
+    assert st == "pass", json.dumps(h["uncovered"])[:400]
+    assert {x["feed"] for x in h["exposure"] if x.get("class") == "planned_restart"} == \
+        {"BIN_TRADE", f"PMB:btc-updown-15m-{T0}"}
+    assert aux_cap_world(P, intent=False)[0] == "fail"                         # no intent_t: no waiver
+    assert aux_cap_world(P, intent_shift=0.051)[0] == "fail"                   # the intent after the PMB close
+    assert aux_cap_world(P, intent_shift=0.051, run_start=T0 + 599)[0] == "fail"   # never the watch run's start
+
+
+def test_190_the_acquisition_bound_counts_from_the_issue_record(P):
+    st, ex = acq_world(P, last_old=-35, first_new=4 + 120, issued=-5)         # 30 s before I, 35 s before the journal
+    assert st == "pass" and ex["planned_restart"]["count"] == 1
+    assert acq_world(P, last_old=-36, first_new=4 + 120, issued=-5)[0] == "fail"
+    assert acq_world(P, last_old=-30, first_new=4 + 120, issued=None)[0] == "fail"   # no issue record
+
+
+def test_190_the_declared_scope_has_three_uses():
+    assert list(SD.USES) == ["book_m", "trades_tape_main", "binance_trades"]
+    sc = SD.CRITERIA["certified_scope"]
+    assert sc["uses"] == list(SD.USES) and "trades_tape_union" in sc["excluded"]
+    assert "union" not in SD.CRITERIA["f3"]["cpu_quota_pct"]
+    assert "Drive-only restore of one soak day per namespace" in SD.E4_RULE
+    assert C.QUALITY_ITEMS.match("code:rv4prod/soak_report.py") and C.QUALITY_ITEMS.match(
+        "code:rv4prod/soak_e4_reader.py")

@@ -128,3 +128,15 @@ def test_a_runner_that_stopped_running_is_warned(tmp_path):
     shutil.rmtree(q / "union")
     rec, warns = go(tmp_path, box, q=q)
     assert "union: no last-run status" in warns
+
+
+def test_190_a_retired_union_producer_is_not_warned_as_stale(tmp_path):
+    box = Box()
+    S.baseline(run=box.run, now=lambda: T - 3600, health=tmp_path)
+    q = quality(tmp_path, t=T - 30 * 3600, union="retired")               # install_r190.sh's final status, 30 h old
+    rec, warns = go(tmp_path, box, q=q)
+    assert rec["union_last_run"] == "retired" and not any(w.startswith("union") for w in warns)
+    assert any("m-index: last run" in w and "h ago" in w for w in warns)  # the m-index runner is still watched
+    q = quality(tmp_path, t=T - 30 * 3600, union="deferred")
+    rec, warns = go(tmp_path, box, q=q)
+    assert any("union: last run" in w and "h ago" in w for w in warns)    # only the explicit retired status

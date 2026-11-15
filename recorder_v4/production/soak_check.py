@@ -19,10 +19,11 @@ their deadlines.  Criteria (the declaration's parameters):
             ledger) by the gaps between consecutive attempts across hour files.  Each session's non-connected states
             count only inside its manifest lifetime.  Classes: planned_restart (#182 R2; the declaration's
             restart_waiver: an evidenced planned restart, exactly one per old session, whose old session passed G; a
-            websocket/market span starts between the stop command and the old session's stop where an OLD-session
-            connected span ends, and ends within initial_epoch_within_s after the new lifecycle's start where a
-            NEW-session connected span starts; an acquisition gap runs from an OLD-session attempt at most
-            acquisition_bounds_s[feed].old_attempt_before_stop_command before the stop command (up to the old
+            websocket/market span starts between the restart's issue record I (#190: E3's stop_issued stage time or
+            aux_mem_watch's fsynced intent_t; none, no waiver; never the journal's "Stopping" time) and the old
+            session's stop where an OLD-session connected span ends, and ends within initial_epoch_within_s after
+            the new lifecycle's start where a NEW-session connected span starts; an acquisition gap runs from an
+            OLD-session attempt at most acquisition_bounds_s[feed].old_attempt_before_issue before I (up to the old
             session's stop) to a NEW-session attempt at most .new_attempt_after_new_start after the new start);
             reconnect (wholly `disconnected`, <= the tolerance, resumed); terminal_unknown_exposure (#182 R3:
             `unknown` evidenced, no part without evidence, ends at its verified window's end, <= the tolerance, the
@@ -46,9 +47,10 @@ their deadlines.  Criteria (the declaration's parameters):
             session contains it) or a warm-up (the new session contains it, W lies before its view's start t_lo,
             t_lo is set by an identified feed within the declared allowance, W + 930 <= t_hi, the row unvalidated for
             an allowed reason); else pending until the hour end + 20 h, then failed.  The hour's first label by the
-            hour end + 28 h; the sampled window's chain result by its end + 20 h, not expired; union results for
-            every hour of every CLOSED session intersecting D (by the manifests, #182 R5) by the close + 24 h; no
-            union republication with an unchanged dependency digest (F1).  Every launched g10 or segments attempt
+            hour end + 28 h; the sampled window's chain result by its end + 20 h, not expired; only when the
+            declaration has f3.union_by_s_after_session_close (declarations before #190): union results for every
+            hour of every CLOSED session intersecting D (by the manifests, #182 R5) by the close + 24 h and no union
+            republication with an unchanged dependency digest (F1).  Every launched g10 or segments attempt
             record of D with valid working-set evidence below its cap in exact bytes (#183; an explicit no-launch is
             exempt, a missing or legacy record fails); zero OBSERVED OOM kills of pipeline scopes (rv4-seg-, rv4-g10-,
             rv4-union-, rv4-elig-, rv4-summ- (#188: the label scopes, named), run-r), counted once per scope from the verified daily journal (a collection error is not a
@@ -120,6 +122,7 @@ QUALITY_ITEMS = re.compile(
     r"|code:rv4_quality/(bin_windows_hourly|chunk_mindex_hourly|continuity_hourly|coverage_hourly|eligibility_run"
     r"|ntp_hourly|pm_chain_hourly|segments_hourly|timing_hourly|union_windows_hourly)\.sh"
     r"|code:rv4prod/(session_boot|memdiag|soak_sampler|soak_identity|soak_declare|soak_check)\.py"
+    r"|code:rv4prod/(soak_report|soak_e4_reader)\.py"     # #190 (QMS #189 Q4): E5 and E4's read-only reader harness
     r"|code:rv4prod/health_chrony\.sh"
     r"|config:cron\.d/(rv4-session-boot|rv4-health-chrony|rv4-soak-sampler|rv4-soak-identity|rv4-soak-check))$")
 
@@ -399,9 +402,12 @@ def owns_start(spans: dict, sess: str, t: float) -> bool:
 
 
 def waiver_ws(h: list, by_sess: dict, rs: list, back: float) -> Optional[str]:
+    """#190 (QMS #189 Q3): the span starts at or after the restart's durable issue record I (E3's stop_issued stage
+    time, or aux_mem_watch's fsynced intent_t; restarts() gives None otherwise, and then nothing is waived), never at
+    the journal's "Stopping" time, which can lag the real stop (11-13 19:22: the PMB close 4.6 ms before it)."""
     for r in rs:
-        if r["pass"] and r["planned"] and r["stop_command_t"] and r["stopped_t"] \
-                and r["stop_command_t"] <= h[0] <= r["stopped_t"] \
+        if r["pass"] and r["planned"] and num(r.get("issued_t")) and num(r["stopped_t"]) \
+                and r["issued_t"] <= h[0] <= r["stopped_t"] \
                 and r["new_start_t"] <= h[1] <= r["new_start_t"] + back \
                 and owns_end(by_sess, r["session"], h[0]) and owns_start(by_sess, r["new_session"], h[1]):
             return r["session"]
@@ -409,11 +415,15 @@ def waiver_ws(h: list, by_sess: dict, rs: list, back: float) -> Optional[str]:
 
 
 def waiver_acq(h: list, by_sess: dict, rs: list, bounds: dict) -> Optional[str]:
-    """bounds: the declaration's restart_waiver.acquisition_bounds_s of the feed (#182r1 R3)."""
-    pre, post = bounds["old_attempt_before_stop_command"], bounds["new_attempt_after_new_start"]
+    """bounds: the declaration's restart_waiver.acquisition_bounds_s of the feed (#182r1 R3); the old attempt lies at
+    most old_attempt_before_issue before the issue record I (#190; a declaration before #190 names the same number
+    old_attempt_before_stop_command)."""
+    pre = bounds["old_attempt_before_issue"] if "old_attempt_before_issue" in bounds \
+        else bounds["old_attempt_before_stop_command"]
+    post = bounds["new_attempt_after_new_start"]
     for r in rs:
-        if r["pass"] and r["planned"] and r["stop_command_t"] and r["stopped_t"] \
-                and r["stop_command_t"] - pre <= h[0] <= r["stopped_t"] \
+        if r["pass"] and r["planned"] and num(r.get("issued_t")) and num(r["stopped_t"]) \
+                and r["issued_t"] - pre <= h[0] <= r["stopped_t"] \
                 and r["new_start_t"] <= h[1] <= r["new_start_t"] + post \
                 and h[0] in by_sess.get(f"session_{r['session']}", ()) \
                 and h[1] in by_sess.get(f"session_{r['new_session']}", ()):
@@ -1087,10 +1097,12 @@ def check_pipeline(p: Paths, decl: dict, D: str, now: float) -> dict:
             evidence.append(ev(cf))
             if not isinstance(rep.get("checked_at"), (int, float)) or rep["checked_at"] > cdl:
                 bad.append({"window": w, "why": "chain result late or expired"})
-    # union: every hour of every CLOSED session intersecting D, from the manifests (#182 R5)
+    # union: every hour of every CLOSED session intersecting D, from the manifests (#182 R5) -- only for a declaration
+    # that declares union criteria (#190, QMS #189 Q2: from the 2026-11 redeclaration on, trades_tape_union is outside
+    # the certified scope and its producer is retired; no union result is owed or read)
     hours_d = set(hours_of(decl, D))
     for s, (a, b, closed) in sorted(spans_dev.items()):
-        if not closed:
+        if "union_by_s_after_session_close" not in f3 or not closed:
             continue
         sid = s[len("session_"):]
         due = b + f3["union_by_s_after_session_close"]

@@ -425,7 +425,8 @@ def test_trades_tape_main_reads_the_receive_time_tape_with_its_statement(tmp_pat
 
 
 @pytest.mark.parametrize("chain,tokens,state,statement", [
-    (("MISSING", 2), None, "not_eligible", "checked_certain_misses_main"),
+    (("MISSING", 2), None, "not_eligible", "checked_certain_misses_main"),   # 2 of 100 core groups: > 1% (r3)
+    (("MISSING", 1), None, "eligible", "checked_misses_within_1pct_main"),  # 1 of 100: at most 1% (#190, r3)
     (("INCONCLUSIVE", 0), None, "eligible", "not_checked"),
     (("MISSING", 0), None, "invalid", None),                                 # outcome and counts disagree
     (("SOMETHING", 0), None, "invalid", None),
@@ -449,7 +450,7 @@ def test_unchecked_windows_and_the_chain_day_label(tmp_path, monkeypatch):
     assert it["state"] == "eligible" and it["statement"] == "not_checked"
     (roots["chain"] / f"pm_chain_{W}.json").write_text(json.dumps({                 # a report appears later
         "tool": "pm_chain_check.py", "window_ts": W, "tokens": {"UP": UP, "DN": DN},
-        "outcome": {"main": {"outcome": "MISSING", "core_groups": 100, "missing_certain_groups": 1}}}))
+        "outcome": {"main": {"outcome": "MISSING", "core_groups": 100, "missing_certain_groups": 2}}}))   # > 1% (r3)
     assert get(items(tmp_path / "a", roots, use="trades_tape_main"), W, "UP")["state"] == "stale"
     assert get(items(tmp_path / "a", roots), W, "UP")["state"] == "eligible"     # not evidence of book_m
     produce(tmp_path / "a", roots, drive)
@@ -625,3 +626,66 @@ def test_write_once_streams_the_same_bytes_as_dumps(tmp_path):                  
     E.write_once(q, doc)
     text = q.read_bytes().replace(os.linesep.encode(), b"\n")          # as write_text did: os.linesep on disk
     assert text == json.dumps(doc, indent=1, default=str).encode("ascii") and len(doc["windows"]) == 4
+
+
+# ---------------------------------------------------------------- #190: rule r3 (main misses <= 1%) and the relabel
+def test_190_a_window_within_1pct_is_eligible_with_its_counts_disclosed(tmp_path):
+    roots, drive = world(tmp_path, chain=("MISSING", 1))                       # 1 of 100 core groups
+    produce(tmp_path, roots, drive)
+    d = label(tmp_path)
+    assert d["rule_version"] == "r3"
+    w0 = next(x for x in d["windows"] if x["window_ts"] == W)
+    ch = next(x for x in w0["trades_tape_main"]["inputs"] if x["kind"] == "chain_check_main")
+    assert ch["state"] == "passed" and ch["statement"] == "checked_misses_within_1pct_main"
+    assert ch["detail"]["missing_certain_groups"] == 1 and ch["detail"]["core_groups"] == 100
+    assert ch["detail"]["miss_ratio"] == 0.01 and ch["detail"]["max_pct"] == 1
+    up = get(items(tmp_path, roots, use="trades_tape_main"), W, "UP")
+    assert up["state"] == "eligible" and up["statement"] == "checked_misses_within_1pct_main"
+    man = R.export(tmp_path / "out", [up], roots, universe={"start_ts": W, "end_ts": W + 900})
+    it = man["chain_check"]["items"][0]
+    assert it["statement"] == "checked_misses_within_1pct_main" and it["chain_detail"]["missing_certain_groups"] == 1
+    assert man["label_rules_read"] == ["r2", "r3"] and man["in_certified_scope"] is True
+
+
+def test_190_the_reader_refuses_an_inconsistent_within_statement(tmp_path):
+    roots, drive = world(tmp_path, chain=("MISSING", 1))
+    produce(tmp_path, roots, drive)
+    win = get(items(tmp_path, roots, use="trades_tape_main"), W, "UP")["_win"]
+    assert R.evaluate(win, "UP", "trades_tape_main")[0] == "eligible"
+    ch = next(x for x in win["trades_tape_main"]["inputs"] if x["kind"] == "chain_check_main")
+    for detail in ({"outcome": "MISSING", "core_groups": 100, "missing_certain_groups": 2},     # > 1%
+                   {"outcome": "MISSING", "core_groups": 100, "missing_certain_groups": 0},     # no miss
+                   {"outcome": "NO_CERTAIN_MISS", "core_groups": 100, "missing_certain_groups": 1},
+                   {"outcome": "MISSING", "core_groups": 100.0, "missing_certain_groups": 1},  # not integers
+                   None):
+        ch["detail"] = detail
+        assert R.evaluate(win, "UP", "trades_tape_main")[0] == "invalid", detail
+
+
+def test_190_the_relabel_rebuilds_older_rule_labels_from_relabel_from_only(tmp_path, monkeypatch):
+    roots, drive = world(tmp_path, chain=("MISSING", 1))
+    monkeypatch.setattr(E, "RULE", "r2")                                       # a label made by the r2 producer:
+    monkeypatch.setattr(E, "MAIN_MISS_MAX_PCT", -1)                            # any certain miss fails
+    assert produce(tmp_path, roots, drive) == [(H, "v1")]
+    assert label(tmp_path)["rule_version"] == "r2"
+    up = get(items(tmp_path, roots, use="trades_tape_main"), W, "UP")          # the reader reads r2 labels
+    assert up["state"] == "not_eligible" and up["statement"] == "checked_certain_misses_main"
+    monkeypatch.setattr(E, "RULE", "r3")
+    monkeypatch.setattr(E, "MAIN_MISS_MAX_PCT", 1)
+    monkeypatch.setattr(E, "RELABEL_FROM", "2026101615")                       # after H: an r2 label stays
+    assert produce(tmp_path, roots, drive) == []
+    monkeypatch.setattr(E, "RELABEL_FROM", H)                                  # H and later: superseded under r3
+    assert produce(tmp_path, roots, drive) == [(H, "v2")]
+    d = label(tmp_path, 2)
+    assert d["rule_version"] == "r3" and d["supersedes"]["file"].startswith(f"eligibility_{H}_v1")
+    up = get(items(tmp_path, roots, use="trades_tape_main"), W, "UP")
+    assert up["state"] == "eligible" and up["statement"] == "checked_misses_within_1pct_main" \
+        and up["label_version"] == 2
+    assert produce(tmp_path, roots, drive) == []                               # once
+
+
+def test_190_a_within_statement_in_an_older_rule_label_makes_it_invalid(tmp_path, monkeypatch):
+    roots, drive = world(tmp_path, chain=("MISSING", 1))
+    monkeypatch.setattr(E, "RULE", "r2")                                       # a forged r2 label with the r3 rule
+    produce(tmp_path, roots, drive)
+    assert {x["state"] for x in items(tmp_path, roots, use="trades_tape_main")} == {"invalid"}

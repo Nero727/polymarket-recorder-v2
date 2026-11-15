@@ -1701,3 +1701,16 @@ later (42) and "trades_raw" before 09-16 (54), 1.92 GiB; box sidecar day files (
 old-format logs of sessions 1791637022 (10-11) and 1791733632 (10-15); archive claims exclude 10-05..10-15.
 The main recorder still writes its old-format log (raw_v4, gzipped at midnight); retiring it is a recorder change for
 the next planned restart.
+
+**#190 (2026-11-15, PROPOSED with the soak change set; operator: "Yeah over 1% please").  Label rule r3.**
+- trades_tape_main's chain_check_main: a conclusive MISSING main check whose certain misses are > 0 and at most 1% of
+  the window's core groups (missing * 100 <= core) passes as `checked_misses_within_1pct_main`, with the counts, the
+  ratio and max_pct in its detail; more than 1% fails as before (`checked_certain_misses_main`); INCONCLUSIVE with
+  certain misses still fails (#175 R4); the union source is unchanged.  The statement says the window's tape is known
+  to be incomplete; a strict study can exclude it by the disclosed counts.
+- Relabel: labels of an older rule from 2026110900 on (the failed T0 2026-11-09 soak and after) are superseded under
+  r3 by the label runner; older hours keep r2 unless rebuilt for another reason.
+- rv4_research.py reads r2 and r3 labels (r2 differs only by the stricter chain rule), checks a within-1% statement
+  against its counts, refuses it in a label before r3, and discloses each item's chain detail.
+- trades_tape_union is outside the certified scope from #190 (QMS #189 Q2); its producer is retired.  Label format 4
+  keeps the record; the reader's manifest states in_certified_scope.

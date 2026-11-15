@@ -53,12 +53,14 @@ GIB = 1 << 30
 AUX_GUARD_B = 6_000_000_000
 KNOWN_ATTENTION = [{"manifest": "second/seals/20261024.json", "reason": "an expected seal is absent"}]
 PINS_179 = {"union_windows.py": "a2407f205de2392dce4787abc662790a552a245b4db0c111bc3556f43fa81d86",
-            "rv4_research.py": "8165316387a2837b2f857e89bf53f8e5f38f086a6e1d02cf6f957c82b0b9388d",
+            "rv4_research.py": "62902e839ae017f3d686d90a1dc68ce34866ddd0be00dc3018d216787aa4d935",   # #190
+            "eligibility.py": "92aee5b20cbcdd37713f0b7e3400867c29ee7d61e4e06b4e2b75c2d4b7356977",    # #190, r3
+            "service_check.py": "8031974b30a8069097d496e10d0fad35c27dc864474a4af8dbe0165ea1a21ec3",  # #190
             "rv4_summary.py": "be31dd8914d685fd0f0344e076585f732de403886c72d811ccd97df00bc7fc06",
             "segments_unit.py": "0462b72078f23abf53dea5944bd451eb459fb35599548e836595844e4da984a6"}  # + #183/#185/#188r2
 G10_OFF = Q / "segments" / "G10_OFF"
-USES = {"book_m": ["UP", "DN"], "trades_tape_main": ["UP", "DN"], "trades_tape_union": ["UP", "DN"],
-        "binance_trades": [None]}
+USES = {"book_m": ["UP", "DN"], "trades_tape_main": ["UP", "DN"],     # #190 (QMS #189 Q2): trades_tape_union is
+        "binance_trades": [None]}                                       # outside the certified scope
 ACQ_MAX_GAP_S = {"BOOK": 30, "clob": 120, "clob_markets": 120, "gamma": 120, "ledger": 960}
 CRITERIA = {
     "feeds": {"dev": {"pm": "PM:<market of each registered window>", "spot": ["BIN", "BIN_TRADE", "CB"],
@@ -72,16 +74,18 @@ CRITERIA = {
                              "<= 69.8 s, ledger 843.3 s",
     "restart_waiver": {
         "initial_epoch_within_s": 120,
-        "acquisition_bounds_s": {f: {"old_attempt_before_stop_command": g, "new_attempt_after_new_start": max(120, g)}
+        "acquisition_bounds_s": {f: {"old_attempt_before_issue": g, "new_attempt_after_new_start": max(120, g)}
                                  for f, g in ACQ_MAX_GAP_S.items()},
         "bound_to": "an evidenced planned restart (an operation record: mode restart, stop_issued and started with "
                     "exit 0, a new session and its start reference; or aux_mem_watch's planned record with exit 0 and "
                     "its resolved record naming the same old session and the new one), exactly one per old session, "
-                    "whose old session passed G.  A websocket or market span starts between the stop command and the "
+                    "whose old session passed G.  The issue record I is E3's stop_issued stage time or aux_mem_watch's "
+                    "fsynced intent_t (#190, QMS #189 Q3; none: no waiver; never the journal's \"Stopping\" time, "
+                    "which is kept as an observation only).  A websocket or market span starts between I and the "
                     "old session's stop, exactly where an OLD-session connected span ends, and ends between the new "
                     "lifecycle's start and initial_epoch_within_s after it, exactly where a NEW-session connected span "
                     "starts.  An acquisition gap runs from an OLD-session attempt no earlier than "
-                    "acquisition_bounds_s.old_attempt_before_stop_command before the stop command (and no later than "
+                    "acquisition_bounds_s.old_attempt_before_issue before I (and no later than "
                     "the old session's stop) to a NEW-session attempt between the new lifecycle's start and "
                     "acquisition_bounds_s.new_attempt_after_new_start after it (the larger of 120 s and the feed's "
                     "maximum gap)"},
@@ -96,7 +100,7 @@ CRITERIA = {
         "fault": "anything else, including no_evidence spans, unresumed disconnects, missing or ambiguous windows "
                  "and sessions without coverage"},
     "f3": {"assessed_by_s_after_hour_end": 72000, "label_by_s_after_hour_end": 100800,
-           "chain_by_s_after_window_end": 72000, "union_by_s_after_session_close": 86400,
+           "chain_by_s_after_window_end": 72000,     # union_by_s_after_session_close: removed (#190)
            "window_rule": "each of the four windows W of every declared dev hour, enumerated independently: validated "
                           "in the result of a session whose lifetime contains [W - 180, W + 930]; else exempt only "
                           "through a planned main restart (validation_exemption); else pending until the hour end + "
@@ -126,7 +130,7 @@ CRITERIA = {
                        "launch) needs a terminal record of its scope; a scope-alive record alone fails (#183, #185 R4)",
                "max_stage_s": {"segments": 2400, "g10": 3000}},                 # g10 1800 -> 3000 (#188 R2)
            "caps_in_force_mib": {"segments": 600, "g10": 800},
-           "cpu_quota_pct": {"g10": 100, "segments": 100, "union": 100, "eligibility": 50, "summary": 50},  # #188
+           "cpu_quota_pct": {"g10": 100, "segments": 100, "eligibility": 50, "summary": 50},  # #188; union retired #190
            "oom_scopes": ["rv4-seg-", "rv4-g10-", "rv4-union-", "rv4-elig-", "rv4-summ-", "run-r"],
            "zero_pipeline_oom_kills": "counted once per scope from the verified daily journal (unit results and "
                                       "kernel OOM records) and the launches' memory.events; zero OBSERVED kills, "
@@ -144,12 +148,24 @@ CRITERIA = {
         {"warning": "expected_not_active: trades_sidecar.service",
          "why": "the operator retired trades_sidecar on 2026-11-01; service_check.py's EXPECTED still lists it"}],
     "mindex_known_attention": KNOWN_ATTENTION,
+    "certified_scope": {                                          # #190 (QMS #189 Q2)
+        "uses": ["book_m", "trades_tape_main", "binance_trades"],
+        "excluded": {"trades_tape_union": "outside the certified scope (QMS #189 Q2); its producer "
+                                          "union_windows_hourly.sh is retired from the ubuntu crontab (#190); "
+                                          "label format 4 keeps the record as an uncertified use, which never "
+                                          "decides another use"},
+        "trades_tape_main_chain_rule": "label rule r3 (#190, operator 2026-11-15): a sampled window whose main "
+                                       "certain misses are > 0 and <= 1% of its core groups stays eligible as "
+                                       "checked_misses_within_1pct_main, with the counts disclosed per item; "
+                                       "more than 1%, or INCONCLUSIVE with certain misses, fails"},
 }
 E4_RULE = ("per use and soak day 4-7: the eligible item with the lowest sha256(f'{window_ts}:{leg}') among that day's "
            "eligible items in the final labels; exported from the box and from a Drive-only restored copy with the "
            "same universe (the window) and use; both conforming and nonempty, with equal selection identities, chain "
            "disclosure files and digests, item and event counts and event-file sha256; at least one passing sample "
-           "per use over days 4-7")
+           "per use over days 4-7.  Inside the interval (QMS #189 Q4): one manual Drive-only restore of one "
+           "soak day per namespace with the existing restore machinery (restore_test.sh / restore_test.py, "
+           "unchanged retention members), recorded")
 
 
 def jload(p: Path, default=None):
@@ -410,6 +426,14 @@ def conditions(args, now: float, run: Callable = run_cmd) -> dict:
     c["mindex"] = {"ok": isinstance(na, list) and all(k in KNOWN_ATTENTION for k in known), "attention": na}
     got = {f: SI.sha_file(Q / f) for f in PINS_179}
     c["readiness_179"] = {"ok": got == PINS_179, "installed": got}
+    try:                                                  # #190: the union producer retired, its final status
+        tab = run(["crontab", "-u", "ubuntu", "-l"])
+    except Exception:  # noqa: BLE001
+        tab = None
+    st = (jload(Q / "union" / ".status" / "last_run.json", {}) or {}).get("outcome")
+    c["union_retired"] = {"ok": isinstance(tab, str) and "eligibility_run.sh" in tab
+                          and "union_windows_hourly.sh" not in tab and st == "retired",
+                          "last_run": st, "crontab_read": isinstance(tab, str)}
     try:                                       # F3(a) needs G10 in use from the first hour (#182r1)
         off = G10_OFF.read_text()[:300]
     except FileNotFoundError:

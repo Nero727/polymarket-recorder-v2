@@ -10,7 +10,9 @@ day seals); a window no session captured is `not_captured`.  Publication is best
 run; missing inputs are recorded as `missing`.  A built hour is rebuilt as v(k+1) when an evidence file of its
 generation changed (size or mtime) or a new relevant file appeared -- a best-effort trigger only: the reader
 (rv4_research.py) checks freshness by sha256 itself (C5) and never depends on this producer for correctness.  A label
-of an older format (its uses_supported differs from USES) is superseded the same way, whatever its evidence.
+of an older format (its uses_supported differs from USES) is superseded the same way, whatever its evidence.  A label
+of an older rule (rule_version differs from RULE) is superseded when its hour is RELABEL_FROM or later (#190: the hours
+of the failed 2026-11-09 soak and after), or whenever it is rebuilt for another reason; older hours keep their rule.
 
 Per (session S, window W), every input is recorded with its file, sha256 and state (C3: passed, failed, missing,
 invalid).  `book_m` (the record's `inputs` and `legs`):
@@ -38,8 +40,11 @@ receive-time tape in D_m; venue timestamps are carried, never used.  Inputs:
   coverage_dev     S status ok in H (the hour that holds W);
   seal             the day seal of H, as for book_m;
   chain_check_main pm_chain_<W>.json of the chain check: main outcome NO_CERTAIN_MISS passes with the statement
-                   `checked_no_certain_misses_main`; MISSING (certain misses > 0) fails; INCONCLUSIVE passes with
-                   `not_checked`.  Without a report: an unsampled window, or one the day's chain coverage label
+                   `checked_no_certain_misses_main`; MISSING (certain misses > 0) fails, except under rule r3 (#190,
+                   operator 2026-11-15) when the certain misses are at most 1% of the window's core groups
+                   (missing * 100 <= core): it passes with `checked_misses_within_1pct_main` and the counts and the
+                   ratio in its detail; an INCONCLUSIVE check with certain misses still fails; any other
+                   INCONCLUSIVE passes with `not_checked`.  Without a report: an unsampled window, or one the day's chain coverage label
                    (pm_chain_coverage_<D>_v2.json, else _<D>.json) calls unchecked, passes with `not_checked`; a sampled
                    window without a result before its day label exists is `missing`.  The report must name W and the
                    window's tokens; a day label that contradicts the report, or names a result that is absent, is
@@ -105,10 +110,13 @@ from pathlib import Path
 from typing import Optional
 import zlib
 
-RULE = "r2"
+RULE = "r3"                               # r3 (#190, operator 2026-11-15): trades_tape_main tolerates <= 1% certain misses
 LABEL_FORMAT = 4
 USES = ["book_m", "trades_tape_main", "binance_trades", "trades_tape_union"]
 SINCE = "2026101600"                      # the first labelled hour (hourly validation started 20261016)
+RELABEL_FROM = "2026110900"               # #190: an older rule's label of this hour or later is rebuilt under RULE
+MAIN_MISS_MAX_PCT = 1                     # #190: main certain misses <= 1% of the window's core groups still pass
+WITHIN = "checked_misses_within_1pct_main"
 DEADLINE_S = 22 * 3600                    # after the end of H (20 h validation window + sweep)
 MAX_BUILDS = 12
 WINDOW_S, PRE_S = 900, 120
@@ -431,8 +439,18 @@ def chain_record(st: Store, w: int, assets: dict, source: str = "main") -> dict:
             rec.update(state="invalid", detail="the day's chain coverage label contradicts the report")
         elif main["outcome"] == "INCONCLUSIVE" and main["missing_certain_groups"] > 0:
             # #175 R4: the check ran and verified certain misses, yet stays inconclusive on other buckets: never admitted
+            # (also under r3: the undecided buckets could hide more than 1%)
             rec.update(state="failed", statement=f"checked_certain_misses_{source}",
                        detail={k: main.get(k) for k in ("outcome", "core_groups", "missing_certain_groups", "reasons")})
+        elif source == "main" and main["outcome"] == "MISSING" and main["core_groups"] > 0 \
+                and main["missing_certain_groups"] * 100 <= MAIN_MISS_MAX_PCT * main["core_groups"]:
+            # r3 (#190): a conclusive check whose certain misses are at most 1% of the core groups passes, with the
+            # counts and the ratio recorded so that a strict study can still exclude the window
+            rec.update(state="passed", statement=WITHIN,
+                       detail={**{k: main.get(k) for k in ("outcome", "core_groups", "missing_certain_groups",
+                                                          "reasons")},
+                               "miss_ratio": main["missing_certain_groups"] / main["core_groups"],
+                               "max_pct": MAIN_MISS_MAX_PCT})
         else:
             s, statement = table[main["outcome"]]
             rec.update(state=s, statement=statement,
@@ -906,7 +924,7 @@ def run(label_dir: Path, st: Store, now: Optional[float] = None, max_builds: int
         hour = hname(h)
         h += 3600
         vs = versions(label_dir, hour)
-        prev, prev_digest, prev_uses = None, None, None
+        prev, prev_digest, prev_uses, prev_rule = None, None, None, None
         if vs:
             k_prev, lab = vs[-1]
             try:
@@ -921,22 +939,25 @@ def run(label_dir: Path, st: Store, now: Optional[float] = None, max_builds: int
                 pdoc = json.loads(text)
                 text = None
                 prev_digest, prev_uses = digest(pdoc["evidence_generation"]), pdoc.get("uses_supported")
+                prev_rule = pdoc.get("rule_version")
             except (ValueError, KeyError, TypeError, AttributeError):
                 prev_digest = None                                    # an invalid newest version: supersede it
-            pdoc = data = text = None      # only its digest and uses are kept: never alive during the build (#161)
+            pdoc = data = text = None      # only its digest, uses and rule are kept: never alive during the build (#161)
             try:
                 stats = json.loads((cache / f"{hour}.json").read_text())
             except (OSError, ValueError):
                 stats = None
+            relabel = prev_rule != RULE and hour >= RELABEL_FROM          # #190: the soak hours under the r3 rule
             if prev_digest is not None and prev_uses == USES and stats is not None and not changed(st, stats) \
-                    and not (index.get(hour, set()) - set(stats)):
+                    and not (index.get(hour, set()) - set(stats)) and not relabel:
                 continue
         if n >= max_builds:
             out.append((hour, "deferred to the next run"))
             continue
         doc = build(st, hour, prev, now)
         n += 1
-        if prev_digest is not None and prev_uses == USES and digest(doc["evidence_generation"]) == prev_digest:
+        if prev_digest is not None and prev_uses == USES and prev_rule == RULE \
+                and digest(doc["evidence_generation"]) == prev_digest:
             out.append((hour, "unchanged"))
         else:
             write_label(label_dir, hour, doc["version"], doc)

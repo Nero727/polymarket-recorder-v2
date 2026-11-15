@@ -135,6 +135,8 @@ def pipeline(t: float, q: Path = QUALITY) -> tuple:
         if not isinstance(r, dict):
             warns.append(f"{name}: no last-run status")
             continue
+        if name == "union" and r.get("outcome") == "retired":     # #190 (QMS #189 Q2): install_r190.sh retired the
+            continue                                               # producer and wrote this final status
         if r.get("outcome") in ("failed", "errors"):
             warns.append(f"{name}: last run {r.get('outcome')}: {str(r.get('detail'))[:120]}")
         at = utc_s(r.get("at_utc"))

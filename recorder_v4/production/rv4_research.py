@@ -19,7 +19,9 @@ select(label_dir, roots, start_ts, end_ts, use="book_m", as_of=None) -> list of 
     the inputs each use needs for W (kinds, hours and days) itself; one the label lacks is `invalid`.  A leg's
     derived part (admitted segments; epochs) counts only when the inputs it is derived from passed; otherwise those
     inputs decide (QMS #143: a failed result no longer makes the leg `unknown`);
-  - trades_tape_main items carry the chain-check statement: `checked_no_certain_misses_main` or `not_checked` (an
+  - trades_tape_main items carry the chain-check statement: `checked_no_certain_misses_main`,
+    `checked_misses_within_1pct_main` (label rule r3, #190: certain misses > 0 and <= 1% of the window's core groups,
+    the counts in the label's chain input and in the export's disclosure; checked by within_ok) or `not_checked` (an
     unchecked window gets no individual completeness statement; only F1's descriptive figures apply).  The statement
     covers the dev namespace and the sampled core settlements over the check's receive interval: it is neither a
     completeness certificate nor proof that the session was notified of every trade within W (QMS #143 Q3);
@@ -92,8 +94,10 @@ from pathlib import Path
 from typing import Iterator, Optional
 import zlib
 
-RULE = "r2"
+RULE = "r3"                    # #190: the label rule this reader is written for
+RULES_READ = ("r2", "r3")      # r2 differs only in chain_check_main: any certain miss fails (stricter)
 USES = ("book_m", "trades_tape_main", "binance_trades", "trades_tape_union")
+CERTIFIED_USES = ("book_m", "trades_tape_main", "binance_trades")   # #190 (QMS #189 Q2): not union
 REFUSED = {"trades_tape_backup": "not supported: the union tape of H1 (trades_tape_union) replaces it"}
 LEGLESS = ("binance_trades",)
 WINDOW_S, PRE_S = 900, 120
@@ -101,7 +105,21 @@ LABEL_RE = re.compile(r"^eligibility_(?P<hour>\d{10})_v(?P<k>[1-9]\d*)\.json(?P<
 SHA_RE = re.compile(r"[0-9a-f]{64}")
 STATE_OF_INPUT = {"invalid": "invalid", "missing": "unknown", "failed": "not_eligible", "passed": "eligible"}
 PRECEDENCE = ("invalid", "unknown", "stale", "not_eligible", "eligible")
-STATEMENTS = {"passed": ("checked_no_certain_misses_main", "not_checked"), "failed": ("checked_certain_misses_main",)}
+WITHIN = "checked_misses_within_1pct_main"          # #190 (label rule r3): certain misses <= 1% of the core groups
+WITHIN_MAX_PCT = 1
+STATEMENTS = {"passed": ("checked_no_certain_misses_main", WITHIN, "not_checked"),
+              "failed": ("checked_certain_misses_main",)}
+
+
+def within_ok(chain: dict) -> bool:
+    """A WITHIN statement is consistent only with a MISSING outcome whose recorded certain misses are > 0 and at most
+    WITHIN_MAX_PCT % of the core groups (integers); any other statement is not concerned."""
+    if chain.get("statement") != WITHIN:
+        return True
+    d = chain.get("detail") if isinstance(chain.get("detail"), dict) else {}
+    m, c = d.get("missing_certain_groups"), d.get("core_groups")
+    ints = all(isinstance(x, int) and not isinstance(x, bool) for x in (m, c))
+    return d.get("outcome") == "MISSING" and ints and 0 < m and m * 100 <= WITHIN_MAX_PCT * c
 STATEMENTS_UNION = {"passed": ("checked_no_certain_misses_union", "not_checked"),
                     "failed": ("checked_certain_misses_union",)}
 UNION_ROOTS = ("union", "health", "ntp", "seals2")
@@ -131,7 +149,9 @@ CLAIMS = {                                                            # H3, per 
 CHAIN_SEMANTICS = ("checked_no_certain_misses_main / _union mean only that the chain check of the window found no "
                    "certain miss among the sampled core settlements of the window's tokens over its receive interval "
                    "[W - 120 s, W + 2700 s], for the namespace(s) named; never proof that the sessions received every "
-                   "notification within W.  not_checked: no window-level statement")
+                   "notification within W.  checked_misses_within_1pct_main (label rule r3): the check found certain "
+                   "misses, at most 1% of the window's core groups (the counts are disclosed per item); the window "
+                   "stays eligible and its tape is known to be incomplete.  not_checked: no window-level statement")
 DENOMINATORS = ("the E1 daily summary (labels/summary_<D>.json), a one-time current-mode observation; eligibility is "
                 "never complete-window coverage across sessions and legs")
 
@@ -342,8 +362,12 @@ def valid_label(doc, hour: str, k: int, prev: Optional["Label"]) -> Optional[str
     """None, or why the label is invalid."""
     if not isinstance(doc, dict):
         return "not an object"
-    if doc.get("tool") != "eligibility.py" or doc.get("rule_version") != RULE:
+    if doc.get("tool") != "eligibility.py" or doc.get("rule_version") not in RULES_READ:
         return "tool or rule version"
+    if doc.get("rule_version") != "r3" and any(isinstance(w, dict) and isinstance(w.get("trades_tape_main"), dict)
+                                                and w["trades_tape_main"].get("statement") == WITHIN
+                                                for w in doc.get("windows") or []):
+        return "a within-1% chain statement in a label of a rule before r3"
     if doc.get("hour") != hour or doc.get("version") != k:
         return "hour or version does not match the file name"
     if not isinstance(doc.get("windows"), list) or not isinstance(doc.get("evidence_generation"), dict):
@@ -559,7 +583,7 @@ def evaluate(win: dict, leg: Optional[str], use: str = "book_m") -> tuple:
         chain = next((x for x in inputs if x.get("kind") == "chain_check_main"), None)
         if chain is not None and chain.get("state") in STATEMENTS \
                 and (chain.get("statement") not in STATEMENTS[chain["state"]]
-                     or chain["statement"] != sec.get("statement")):
+                     or chain["statement"] != sec.get("statement") or not within_ok(chain)):
             states.append("invalid")
             reasons.append({"input": "chain_check_main", "state": "its statement does not match its state"})
         derived_from_passed = up.get("segments_gate") == "passed"
@@ -887,9 +911,11 @@ CHAIN_SCOPE_TEXT = ("main: the dev namespace (every session); backup: the second
                     "leg's tape")
 CHAIN_STATEMENT = ("certain-miss counts are lower bounds within the conclusive sampled windows only; no rate is stated "
                    "for unsampled windows, the day or the market.  Selection: a sampled window with a certain miss "
-                   "(MISSING, or INCONCLUSIVE with verified certain misses) is excluded from the trade tapes, while "
-                   "unsampled windows stay eligible as not_checked; a checked-only study must select that stratum "
-                   "explicitly and still cannot claim complete trades")
+                   "(MISSING, or INCONCLUSIVE with verified certain misses) is excluded from the trade tapes, except "
+                   "that labels of rule r3 (#190) keep a MISSING main window whose certain misses are at most 1% of "
+                   "its core groups eligible as checked_misses_within_1pct_main (its counts in the item's chain "
+                   "detail; a strict study can exclude it); unsampled windows stay eligible as not_checked; a "
+                   "checked-only study must select that stratum explicitly and still cannot claim complete trades")
 
 
 def chain_sampled(w: int) -> bool:
@@ -1086,7 +1112,8 @@ def chain_disclosure(roots: dict, universe: dict, items: list) -> dict:
                          "sampled": row["sampled"] if row else None, "checked": row["checked"] if row else None,
                          "outcomes": {s: row["sources"][s]["outcome"] for s in CHAIN_SOURCES}
                          if row and row["checked"] else None,
-                         "statement": it.get("statement")})
+                         "statement": it.get("statement"),
+                         "chain_detail": inp.get("detail") if inp is not None else None})   # #190: per-item counts
     if pending:
         problems.append(f"chain coverage pending for {', '.join(pending)}")
     return {"sampling": CHAIN_SAMPLING, "receive_interval": "[W - 120 s, W + 2700 s]; core blocks [wts+10, wts+890)",
@@ -1164,6 +1191,7 @@ def export(dest_dir, items: list, roots: dict, override: Optional[Override] = No
         elif late:
             nonconf += late
     manifest = {"tool": "rv4_research.py", "tool_sha256": sha256(Path(__file__)), "rule_version": RULE,
+                "label_rules_read": list(RULES_READ), "in_certified_scope": use in CERTIFIED_USES,
                 "use": use, "time_domain": "D_m (session CLOCK_MONOTONIC ns)",
                 "status": "nonconforming" if override or nonconf else "conforming",
                 "nonconforming_reasons": nonconf or None, "universe": universe,

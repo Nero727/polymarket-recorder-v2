@@ -575,6 +575,84 @@ installer pins, the aux locking and the restore inclusion were verified.
   - union at one core;
   - maintenance compatibility.
 
+**The T0 2026-11-09 soak (declared 2026-11-08 22:45Z, commit f1358cd).**  The operator chose to declare at once and
+observe the Monday peak inside the soak, skipping R4's pre-declaration observation (operator decision 2026-11-08; to
+be disclosed at certification).  readiness_179 first failed: soak_declare's PINS_179 still pinned the #185
+segments_unit.py.  The one-line pin fix was installed with install_r188b.sh (commit bc4169e, the #186 pattern), NOT
+reviewed by Astra (to be disclosed).  T0 2026-11-09T00:00Z, identity 40a2644a513b, declaration sha256 cb2c1cef.
+- Days 11-09 and 11-10 passed every criterion at first; the Monday peak held (G10 at most 1900 s against 3000 s, no
+  runtime-limit stop, no OOM kill).
+- S4 ran in its slot on 11-12 (restart_staggered.sh): the aux 18:21Z, its first coverage hour ok 19:15Z, the main
+  19:20Z; both old sessions passed G with no waiver.
+- **It failed by its own rules on two counts** (found 2026-11-13 15:45Z and 11-14 04:40Z; reported, no fix started):
+  - union (pipeline, days 11-09..11-12: 24, 24, 24 and 20 hours, "no complete union result by the close + 24 h (no
+    union file)").  S4 closed the main session 1793638223_21268ad9, and every soak hour of it then owed a union
+    result by close + 24 h.  The producer had never reached a November session.  Each :57 run re-produced ~86
+    October hours whose legs stay `unknown` (unchanged, read_chunks false: next_due = now, never settled) and then
+    1-2 new hours before START_MIN_S; the :27 run deferred on the heavy lock.  Its frontier moved 2026102506 ->
+    2026102517 in 25 h.  Even unstarved, ~92 hours at 241-346 s in one ~7-minute slot per hour could not finish in
+    24 h.  Days 11-09/10 had passed only because no main session had closed.  My miss: I never checked before
+    declaring that the producer reached a November session.
+  - capture (11-13, recorder_or_data, S5 "the soak FAILS").  An aux_mem_watch planned restart at 19:22:02Z: intent
+    722.479; the old aux session's own shutdown closed PMB:btc-updown-15m-1794597300 at 722.5297 (ws_close, code
+    None), BIN_TRADE 722.796, session_stop 723.201.  gate.json's stop_command_t (the journal's "Stopping",
+    __REALTIME_TIMESTAMP) was 722.534692, 4.6 ms after that close (the journal's display time 722.534304), so
+    waiver_ws's lower bound made the 11.96 s PMB gap a fault while BIN_TRADE's was waived.  The #188 artifact
+    (the journal time lags the real stop), left in the capture waiver.  The gap stays recorded exposure; the
+    correction is no proof that nothing was missed in it.
+- The main's non-reclaimable memory after S4: 89 MiB, 419 at 20 h, 465 at 41 h, 484 at 63 h (headroom 539 of 1024).
+
+**#189 (ruling, prompt v10/sol_exchange/qms189_prompt.txt): Astra, header-verified.**
+- Q1: the T0 2026-11-09 soak is dead for certification; no retrospective scope change or repaired checker rescues
+  it.  Its capture, G, S4 and resource observations are kept as supporting endurance evidence, with their failures
+  and exposure; none replaces an hour or the S4 of the new declaration.
+- Q2: prospectively exclude trades_tape_union and its union-only criteria and dependencies; book_m,
+  trades_tape_main and binance_trades may earn separate, conditional certificates.  Keep main's F4 disclosure and
+  eligibility exclusions.  Chain wallet fills establish neither notification completeness nor unbiased trade
+  statistics.
+- Q3: the waiver's lower bound is I, the unique operation's stop_issued stage time or aux_mem_watch's fsynced
+  intent_t, never the aux run-start issued_t; websocket/market gap [a, b]: I <= a <= stopped_t, new_start_t <= b <=
+  new_start_t + back, with the old/new ownership; acquisition: I - old_attempt_before_issue <= a <= stopped_t.  No
+  journal fallback for new-format waivers; the journal time stays an observation (stop_evidence.py:399, the legacy
+  samples, rz_record.py:191) and gate.json and G are unchanged.
+- Q4: one bounded review of the scope, criteria, declaration and waiver patch together, with targeted evidence, the
+  installation identity, start conditions and the E4/E5 plan.  E4's Drive-only restore of one soak day per namespace
+  happens INSIDE the interval with the existing restore machinery (restore and retention members unchanged); E4's
+  reader harness and E5 may be built and reviewed during the soak as named quality tools.
+- Q5: no further blocker from the evidence; repeat S4 and the closing G; monitor the memory limits.
+- Corrections of my framing: "everything passed every closed day" overstated it (11-13 index and pipeline were
+  pending); the journal's display time and gate.json's stop_command_t differ (722.534304 vs 722.534692).
+
+**#190 (PROPOSED; the operator, 2026-11-15: "Yeah over 1% please", "Just relabel the most recent 7 day test"):
+the #189 change set, with the operator's label rule r3.**
+- Scope (Q2): soak_declare.USES and the expected items without trades_tape_union; CRITERIA.certified_scope; no
+  f3.union_by_s_after_session_close and no union CPU quota.  soak_check owes and reads union results (and F1) only
+  for a declaration that declares union_by_s_after_session_close (those before #190).  The producer is retired:
+  install_r190.sh removes its ubuntu crontab line (the others byte-identical) and writes the final status
+  {"outcome": "retired"} under the union lock; service_check.py does not warn a `retired` union as stale; the new
+  start condition union_retired checks both.  Label format 4 keeps the trades_tape_union record as an uncertified use
+  (changing USES would supersede every label); it never decides another use, and rv4_research's manifest states
+  in_certified_scope.
+- Waiver (Q3): waiver_ws and waiver_acq start at the issue record I from restarts() (num(issued_t) required; None:
+  no waiver); acquisition_bounds_s renamed old_attempt_before_issue (the numbers unchanged: BOOK 30/120,
+  clob/clob_markets/gamma 120/120, ledger 960/960); a declaration before #190 keeps its key name.
+- Label rule r3 (operator): chain_check_main of a conclusive MISSING main check with certain misses > 0 and
+  missing * 100 <= core passes as checked_misses_within_1pct_main, its counts, ratio and max_pct in the detail;
+  more than 1% fails as before; INCONCLUSIVE with certain misses still fails (#175 R4: undecided buckets could hide
+  more); the union source is unchanged.  On the soak's chain data (153 sampled windows since T0 11-09): 62 MISSING,
+  median 2 groups (0.23%), 4 above 1%.  The relabel: a label of an older rule from RELABEL_FROM = 2026110900 on is
+  rebuilt under r3 by the label runner (12 per run, about 20 s each on real data); older hours keep r2 unless
+  rebuilt for another reason.  rv4_research reads r2 and r3 labels (RULES_READ; r2 differs only by the stricter
+  chain rule), checks a within-1% statement against its counts (within_ok), refuses it in a label before r3, and
+  discloses each item's chain detail.  Real data (dry build, read-only): 2026110908's sampled window 1794211200, 2 of
+  879 groups missing, is checked_certain_misses_main (failed) in the installed r2 label and
+  checked_misses_within_1pct_main (passed) under r3.
+- E4/E5 plan (Q4): the restore of one soak day per namespace inside the interval with restore_test.sh /
+  restore_test.py as installed; the reader reproduction (soak_e4_reader.py) and the report (soak_report.py) are new
+  read-only tools in rv4prod, named in QUALITY_ITEMS now; each is reviewed before it is installed or used, and its
+  identity change gets a typed quality_tool_reviewed disposition.
+- Start: install, let the relabel finish (about 170 hours), then declare T0 at the next full hour at least 1 h later.
+
 ## E1. Declaration (soak_declare.py), before the interval starts
 - Start conditions, checked and recorded.  Any failure means no declaration:
   - E0 done and still current (182-R7), read under aux_mem_watch's lock so no rollback can race it: `done`, no
@@ -637,8 +715,8 @@ installer pins, the aux locking and the restore inclusion were verified.
 
 ## E2. Daily criteria (soak_check.py), per soak day D
 It runs at 04:30 the next day (after seals, sync and stage 3), and again after each later deadline of D's evidence:
-the labels of D's last hour are due at D 00:00 + 52 h, and union criteria are due 24 h after their sessions close
-(revisited until resolved).  It writes soak/checks_<T0>/day_<D>.json (one directory per declaration; another
+the labels of D's last hour are due at D 00:00 + 52 h, and (declarations before #190) union criteria are due 24 h
+after their sessions close (revisited until resolved).  It writes soak/checks_<T0>/day_<D>.json (one directory per declaration; another
 declaration's file is never touched, #187): per criterion pass, fail or pending, with its evidence files and sha256.
 A failure is never later turned into a pass.  D is judged only inside the declared interval [T0, T0 + 168 h) (#187):
 with T0 at 15:00, the first and the last day are partial.
@@ -677,13 +755,15 @@ with T0 at 15:00, the first and the last day are partial.
       The old session passed G and has exactly one planned record: a stop_evidence operation (mode restart, stages
       stop_issued and started, start_rc 0, its new session and start reference), or an aux_mem_watch `planned`
       record (restart_rc 0, active_t) together with its `resolved` record naming the same old session and the new
-      one.  A websocket span starts between the stop command and the old session's stop, exactly where an old-session
-      connected span ends, and ends within 120 s after the new lifecycle's start, exactly where a new-session
-      connected span starts.  An acquisition gap runs from an old-session attempt at most the feed's maximum gap
-      before the stop COMMAND (and no later than the old session's stop) to a new-session attempt at most max(120 s,
-      the maximum gap) after the new lifecycle's start.  The declaration pins these per feed as
-      restart_waiver.acquisition_bounds_s (BOOK 30/120, clob, clob_markets and gamma 120/120, ledger 960/960 s), and
-      the checker reads them from it (182r1-R3);
+      one.  A websocket span starts between the restart's issue record I (#190, QMS #189 Q3: the operation's unique
+      stop_issued stage time, or aux_mem_watch's fsynced intent_t; none: no waiver; never the journal's "Stopping"
+      time, which can lag the real stop) and the old session's stop, exactly where an old-session connected span
+      ends, and ends within 120 s after the new lifecycle's start, exactly where a new-session connected span
+      starts.  An acquisition gap runs from an old-session attempt at most the feed's maximum gap before I (and no
+      later than the old session's stop) to a new-session attempt at most max(120 s, the maximum gap) after the new
+      lifecycle's start.  The declaration pins these per feed as restart_waiver.acquisition_bounds_s
+      (old_attempt_before_issue / new_attempt_after_new_start: BOOK 30/120, clob, clob_markets and gamma 120/120,
+      ledger 960/960 s), and the checker reads them from it (182r1-R3);
     - reconnect: wholly `disconnected`, at most 30 s, resumed;
     - terminal_unknown_exposure, market feeds only: `unknown` among its states, no `no_evidence`, at most 30 s,
       ending at its verified window's end W+900, in an intact hour.  A wholly disconnected span that does not resume
@@ -720,8 +800,10 @@ with T0 at 15:00, the first and the last day are partial.
     exposure.  How many windows a restart costs is computed from the evidence, not assumed.
   - Labels by H end + 28 h.
   - Sampled chain results by window end + 20 h.
-  - Union results for every hour of a closed session within 24 h of its close.  The hours come from the session
-    manifests, not from the union directory, so a missing directory or hour is pending and then a fault (182-R5).
+  - Only for a declaration before #190 (its criteria declare union_by_s_after_session_close): union results for
+    every hour of a closed session within 24 h of its close.  The hours come from the session manifests, not from
+    the union directory, so a missing directory or hour is pending and then a fault (182-R5).  From #190 on,
+    trades_tape_union is outside the certified scope and no union result is owed (QMS #189 Q2).
   - Zero OBSERVED OOM kills of pipeline scopes (rv4-seg-, rv4-g10-, rv4-union-, run-r), counted once per scope from
     the daily journal snapshot (unit results and kernel OOM records) and the launches' memory.events (#183).  Only a
     verified query counts (matches, or journalctl's empty result with no error); a failed query is recorded and
@@ -736,7 +818,7 @@ with T0 at 15:00, the first and the last day are partial.
     `<stage>_launch` and launches only when that record is written), and each launch record needs a terminal record
     of its scope with that evidence; a scope-alive record alone fails.  memory.peak stays recorded, as
     cache-inclusive.
-  - F1: no union republication of an hour whose contexts did not change.
+  - F1 (declarations before #190 only): no union republication of an hour whose contexts did not change.
   A deadline missed stays failed even when the job later recovers.
 - **Resources:**
   - free space >= the aux guard + 2 GB in every minute sample of the day (#186; a missed nightly sync fails the
@@ -779,8 +861,12 @@ with T0 at 15:00, the first and the last day are partial.
 The closing restart closes both soak sessions; capture goes on in new sessions.
 
 ## E4. Archive reconstruction during the soak (180-R7)
-- One manual restore test (restore_test.py) of one soak day of each namespace, from Drive alone, recorded.  The
-  monthly test (03:30 UTC on the 3rd) counts too if it falls inside.
+- One manual restore test (restore_test.py) of one soak day of each namespace, from Drive alone, recorded, INSIDE
+  the interval with the installed restore machinery (QMS #189 Q4: restore and retention members unchanged during
+  the interval).  The monthly test (03:30 UTC on the 3rd) counts too if it falls inside.
+- From #190 the uses are book_m, trades_tape_main and binance_trades (CRITERIA.certified_scope).  The reader
+  reproduction (soak_e4_reader.py) and E5 (soak_report.py) are read-only quality tools named in QUALITY_ITEMS
+  before T0; each is reviewed before it is installed or used, with a typed quality_tool_reviewed disposition.
 - **Reproducible reader.**  The rule is declared in E1 and applied at finalization:
   - Per use and soak day 4-7: the eligible item with the lowest sha256(f"{window_ts}:{leg}") among that day's
     eligible items in the final labels.
@@ -793,8 +879,10 @@ The closing restart closes both soak sessions; capture goes on in new sessions.
     sample over days 4-7, or E4 fails for it.
 
 ## E5. Finalization and the report (soak_report.py, S6; #176 R2)
-- After the closure, the tool waits for: the last day's seals and sync; the index; the union results of the closed
-  sessions; the labels of every hour; the chain coverage labels.  Each wait is reported.
+- After the closure, the tool waits for: the last day's seals and sync; the index; the labels of every hour; the
+  chain coverage labels.  Each wait is reported.  From #190 the union results, union revalidation and records, the
+  post-close union backlog and the DELTA re-probe over union singles below are not part of the scope (QMS #189 Q2);
+  they stay for a declaration before #190.
 - **Final evidence, revalidated.**  For every expected hour and use, the reader selects the NEWEST label version with
   its freshness checks: union revalidation, the chain disclosure and its recheck, and the dependency re-hashes.  The
   final generation is bound: per hour the label file and sha256, the union records and the chain day labels.  The
