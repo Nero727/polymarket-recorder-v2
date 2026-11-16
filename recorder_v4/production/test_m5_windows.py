@@ -190,6 +190,29 @@ def test_r1_unparseable_and_undecodable_messages_invalidate_the_epoch_until_the_
     assert r2["usable"] is False                                # no snapshot after the undecodable message
 
 
+def test_r1r1_an_invalidation_exactly_at_w_plus_295_makes_the_window_not_usable(tmp_path):     # QMS #194r1
+    ws = [H0 + 300 * k for k in (2, 3, 4, 5, 6)]
+    recs = []
+    for w in ws:
+        recs += epoch_records("s1", w, 1, w - 110, (w - 109, w - 109), w + 310)
+    w_loss, w_loss_cured, w_bad, w_bad_cured, w_inside = ws
+    recs.append(loss("s1", w_loss + 300, w_loss + 295, w_loss + 295.2))                       # no snapshot after
+    recs.append(loss("s1", w_loss_cured + 300, w_loss_cured + 295, w_loss_cured + 295.2))
+    recs += [env("s1", feed(w_loss_cured), 1, w_loss_cured + 296, "msg", book(t)) for t in (UP, DN)]
+    recs.append(env("s1", feed(w_bad), 1, w_bad + 295, "msg", "{not json"))
+    recs.append(env("s1", feed(w_bad_cured), 1, w_bad_cured + 295, "msg", "{not json"))
+    recs += [env("s1", feed(w_bad_cured), 1, w_bad_cured + 296, "msg", book(t)) for t in (UP, DN)]
+    recs.append(loss("s1", w_inside + 300, w_inside + 200, w_inside + 200.2))
+    recs += [env("s1", feed(w_inside), 1, w_inside + 201, "msg", book(t)) for t in (UP, DN)]
+    write(tmp_path, "s1", recs)
+    rows = {x["window_ts"]: x for x in M.check_hour(str(tmp_path), H)["windows"]}
+    for w in (w_loss, w_loss_cured, w_bad, w_bad_cured):          # invalid at the instant W+295, cured or not
+        assert rows[w]["usable"] is False and rows[w]["valid_at_end_minus_5"] is False, w
+    assert rows[w_inside]["usable"] is True                      # a marked hole inside the interval
+    assert rows[w_inside]["holes_in_required_interval"] == [{"from_s": 200, "to_s": 201, "marked": True,
+                                                             "after": "loss"}]
+
+
 def test_other_feeds_are_ignored_and_unusual_records_are_listed(tmp_path):
     w = H0 + 1800
     recs = epoch_records("s1", w, 1, w - 110, (w - 109, w - 109), w + 310)

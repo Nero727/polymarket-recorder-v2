@@ -105,7 +105,7 @@ times as fast (288/day): its registry reaches the main recorder's present size i
   a difference after the install is an INCIDENT (m5 rolled back, exit 2; the main/aux change is not undone by it);
 - `--rollback` stops m5 and verifies it stopped before removing its unit and code, restores the sync script, checks
   every step and reports ROLLBACK INCOMPLETE otherwise; recorded m5 data and seals stay.
-Harness: test_install_m5.sh (18 checks, scratch tree, stub systemctl), run on the box as root after the gate.
+Harness: test_install_m5.sh (22 checks, scratch tree, stub systemctl), run on the box as root after the gate.
 
 Order (QMS #194 R2, R4): the soak's own obligations first and unchanged (the E4 Drive-only restore of one soak day per
 namespace stays inside the soak interval; closure; final upload and seals; R2 finalization; the S6 report committed and
@@ -124,5 +124,15 @@ hour after the service starts (the window running at the start is joined late).
   closed without a declaration; R3 the guard missed ordinary unit drop-ins, and the rollback neither verified that m5
   stopped nor checked its steps; R4 stage on the box under the real sandbox after the gate.  Non-blocking: section 4
   is an operator disclosure, causation not isolated; 1.44 / 1.51 are stream ratios, not host-load ratios.
-  Revision 1: R1 (m5_windows.py, 13 tests incl. the three counterexamples), R2 (the certificate gate; this order),
-  R3 (guard and rollback; harness 18 checks), R4 (this order; staging not yet possible).
+  Revision 1 (cda410b): R1 (m5_windows.py, 13 tests incl. the three counterexamples), R2 (the certificate gate; this
+  order), R3 (guard and rollback; harness 18 checks), R4 (this order; staging not yet possible).
+- QMS #194 revision 1 (same session, gpt-6-astra, static): APPROVE WITH CHANGES; the edge-crossing cases fixed, the
+  unclosed-epoch policy (counts to its last record; W+299 usable, W+294 not) accepted, the order accepted, E4
+  remark withdrawn, section 4 stays an operator disclosure.  Bounded changes, made: (1) a span ended by an
+  invalidation excludes its end, so a loss or malformed message exactly at W+295 fails, with or without a later
+  snapshot (new test; it fails on cda410b's m5_windows.py); (2) rollback needs positive evidence that m5 runs no
+  process (LoadState loaded or not-found, ActiveState inactive or failed, MainPID 0, every query successful) before
+  removing its unit and code, reports a failed disable, and keeps unit and code on any unknown; the guard checks the
+  DropInPaths query and every hash; (3) the certificate's t0 must equal the declaration's.  Harness 22 checks
+  (+ stale certificate, DropInPaths failure, failing m5 queries while running, rollback with nothing installed).
+  Conditions kept: the harness and the staging run only after the certificate, reported before the install.

@@ -26,23 +26,29 @@ t0 = 1794758400
 json.dump({"t0": t0, "slots": {"closure_from": int(time.time()) + off}, "configuration": {"identity": ident}},
           open(os.path.join(soak, f"soak_declaration_{t0}.json"), "w"))
 if cert != "no":
-    c = {"t0": t0, "identity": ident if cert != "wrongid" else "0" * 64,
+    c = {"t0": t0 if cert != "stalet0" else 1794182400, "identity": ident if cert != "wrongid" else "0" * 64,
          "verdict": "certified" if cert != "notcert" else "revise", "certificate": "QMS #test"}
     json.dump(c, open(os.path.join(soak, f"certificate_{t0}.json"), "w"))
 PY
   echo 111 > "$T/w/state/main_pid"; echo 222 > "$T/w/state/aux_pid"; echo 0 > "$T/w/state/m5_active"
-  echo 0 > "$T/w/state/flip_on_enable"; echo 1 > "$T/w/state/m5_stops"
+  echo 0 > "$T/w/state/flip_on_enable"; echo 1 > "$T/w/state/m5_stops"; echo 0 > "$T/w/state/m5_qfail"
+  echo 0 > "$T/w/state/dp_fail"
   cat > "$T/w/systemctl" <<EOF
 #!/bin/bash
 S=$T/w/state; U=$T/w/units
 echo "\$*" >> $T/w/systemctl.log
 case "\$*" in
+  *recorder_v4_m5) [ "\$(cat \$S/m5_qfail)" = 1 ] && [ "\${1:-}" != enable ] && exit 1;;
+esac
+case "\$*" in
   "show -p MainPID --value recorder_v4") cat \$S/main_pid;;
   "show -p MainPID --value recorder_v4_aux") cat \$S/aux_pid;;
   "show -p MainPID --value recorder_v4_m5") [ "\$(cat \$S/m5_active)" = 1 ] && echo 4242 || echo 0;;
+  "show -p ActiveState --value recorder_v4_m5") [ "\$(cat \$S/m5_active)" = 1 ] && echo active || echo inactive;;
+  "show -p LoadState --value recorder_v4_m5") [ -e $T/w/unitdir_m5.service ] && echo loaded || echo not-found;;
   "show -p FragmentPath --value recorder_v4") echo \$U/recorder_v4.service;;
   "show -p FragmentPath --value recorder_v4_aux") echo \$U/recorder_v4_aux.service;;
-  "show -p DropInPaths --value recorder_v4") echo \$U/recorder_v4-50.conf;;
+  "show -p DropInPaths --value recorder_v4") [ "\$(cat \$S/dp_fail)" = 1 ] && exit 1; echo \$U/recorder_v4-50.conf;;
   "show -p DropInPaths --value recorder_v4_aux") echo \$U/recorder_v4_aux-50.conf;;
   "enable --now recorder_v4_m5") echo 1 > \$S/m5_active; [ "\$(cat \$S/flip_on_enable)" = 1 ] && echo 999 > \$S/main_pid; exit 0;;
   "disable --now recorder_v4_m5") [ "\$(cat \$S/m5_stops)" = 1 ] && echo 0 > \$S/m5_active; exit 0;;
@@ -72,6 +78,8 @@ setup -60 notcert; run --after-certificate; rc=$?
 ok "A5 verdict not certified: refused" "[ $rc != 0 ] && unchanged && grep -q 'does not start with' $T/w/out.txt"
 setup -60 yes; run; rc=$?
 ok "A6 no mode flag: refused" "[ $rc != 0 ] && unchanged"
+setup -60 stalet0; run --after-certificate; rc=$?
+ok "A7 certificate of another interval (same identity): refused" "[ $rc != 0 ] && unchanged && grep -q 'certificate t0' $T/w/out.txt"
 
 setup -60 yes; echo "# x" >> "$T/w/incoming/recorder_v4_proposed.py"; run --after-certificate; rc=$?
 ok "B incoming file off its pin: refused" "[ $rc != 0 ] && unchanged"
@@ -81,6 +89,8 @@ setup -60 yes; rm "$T/w/units/recorder_v4_aux-50.conf"; run --after-certificate;
 ok "D2 missing effective drop-in: refused" "[ $rc != 0 ] && unchanged && grep -q 'cannot read' $T/w/out.txt"
 setup -60 yes; echo 0 > "$T/w/state/aux_pid"; run --after-certificate; rc=$?
 ok "D3 aux recorder not running: refused" "[ $rc != 0 ] && unchanged && grep -q 'is not running' $T/w/out.txt"
+setup -60 yes; echo 1 > "$T/w/state/dp_fail"; run --after-certificate; rc=$?
+ok "D4 DropInPaths query fails: refused" "[ $rc != 0 ] && unchanged && grep -q 'DropInPaths query' $T/w/out.txt"
 
 setup -60 yes; run --after-certificate; rc=$?
 ok "E1 happy path: installed, pinned, sync replaced" "[ $rc = 0 ] && [ -f $T/w/unitdir_m5.service ] && [ \$(sha $T/w/rv4m5/recorder_v4_proposed.py) = 879573c5b59706070de0cf911ed2e77d8039528d24239d9e3624e70d3205b3f5 ] && [ \$(sha $T/w/gdrive/sync_rv4raw.sh) = $NEW ]"
@@ -100,6 +110,12 @@ ok "I sync lock held by an upload: rolled back, sync untouched" "[ $rc != 0 ] &&
 
 setup -60 yes; run --after-certificate; echo 0 > "$T/w/state/m5_stops"; run --rollback; rc=$?
 ok "K rollback while m5 does not stop: ROLLBACK INCOMPLETE, unit and code kept" "[ $rc != 0 ] && grep -q 'ROLLBACK INCOMPLETE' $T/w/out.txt && [ -e $T/w/unitdir_m5.service ] && [ -e $T/w/rv4m5 ]"
+
+setup -60 yes; run --after-certificate; echo 1 > "$T/w/state/m5_qfail"; run --rollback; rc=$?
+ok "K2 running m5 whose stop, state and PID queries fail: ROLLBACK INCOMPLETE, unit and code kept" "[ $rc != 0 ] && grep -q 'not positively stopped' $T/w/out.txt && [ -e $T/w/unitdir_m5.service ] && [ -e $T/w/rv4m5 ]"
+
+setup -60 yes; run --rollback; rc=$?
+ok "K3 rollback with no m5 ever installed: done, nothing else touched" "[ $rc = 0 ] && unchanged && grep -q 'rollback done' $T/w/out.txt && ! grep -q 'disable --now' $T/w/systemctl.log"
 
 echo "RESULT: $pass passed, $fail failed"
 [ $fail = 0 ] && echo "ALL PASS"

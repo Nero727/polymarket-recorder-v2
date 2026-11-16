@@ -166,7 +166,9 @@ def epoch_reject(ep: dict) -> str | None:
 
 
 def covered(ep: dict, losses: list[dict]) -> list[tuple]:
-    """[(start, end, end_marked, why)]: the spans in which both subscribed tokens' books are valid."""
+    """[(start, end, end_marked, why, end_inclusive)]: the spans in which both subscribed tokens' books are valid.
+    A span ended by an invalidation excludes its end (the book is invalid at that instant; QMS #194r1); a span ended
+    by the epoch's close or last record includes it."""
     end_marked = ep["close"] is not None
     end_t = ep["close"] if end_marked else ep["last"]
     tl = [(t, 1, o, kind, x) for t, o, kind, x in ep["events"]]
@@ -187,11 +189,11 @@ def covered(ep: dict, losses: list[dict]) -> list[tuple]:
                 start = t
         else:                                                   # a loss start or an invalid message: all invalid
             if all(valid.values()) and start is not None and t > start:
-                out.append((start, t, True, kind if kind == "loss" else x))
+                out.append((start, t, True, kind if kind == "loss" else x, False))
             valid = {tok: False for tok in valid}
             start = None
     if start is not None and all(valid.values()) and end_t > start:
-        out.append((start, end_t, end_marked, "close" if end_marked else "no_close"))
+        out.append((start, end_t, end_marked, "close" if end_marked else "no_close", True))
     return out
 
 
@@ -205,16 +207,21 @@ def judge(w: int, rec: dict, losses: dict) -> dict:
             continue
         ivals += covered(ep, losses.get(sess, []))
     ivals.sort()
-    merged: list[list] = []                                     # [start, end, end_marked, why]
-    for a, b, m, why in ivals:
+    merged: list[list] = []                                     # [start, end, end_marked, why, end_inclusive]
+    for a, b, m, why, incl in ivals:
         if merged and a <= merged[-1][1]:
             if b > merged[-1][1]:
-                merged[-1][1:] = [b, m, why]
+                merged[-1][1:] = [b, m, why, incl]
+            elif b == merged[-1][1] and incl and not merged[-1][4]:
+                merged[-1][1:] = [b, m, why, incl]
         else:
-            merged.append([a, b, m, why])
-    at = lambda x: any(a <= x <= b for a, b, _, _ in merged)  # noqa: E731
+            merged.append([a, b, m, why, incl])
+
+    def at(x: float) -> bool:
+        return any(a <= x < b or (x == b and incl) for a, b, _, _, incl in merged)
+
     holes, cur, cur_m, cur_why = [], r0, None, "start"
-    for a, b, m, why in merged:
+    for a, b, m, why, _incl in merged:
         if b < r0:
             continue
         if a > cur and cur < r1:
@@ -230,7 +237,7 @@ def judge(w: int, rec: dict, losses: dict) -> dict:
     return {"window_ts": w, "feed": f"PM:btc-updown-5m-{w}", "usable": usable,
             "valid_at_start_plus_5": at(r0), "valid_at_end_minus_5": at(r1),
             "covered_from_s": round(merged[0][0] - w, 3) if merged else None,
-            "covered_until_s": round(max(b for _, b, _, _ in merged) - w, 3) if merged else None,
+            "covered_until_s": round(max(x[1] for x in merged) - w, 3) if merged else None,
             "holes_in_required_interval": holes, "epochs": len(rec["epochs"]), "epochs_rejected": rejected,
             "msgs": sum(ep["msgs"] for ep in rec["epochs"].values()), "markers": rec["markers"]}
 

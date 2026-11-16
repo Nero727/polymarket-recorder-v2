@@ -44,39 +44,61 @@ pin() { case $1 in
   recorder_v4_m5.service) echo 0d4fd3b47303acf08f5e31b2f868c92981aff00c776c84adff21d8ee0cac7d36;;
   sync_rv4raw.sh) echo 1b01e9f42c66cc7591cc48b2d341498519a56cc42525e5ea52fa3dfd8c6bf428;;
   sync_rv4raw.sh.old) echo 1e90f4ebfbb55a3e9c1bfaa9feb04771e89b62947ee16f5cfe3c782d0c393266;;
-  m5_windows.py) echo dd52e53ad0f6dd2b9e8daff35ed3848188c115dc3ab4f6e8949f6f948943bc5e;;
+  m5_windows.py) echo 380941360f3477408e42c4316f56bf8a44adc794d0435d059ce27e6c611b8459;;
   esac; }
 [ "$(id -u)" = 0 ] || [ -n "${HARNESS:-}" ] || { echo "STOP: run as root" >&2; exit 1; }
 sha() { sha256sum "$1" | cut -c1-64; }
+hash_of() {              # a checked hash: non-zero unless sha256sum succeeded with a 64-hex digest (QMS #194r1)
+  local h
+  h=$(sha "$1") || return 1
+  [[ "$h" =~ ^[0-9a-f]{64}$ ]] || return 1
+  echo "$h"
+}
 say() { echo "[$(date -u +'%F %T UTC')] $*" | tee -a "$L/log.txt"; }
 die() { say "FAILED: $*"; exit 1; }
 guard_state() {          # stdout: the guarded state; non-zero (with a reason on stderr) when it cannot be read
-  local u p f frag
+  local u p f h frag dps
   for u in recorder_v4 recorder_v4_aux; do
     p=$($SYSTEMCTL show -p MainPID --value "$u") || { echo "guard: systemctl show $u failed" >&2; return 1; }
     [[ "$p" =~ ^[1-9][0-9]*$ ]] || { echo "guard: $u is not running (MainPID '$p')" >&2; return 1; }
     echo "pid $u $p"
-    frag=$($SYSTEMCTL show -p FragmentPath --value "$u") || return 1
+    frag=$($SYSTEMCTL show -p FragmentPath --value "$u") || { echo "guard: FragmentPath query of $u failed" >&2; return 1; }
     [ -n "$frag" ] || { echo "guard: $u has no unit fragment" >&2; return 1; }
-    for f in $frag $($SYSTEMCTL show -p DropInPaths --value "$u"); do
+    dps=$($SYSTEMCTL show -p DropInPaths --value "$u") || { echo "guard: DropInPaths query of $u failed" >&2; return 1; }
+    for f in $frag $dps; do
       [ -r "$f" ] || { echo "guard: cannot read $f" >&2; return 1; }
-      echo "$(sha "$f") $u $f"
+      h=$(hash_of "$f") || { echo "guard: cannot hash $f" >&2; return 1; }
+      echo "$h $u $f"
     done
   done
   for f in "$MAIN"/*.py "$MAIN"/SHA256SUMS; do
     [ -r "$f" ] || { echo "guard: cannot read $f" >&2; return 1; }
-    echo "$(sha "$f") $f"
+    h=$(hash_of "$f") || { echo "guard: cannot hash $f" >&2; return 1; }
+    echo "$h $f"
   done
+}
+m5_stopped() {           # 0 only with positive evidence that recorder_v4_m5 runs no process (QMS #194r1)
+  local load st pid
+  load=$($SYSTEMCTL show -p LoadState --value recorder_v4_m5) || return 1
+  st=$($SYSTEMCTL show -p ActiveState --value recorder_v4_m5) || return 1
+  pid=$($SYSTEMCTL show -p MainPID --value recorder_v4_m5) || return 1
+  [ "$pid" = 0 ] || return 1
+  case "$st" in inactive|failed) ;; *) return 1;; esac
+  case "$load" in loaded|not-found) return 0;; *) return 1;; esac      # not-found: the unit was never created
 }
 mkdir -p "$L" || { echo "STOP: cannot create $L" >&2; exit 1; }
 
 rollback() {             # 0 = m5 removed and the sync script restored; 1 = ROLLBACK INCOMPLETE (reported)
-  local ok=1
+  local ok=1 rc
   say "rollback: stopping and disabling recorder_v4_m5 (its data, seals and m5_windows.py stay)"
-  $SYSTEMCTL disable --now recorder_v4_m5 >> "$L/log.txt" 2>&1
-  if $SYSTEMCTL is-active --quiet recorder_v4_m5 \
-     || [[ "$($SYSTEMCTL show -p MainPID --value recorder_v4_m5 2>/dev/null)" =~ ^[1-9] ]]; then
-    say "ROLLBACK INCOMPLETE: recorder_v4_m5 is still running; its unit and code are kept"; return 1
+  if [ -e "$UNIT" ]; then
+    $SYSTEMCTL disable --now recorder_v4_m5 >> "$L/log.txt" 2>&1; rc=$?
+    [ $rc = 0 ] || say "rollback: disable --now recorder_v4_m5 failed (exit $rc)"
+  fi
+  if ! m5_stopped; then
+    say "ROLLBACK INCOMPLETE: recorder_v4_m5 is not positively stopped (running, or its state or MainPID could not" \
+        "be read); its unit and code are kept"
+    return 1
   fi
   rm -f "$UNIT" || ok=0
   $SYSTEMCTL daemon-reload >> "$L/log.txt" 2>&1 || ok=0
@@ -116,12 +138,14 @@ if not decls:
 for t0, p, d in decls:
     if time.time() < float(d["slots"]["closure_from"]):
         sys.exit(f"{os.path.basename(p)} closes from {d['slots']['closure_from']}")
-t0, p, d = max(decls)
+t0, p, d = max(decls, key=lambda x: x[0])
 ident = d["configuration"]["identity"]
 cp = os.path.join(soak, f"certificate_{t0}.json")
 if not os.path.exists(cp):
     sys.exit(f"no certificate record {os.path.basename(cp)} for the latest soak (identity {ident[:12]})")
 c = json.load(open(cp))
+if c.get("t0") != t0:                                                    # QMS #194r1: bound to this interval
+    sys.exit(f"certificate t0 {c.get('t0')!r} is not the declaration's {t0}")
 if c.get("identity") != ident:
     sys.exit(f"certificate identity {str(c.get('identity'))[:12]} is not the declaration's {ident[:12]}")
 if not str(c.get("verdict", "")).startswith("certified"):
