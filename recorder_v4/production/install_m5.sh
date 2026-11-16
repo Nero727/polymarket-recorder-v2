@@ -1,22 +1,30 @@
 #!/bin/bash
-# m5 (2026-11-16, operator request: add the Polymarket BTC Up/Down 5-minute markets): a second capture process for the
-# 5-minute markets beside the unchanged main recorder.  Installs:
+# m5 (2026-11-16, operator request: add the Polymarket BTC Up/Down 5-minute markets; revised after QMS #194 R2, R3):
+# a second capture process for the 5-minute markets beside the unchanged main recorder.  Installs:
 #   /home/ubuntu/rv4m5 (ubuntu, 755; files 644): recorder_v4_proposed.py (new: --spot/--no-spot and
 #     --legacy-log/--no-legacy-log, both default on) and raw_capture.py, ref_meta_outcome.py, book_poller.py, which must
 #     be byte-identical to the main recorder's copies in /home/ubuntu/rv4 (checked);
 #   /etc/systemd/system/recorder_v4_m5.service (root, 644): --span-min 5 --raw-namespace m5 --no-spot
 #     --no-binance-trades --no-legacy-log; no credentials file; MemoryMax 384M; CPUWeight 100 (main 1000);
 #   /srv/rv4prod/raw/m5 (rv4capture, 755) and /var/lib/rv4_seal/m5 (ubuntu, 775);
-#   /home/ubuntu/.config/gdrive/sync_rv4raw.sh (ubuntu, 755): NAMESPACES "dev second" -> "dev second m5", replaced
-#     while holding the sync's own lock, so no upload runs meanwhile;
+#   /home/ubuntu/.config/gdrive/sync_rv4raw.sh (owner kept, 755): NAMESPACES "dev second" -> "dev second m5",
+#     replaced while holding the sync's own lock, so no upload runs meanwhile;
 #   /home/ubuntu/rv4_quality/m5_windows.py (ubuntu, 644): the read-only window check, run on demand.
-# Nothing of the main or aux recorder changes: /home/ubuntu/rv4/*, both unit files and their drop-ins are hashed before
-# and after and must be identical, and both MainPIDs must be unchanged; otherwise everything is rolled back.
-# Refuses before the latest declared soak's closure time unless --after-closure is given (the operator's go after the
-# closure and R2 finalization).  --rollback: stop and disable the m5 unit, remove the unit file and /home/ubuntu/rv4m5,
-# restore the sync script; the m5 data, its seals and m5_windows.py stay (nothing recorded is ever deleted).
+# GATE (QMS #194 R2): refuses unless the latest declared soak is certified: $SOAK/certificate_<t0>.json exists for the
+# declaration with the highest t0, its identity equals that declaration's configuration.identity and its verdict
+# starts with "certified"; every declaration's closure time has passed; no declaration at all is a refusal.  The
+# certificate record is written only after the reviewer's certificate (closure, final upload and seals, R2
+# finalization, E4, the committed and uploaded S6 report).
+# GUARD (R3): the main and aux recorders' unit fragments and every effective drop-in (systemctl FragmentPath and
+# DropInPaths), the main recorder's code (/home/ubuntu/rv4/*.py, SHA256SUMS) and both running MainPIDs are recorded
+# before and after; an unreadable input or a process that is not running refuses the install.  A difference after
+# the install is an INCIDENT: m5 is rolled back, the incident is recorded, and the main or aux change is NOT undone
+# by this script (exit 2).
+# --rollback: stop and disable the m5 unit and verify it stopped before removing its unit and code; restore the sync
+# script; every step is checked, and a failure is reported as ROLLBACK INCOMPLETE.  The m5 data, its seals and
+# m5_windows.py stay (nothing recorded is ever deleted).
 # The workstation first copies the files below and this script into /home/ubuntu/rv4_m5_incoming/.
-# Run as root: bash /home/ubuntu/rv4_m5_incoming/install_m5.sh --after-closure | --rollback
+# Run as root: bash /home/ubuntu/rv4_m5_incoming/install_m5.sh --after-certificate | --rollback
 set -u -o pipefail
 umask 022
 I=${I:-/home/ubuntu/rv4_m5_incoming}
@@ -27,9 +35,6 @@ SYNC=${SYNC:-/home/ubuntu/.config/gdrive/sync_rv4raw.sh}; SYNC_LOCK=${SYNC_LOCK:
 Q=${Q:-/home/ubuntu/rv4_quality}; L=${L:-/home/ubuntu/rv4prod_records/install_m5}
 SOAK=${SOAK:-/home/ubuntu/rv4prod_records/soak}
 SYSTEMCTL=${SYSTEMCTL:-systemctl}; LOCK_WAIT=${LOCK_WAIT:-3600}
-GUARDED="$MAIN/*.py /etc/systemd/system/recorder_v4.service /etc/systemd/system/recorder_v4_aux.service \
- /etc/systemd/system.control/recorder_v4.service.d/*.conf /etc/systemd/system.control/recorder_v4_aux.service.d/*.conf"
-GUARDED=${GUARDED_OVERRIDE:-$GUARDED}
 MODS="raw_capture.py ref_meta_outcome.py book_poller.py"
 pin() { case $1 in
   recorder_v4_proposed.py) echo 879573c5b59706070de0cf911ed2e77d8039528d24239d9e3624e70d3205b3f5;;
@@ -39,45 +44,91 @@ pin() { case $1 in
   recorder_v4_m5.service) echo 0d4fd3b47303acf08f5e31b2f868c92981aff00c776c84adff21d8ee0cac7d36;;
   sync_rv4raw.sh) echo 1b01e9f42c66cc7591cc48b2d341498519a56cc42525e5ea52fa3dfd8c6bf428;;
   sync_rv4raw.sh.old) echo 1e90f4ebfbb55a3e9c1bfaa9feb04771e89b62947ee16f5cfe3c782d0c393266;;
-  m5_windows.py) echo 36d229bb774a2f98571d9d2061184ba38c8250e2a68a5dbc7ce60dc894cffd9f;;
+  m5_windows.py) echo dd52e53ad0f6dd2b9e8daff35ed3848188c115dc3ab4f6e8949f6f948943bc5e;;
   esac; }
 [ "$(id -u)" = 0 ] || [ -n "${HARNESS:-}" ] || { echo "STOP: run as root" >&2; exit 1; }
 sha() { sha256sum "$1" | cut -c1-64; }
 say() { echo "[$(date -u +'%F %T UTC')] $*" | tee -a "$L/log.txt"; }
 die() { say "FAILED: $*"; exit 1; }
-guard_state() {          # hashes of everything the install must not change, and the two recorders' MainPIDs
-  for f in $GUARDED; do [ -e "$f" ] && echo "$(sha "$f") $f"; done
-  echo "main_pid $($SYSTEMCTL show -p MainPID --value recorder_v4)"
-  echo "aux_pid $($SYSTEMCTL show -p MainPID --value recorder_v4_aux)"
+guard_state() {          # stdout: the guarded state; non-zero (with a reason on stderr) when it cannot be read
+  local u p f frag
+  for u in recorder_v4 recorder_v4_aux; do
+    p=$($SYSTEMCTL show -p MainPID --value "$u") || { echo "guard: systemctl show $u failed" >&2; return 1; }
+    [[ "$p" =~ ^[1-9][0-9]*$ ]] || { echo "guard: $u is not running (MainPID '$p')" >&2; return 1; }
+    echo "pid $u $p"
+    frag=$($SYSTEMCTL show -p FragmentPath --value "$u") || return 1
+    [ -n "$frag" ] || { echo "guard: $u has no unit fragment" >&2; return 1; }
+    for f in $frag $($SYSTEMCTL show -p DropInPaths --value "$u"); do
+      [ -r "$f" ] || { echo "guard: cannot read $f" >&2; return 1; }
+      echo "$(sha "$f") $u $f"
+    done
+  done
+  for f in "$MAIN"/*.py "$MAIN"/SHA256SUMS; do
+    [ -r "$f" ] || { echo "guard: cannot read $f" >&2; return 1; }
+    echo "$(sha "$f") $f"
+  done
 }
 mkdir -p "$L" || { echo "STOP: cannot create $L" >&2; exit 1; }
 
-rollback() {
+rollback() {             # 0 = m5 removed and the sync script restored; 1 = ROLLBACK INCOMPLETE (reported)
+  local ok=1
   say "rollback: stopping and disabling recorder_v4_m5 (its data, seals and m5_windows.py stay)"
   $SYSTEMCTL disable --now recorder_v4_m5 >> "$L/log.txt" 2>&1
-  rm -f "$UNIT"; $SYSTEMCTL daemon-reload
-  rm -rf "$M5"
-  if [ -f "$L/sync_rv4raw.sh.before" ]; then
-    exec 7>>"$SYNC_LOCK" && flock -w "$LOCK_WAIT" 7 || die "the sync lock was not obtained; sync script NOT restored"
-    install -o "$(stat -c %U "$SYNC")" -g "$(stat -c %G "$SYNC")" -m 755 "$L/sync_rv4raw.sh.before" "$SYNC"
-    [ "$(sha "$SYNC")" = "$(pin sync_rv4raw.sh.old)" ] || die "the restored sync script does not match its old pin"
-    flock -u 7
+  if $SYSTEMCTL is-active --quiet recorder_v4_m5 \
+     || [[ "$($SYSTEMCTL show -p MainPID --value recorder_v4_m5 2>/dev/null)" =~ ^[1-9] ]]; then
+    say "ROLLBACK INCOMPLETE: recorder_v4_m5 is still running; its unit and code are kept"; return 1
   fi
-  [ ! -e "$UNIT" ] && [ ! -e "$M5" ] || die "rollback incomplete"
-  say "rollback done"
+  rm -f "$UNIT" || ok=0
+  $SYSTEMCTL daemon-reload >> "$L/log.txt" 2>&1 || ok=0
+  rm -rf "$M5" || ok=0
+  [ ! -e "$UNIT" ] && [ ! -e "$M5" ] || ok=0
+  if [ -f "$L/sync_rv4raw.sh.before" ] && [ "$(sha "$SYNC")" != "$(pin sync_rv4raw.sh.old)" ]; then
+    if exec 7>>"$SYNC_LOCK" && flock -w "$LOCK_WAIT" 7; then
+      install -o "$(stat -c %U "$SYNC")" -g "$(stat -c %G "$SYNC")" -m 755 "$L/sync_rv4raw.sh.before" "$SYNC" || ok=0
+      flock -u 7
+    else
+      say "rollback: the sync lock was not obtained; the sync script is not restored"; ok=0
+    fi
+  fi
+  [ "$(sha "$SYNC")" = "$(pin sync_rv4raw.sh.old)" ] || ok=0
+  if [ $ok = 1 ]; then
+    say "rollback done: m5 unit and code removed, sync script at its old pin (a rollback never touches main or aux)"
+    return 0
+  fi
+  say "ROLLBACK INCOMPLETE: unit present=$([ -e "$UNIT" ] && echo yes || echo no), code present=$([ -e "$M5" ] \
+&& echo yes || echo no), sync sha $(sha "$SYNC")"
+  return 1
 }
 
 if [ "${1:-}" = "--rollback" ]; then rollback; exit $?; fi
-[ "${1:-}" = "--after-closure" ] || { echo "usage: install_m5.sh --after-closure | --rollback" >&2; exit 1; }
+[ "${1:-}" = "--after-certificate" ] || { echo "usage: install_m5.sh --after-certificate | --rollback" >&2; exit 1; }
 
-# ---- preconditions (nothing changed yet)
-now=$(date +%s)
-for d in "$SOAK"/soak_declaration_*.json; do
-  [ -e "$d" ] || continue
-  cf=$(python3 -I -c 'import json,sys; print(int(json.load(open(sys.argv[1]))["slots"]["closure_from"]))' "$d") \
-    || die "cannot read the closure time of $d"
-  [ "$now" -ge "$cf" ] || die "declared soak $(basename "$d") closes from $cf; now $now (nothing changed)"
-done
+# ---- the gate (nothing changed yet)
+python3 -I - "$SOAK" <<'PY' > "$L/gate.txt" 2>&1 || { cat "$L/gate.txt"; die "gate: $(tail -1 "$L/gate.txt") (nothing changed)"; }
+import glob, json, os, sys, time
+soak = sys.argv[1]
+decls = []
+for p in glob.glob(os.path.join(soak, "soak_declaration_*.json")):
+    d = json.load(open(p))
+    decls.append((int(d["t0"]), p, d))
+if not decls:
+    sys.exit("no soak declaration found")
+for t0, p, d in decls:
+    if time.time() < float(d["slots"]["closure_from"]):
+        sys.exit(f"{os.path.basename(p)} closes from {d['slots']['closure_from']}")
+t0, p, d = max(decls)
+ident = d["configuration"]["identity"]
+cp = os.path.join(soak, f"certificate_{t0}.json")
+if not os.path.exists(cp):
+    sys.exit(f"no certificate record {os.path.basename(cp)} for the latest soak (identity {ident[:12]})")
+c = json.load(open(cp))
+if c.get("identity") != ident:
+    sys.exit(f"certificate identity {str(c.get('identity'))[:12]} is not the declaration's {ident[:12]}")
+if not str(c.get("verdict", "")).startswith("certified"):
+    sys.exit(f"certificate verdict {c.get('verdict')!r} does not start with 'certified'")
+print(f"gate ok: soak T0 {t0}, identity {ident[:12]}, {c.get('verdict')} ({c.get('certificate')})")
+PY
+say "$(tail -1 "$L/gate.txt")"
 for f in recorder_v4_proposed.py $MODS recorder_v4_m5.service sync_rv4raw.sh m5_windows.py; do
   [ "$(sha "$I/$f")" = "$(pin "$f")" ] || die "incoming $f does not match its pin (nothing changed)"
 done
@@ -86,8 +137,7 @@ for f in $MODS; do
 done
 [ "$(sha "$SYNC")" = "$(pin sync_rv4raw.sh.old)" ] || die "the installed sync script is not the expected old version"
 [ ! -e "$UNIT" ] || die "$UNIT exists already (use --rollback first)"
-$SYSTEMCTL is-active --quiet recorder_v4 || die "the main recorder is not active (nothing changed)"
-guard_state > "$L/guard_before.txt" || die "guard state"
+guard_state > "$L/guard_before.txt" 2> "$L/guard_before.err" || die "$(cat "$L/guard_before.err") (nothing changed)"
 cp -p "$SYNC" "$L/sync_rv4raw.sh.before" || die "backing up the sync script"
 say "preconditions ok; installing"
 trap 'set +e; trap - ERR; say "error: rolling back"; rollback; exit 1' ERR
@@ -110,13 +160,20 @@ install -o "$(stat -c %U "$SYNC")" -g "$(stat -c %G "$SYNC")" -m 755 "$I/sync_rv
 [ "$(sha "$SYNC")" = "$(pin sync_rv4raw.sh)" ]
 flock -u 7
 
-# ---- start, then prove the main and aux recorders untouched
+# ---- start
 $SYSTEMCTL daemon-reload
 $SYSTEMCTL enable --now recorder_v4_m5
 sleep "${START_WAIT:-20}"
 $SYSTEMCTL is-active --quiet recorder_v4_m5
-guard_state > "$L/guard_after.txt"
-cmp -s "$L/guard_before.txt" "$L/guard_after.txt"
 set +e; trap - ERR
+
+# ---- prove the main and aux recorders untouched; a difference is an incident, not something this script can undo
+if ! guard_state > "$L/guard_after.txt" 2> "$L/guard_after.err" || ! cmp -s "$L/guard_before.txt" "$L/guard_after.txt"; then
+  say "INCIDENT: the main or aux recorder's state differs from before the install (or could not be read):"
+  diff "$L/guard_before.txt" "$L/guard_after.txt" | tee -a "$L/log.txt"; cat "$L/guard_after.err" | tee -a "$L/log.txt"
+  say "INCIDENT: removing m5 now; the main/aux difference is NOT undone by this script and must be investigated"
+  rollback
+  exit 2
+fi
 $SYSTEMCTL show recorder_v4_m5 -p MainPID -p ActiveEnterTimestamp -p MemoryCurrent > "$L/m5_unit.txt"
 say "installed: recorder_v4_m5 active; main and aux unchanged ($(wc -l < "$L/guard_after.txt") guarded items)"

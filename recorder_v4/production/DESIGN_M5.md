@@ -45,9 +45,13 @@ A second capture process, `recorder_v4_m5`, running the v4 recorder with `--span
   (main 1000), `MemoryMax=384M`.
 - **Upload:** sync_rv4raw.sh's NAMESPACES `dev second` -> `dev second m5`; the existing per-namespace loop uploads,
   md5-checks, seals (/var/lib/rv4_seal/m5) and deletes verified box copies older than 24 h.
-- **Usability check:** `m5_windows.py` (read-only, on demand) applies the operator's rule: a window is usable when both
-  tokens' book is known by W+5 s, coverage reaches W+295 s, and every hole is bounded by records (a close, then a new
-  epoch); an epoch without a close record (its session ended) is an unmarked gap.
+- **Usability check:** `m5_windows.py` (read-only, on demand) applies the operator's rule (revised after QMS #194 R1):
+  the book of both SUBSCRIBED tokens (the epoch's `sent` record; an epoch without its `open` record or a two-id
+  subscription is rejected) is valid at W+5 and at W+295, and every hole of that validity intersecting [W+5, W+295] is
+  marked.  Marked ends: a `close` record; a recorded pm loss interval (raw_replay's rule: all books of the session
+  invalid from first_t, valid again only at a snapshot after last_o / last_t); an undecodable or unparseable message
+  (its epoch's books invalid until the next snapshot).  Unmarked: an epoch's end without a close record.  An unclosed
+  epoch whose last record is after W+295 leaves no hole in the required interval.
 - **Not in scope:** the 15-minute quality machinery (segments, coverage, labels, chain checks, soak checks,
   service_check, restore test) is not extended to m5; a backup connection for m5; any other market.
 
@@ -90,12 +94,35 @@ times as fast (288/day): its registry reaches the main recorder's present size i
 
 ## 5. Install
 
-`install_m5.sh --after-closure`: refuses before every declared soak's closure time; checks every incoming file and the
-main recorder's modules against pins; replaces the sync script under the sync's own lock; hashes the main and aux
-recorders' files, units, drop-ins and MainPIDs before and after (any difference rolls everything back).
-`--rollback` removes the unit and code and restores the sync script; recorded m5 data and seals stay.
-Harness: test_install_m5.sh (11 checks, scratch tree, stub systemctl), to run on the box at staging.
+`install_m5.sh --after-certificate` (revised after QMS #194 R2, R3):
+- gate: refuses unless the latest declared soak is certified (`soak/certificate_<t0>.json` with that declaration's
+  configuration.identity and a verdict starting "certified", written only after the reviewer's certificate), every
+  declaration's closure time has passed, and at least one declaration exists;
+- checks every incoming file and the main recorder's modules against pins; replaces the sync script under the sync's
+  own lock;
+- guard: the main and aux units' fragments and every effective drop-in (systemctl FragmentPath, DropInPaths), the main
+  recorder's code and both running MainPIDs, before and after; an unreadable input or a recorder not running refuses;
+  a difference after the install is an INCIDENT (m5 rolled back, exit 2; the main/aux change is not undone by it);
+- `--rollback` stops m5 and verifies it stopped before removing its unit and code, restores the sync script, checks
+  every step and reports ROLLBACK INCOMPLETE otherwise; recorded m5 data and seals stay.
+Harness: test_install_m5.sh (18 checks, scratch tree, stub systemctl), run on the box as root after the gate.
 
-Proposed time: after the soak closure (2026-11-22 16:04Z) and the 2026-11-23 00:35Z upload; before it, a 1-2 h staging
-run of the m5 process on the box into a scratch namespace to measure CPU, memory and rates under the box's load.  The
-first complete hour is the first full hour after the service starts (the window running at the start is joined late).
+Order (QMS #194 R2, R4): the soak's own obligations first and unchanged (the E4 Drive-only restore of one soak day per
+namespace stays inside the soak interval; closure; final upload and seals; R2 finalization; the S6 report committed and
+uploaded; the certificate).  Then the harness and a 1-2 h staging run of the m5 process on the box under the real unit
+sandbox and the rv4capture identity into a scratch namespace (NamespaceLock's open/fsync of /srv/rv4prod/raw, session
+creation, durable writes, stop/restart, rollback; measured CPU, memory, disk and upload headroom and the effect on the
+main and aux recorders, also for t3.small), reported before the install.  The first complete hour is the first full
+hour after the service starts (the window running at the start is joined late).
+
+## 6. Review record
+
+- QMS #194 (2026-11-16, fresh session, gpt-6-astra, static review of b317ee5): REVISE.  R1 m5_windows.py passed
+  edge-crossing unmarked gaps (an unmarked hole from W+2 to W+10, or from W+290 to W+299, was outside its "inner"
+  test), inferred the tokens from the books that arrived, and only listed loss evidence; R2 closure time and a
+  scheduled upload are not completion evidence: defer staging and the install until the soak is certified, fail
+  closed without a declaration; R3 the guard missed ordinary unit drop-ins, and the rollback neither verified that m5
+  stopped nor checked its steps; R4 stage on the box under the real sandbox after the gate.  Non-blocking: section 4
+  is an operator disclosure, causation not isolated; 1.44 / 1.51 are stream ratios, not host-load ratios.
+  Revision 1: R1 (m5_windows.py, 13 tests incl. the three counterexamples), R2 (the certificate gate; this order),
+  R3 (guard and rollback; harness 18 checks), R4 (this order; staging not yet possible).
