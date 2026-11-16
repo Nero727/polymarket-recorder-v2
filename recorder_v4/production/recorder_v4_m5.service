@@ -1,0 +1,33 @@
+[Unit]
+Description=recorder_v4_m5 - raw Polymarket BTC Up/Down 5-minute market channel, metadata and outcomes into raw namespace "m5" (no spot, no reference, no legacy log; the main recorder records those)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rv4capture
+Group=rv4capture
+# No EnvironmentFile: this process never sees the POLY_API_* credentials (the reference feed stays in the main recorder).
+Environment=PYTHONDONTWRITEBYTECODE=1
+WorkingDirectory=/home/ubuntu/rv4m5
+ExecCondition=/usr/bin/python3 -I -c "import shutil, sys; sys.exit(0 if shutil.disk_usage('/').free >= 2500000000 else 1)"
+ExecStart=/home/ubuntu/rv4/.venv/bin/python -B /home/ubuntu/rv4m5/recorder_v4_proposed.py --out-dir /var/lib/polybot_recorder/raw_v4_m5 --raw-dir /srv/rv4prod/raw --raw-namespace m5 --span-min 5 --no-spot --no-binance-trades --no-legacy-log --pm-throttle-ms 100 --depth-n 999 --book-keepalive-s 1 --staleness-s 30
+Restart=always
+RestartSec=5
+TimeoutStopSec=180
+UMask=0022
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectProc=invisible
+TemporaryFileSystem=/home:ro
+BindReadOnlyPaths=/home/ubuntu/rv4 /home/ubuntu/rv4m5
+ProtectSystem=strict
+ReadWritePaths=/srv/rv4prod/raw/m5
+MemoryMax=384M
+MemorySwapMax=0
+# The main recorder has CPUWeight=1000: under contention it gets ten times this process's share.
+CPUWeight=100
+
+[Install]
+WantedBy=multi-user.target

@@ -181,6 +181,27 @@ class EventLog:
                     self._fh = None
 
 
+class NullEventLog:
+    """m5 (--no-legacy-log): the EventLog interface, writing nothing; the raw capture is the record."""
+
+    def log(self, payload: dict[str, Any]) -> None:
+        return None
+
+    def current_path(self) -> Optional[pathlib.Path]:
+        return None
+
+    def close(self) -> None:
+        return None
+
+
+def _spot_heartbeat(feed: Any) -> Optional[dict[str, Any]]:
+    """The legacy heartbeat's per-spot-feed entry; None when the feed is off (--no-spot)."""
+    if feed is None:
+        return None
+    return {"connected": feed.connected, "age_s": feed.last_age_s(), "events": feed.events,
+            "reconnects": feed.reconnects}
+
+
 # ---------------------------------------------------------------------------
 # order book maintenance (vendored from stage0d_book_capture.BookState)
 # ---------------------------------------------------------------------------
@@ -1607,7 +1628,10 @@ class Recorder:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         self.session_id = str(int(time.time()))
-        self.evlog = EventLog(args.out_dir, self.session_id, gzip_rotate=args.gzip_rotate)
+        if not args.legacy_log and not args.raw_dir:                     # m5: something must be recorded
+            raise RuntimeError("--no-legacy-log needs --raw-dir")
+        self.evlog = (EventLog(args.out_dir, self.session_id, gzip_rotate=args.gzip_rotate) if args.legacy_log
+                      else NullEventLog())
         self.log = self.evlog.log
         # ---- v4 raw capture (disabled when --raw-dir is empty: then this is the v3 recorder)
         self.build = _build_id()
@@ -1636,8 +1660,8 @@ class Recorder:
                 self.ref = PolyBoltRefFeed(log=self._raw_lifecycle_log, raw=self.raw, creds=creds,
                                            expected_source=args.ref_expected_source, provider=args.ref_provider,
                                            stale_s=args.ref_stale_s)
-        self.bin = BinanceFeed(log=self.log, throttle_ms=args.spot_throttle_ms, raw=self.raw)
-        self.cb = CoinbaseFeed(log=self.log, throttle_ms=args.spot_throttle_ms, raw=self.raw)
+        self.bin = BinanceFeed(log=self.log, throttle_ms=args.spot_throttle_ms, raw=self.raw) if args.spot else None
+        self.cb = CoinbaseFeed(log=self.log, throttle_ms=args.spot_throttle_ms, raw=self.raw) if args.spot else None
         self.mgr = RollingManager(
             log=self.log, depth_n=args.depth_n, span_min=args.span_min, series=args.series,
             staleness_s=args.staleness_s, prefetch_lead_s=args.prefetch_lead_s,
@@ -1664,7 +1688,7 @@ class Recorder:
             self.raw.put("ctrl", "lifecycle", 0, "status", row)
 
     def latest_spot(self) -> Optional[float]:
-        pxs = [p for p in (self.bin.last_px, self.cb.last_px) if p is not None]
+        pxs = [f.last_px for f in (self.bin, self.cb) if f is not None and f.last_px is not None]
         return sum(pxs) / len(pxs) if pxs else None
 
     def request_stop(self, *_a) -> None:
@@ -1680,8 +1704,9 @@ class Recorder:
                   "ntp": _ntp_status(), "out_dir": str(pathlib.Path(a.out_dir).resolve()),
                   "args": {k: v for k, v in vars(a).items()}})
 
-        self.bin.start(timeout=10.0)
-        self.cb.start(timeout=10.0)
+        for f in (self.bin, self.cb):                                     # m5: None under --no-spot
+            if f is not None:
+                f.start(timeout=10.0)
         if self.raw is not None:                                          # v4
             self._raw_session_manifest(anchor_wall, anchor_mono_ns)
             if self.registry.recovery_failure is not None:                # v4 rev6: kept aside, reported
@@ -1697,6 +1722,11 @@ class Recorder:
             else:
                 self.raw.put("ctrl", "recorder", 0, "status",
                              {"event": "reference_feed_disabled", "reason": "POLY_API_* credentials not in environment"})
+            if not a.spot:                                                # m5: stated, never silent
+                self.raw.put("ctrl", "recorder", 0, "status", {"event": "spot_feeds_disabled", "reason": "--no-spot"})
+            if not a.legacy_log:
+                self.raw.put("ctrl", "recorder", 0, "status", {"event": "legacy_log_disabled",
+                                                               "reason": "--no-legacy-log"})
         last_raw_status = 0.0
         last_clock = 0.0
 
@@ -1734,9 +1764,7 @@ class Recorder:
                 if a.drop_test_s > 0 and not drop_done and (now - anchor_wall) >= a.drop_test_s:
                     drop_done = True
                     self.log({"t": now, "ev": "drop_test_fire", "at_s": round(now - anchor_wall, 1)})
-                    self.bin.force_reconnect("drop_test")
-                    self.cb.force_reconnect("drop_test")
-                    for extra in [self.trades, self.ref] + list(self.mgr.backups.values()):   # v4: every enabled feed
+                    for extra in [self.bin, self.cb, self.trades, self.ref] + list(self.mgr.backups.values()):
                         if extra is not None:
                             extra.force_reconnect("drop_test")
                     for feed in self.mgr.feeds.values():
@@ -1745,10 +1773,7 @@ class Recorder:
                 if (now - last_hb) >= a.heartbeat_s:
                     last_hb = now
                     self.log({"t": now, "ev": "heartbeat",
-                              "bin": {"connected": self.bin.connected, "age_s": self.bin.last_age_s(),
-                                      "events": self.bin.events, "reconnects": self.bin.reconnects},
-                              "cb": {"connected": self.cb.connected, "age_s": self.cb.last_age_s(),
-                                     "events": self.cb.events, "reconnects": self.cb.reconnects},
+                              "bin": _spot_heartbeat(self.bin), "cb": _spot_heartbeat(self.cb),
                               "spot": self.latest_spot(),
                               "m15_feeds": self.mgr.snapshot(),
                               "m5_feeds": (self.mgr5.snapshot() if self.mgr5 else []),
@@ -1768,7 +1793,7 @@ class Recorder:
                         if lingering:
                             self.raw.put("ctrl", "recorder", 0, "status",
                                          {"event": "reaped_feed_thread_alive", "feeds": lingering})
-                        feeds = [self.bin, self.cb] + [f for f in (self.trades, self.ref) if f is not None] \
+                        feeds = [f for f in (self.bin, self.cb, self.trades, self.ref) if f is not None] \
                             + list(self.mgr.feeds.values()) + list(self.mgr.backups.values())
                         self.raw.put("ctrl", "recorder", 0, "status", {
                             "event": "heartbeat", "sink": self.raw.status(),
@@ -1808,8 +1833,9 @@ class Recorder:
             except Exception as e:  # noqa: BLE001
                 stop_errors["mgr"] = type(e).__name__ + ": " + str(e)[:200]
             try:                                                          # v4 rev6b (QMS #104 P1)
-                self.bin.stop()
-                self.cb.stop()
+                for f in (self.bin, self.cb):
+                    if f is not None:
+                        f.stop()
             except Exception as e:  # noqa: BLE001
                 stop_errors["spot"] = type(e).__name__ + ": " + str(e)[:200]
             if self.raw is not None:                                      # v4: quiesce producers, then the sink
@@ -1847,7 +1873,7 @@ class Recorder:
                 step("book_poller", lambda: self.poller.stop(timeout=remaining(30.0)))
             step("registry_census", lambda: self._registry_census(anchor_wall))
             step("registry", self.registry.close_session)
-            producers = [self.bin, self.cb] + [f for f in (self.trades, self.ref) if f is not None] + pm_feeds
+            producers = [f for f in (self.bin, self.cb, self.trades, self.ref) if f is not None] + pm_feeds
 
             def verify_producers() -> bool:                                # R1: every producer thread ended
                 for f in producers:
@@ -2052,6 +2078,12 @@ def build_argparser() -> argparse.ArgumentParser:
                     help="forced reconnects 'offset_s:target,...' with target all|pm|pmb|spot|ref (evidence).")
     ap.add_argument("--meta-clob-market-info", action=argparse.BooleanOptionalAction, default=True,
                     help="also fetch /clob-markets/{condition_id} (itode, fees, tick, minimum size) as metadata.")
+    # ---- m5 instance (2026-11-16): a market-only second process; both default on, so the main recorder is unchanged
+    ap.add_argument("--spot", action=argparse.BooleanOptionalAction, default=True,
+                    help="Binance and Coinbase spot feeds (--no-spot: a market-only instance; the main recorder "
+                         "records spot).")
+    ap.add_argument("--legacy-log", action=argparse.BooleanOptionalAction, default=True,
+                    help="the legacy event log in --out-dir (--no-legacy-log: raw capture only; needs --raw-dir).")
     return ap
 
 

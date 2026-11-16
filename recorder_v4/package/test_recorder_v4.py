@@ -2668,3 +2668,97 @@ def test_loss_intervals_identical_for_pm_and_pmb_with_declared_losses():
         st = _streams_from(ords, losses)
         for stream in ("pm", "pmb"):
             assert rr.loss_intervals(None, stream, st) == _old_loss_intervals(None, stream, st), (losses, stream)
+
+
+# ---- m5 instance (2026-11-16): a market-only second process for the BTC Up/Down 5-minute markets
+def _m5_args(tmp_path, *extra):
+    return V4.build_argparser().parse_args(["--out-dir", str(tmp_path / "legacy"), "--raw-dir", str(tmp_path / "raw"),
+                                            "--raw-namespace", "m5", "--span-min", "5", "--no-spot",
+                                            "--no-binance-trades", "--no-legacy-log", "--duration-s", "0.3", *extra])
+
+
+def test_the_defaults_keep_the_main_recorder_unchanged(tmp_path):
+    args = V4.build_argparser().parse_args(["--out-dir", str(tmp_path / "legacy"), "--raw-dir", str(tmp_path / "raw")])
+    assert args.spot is True and args.legacy_log is True and args.span_min == 15
+    rec = V4.Recorder(args)
+    assert isinstance(rec.bin, V4.BinanceFeed) and isinstance(rec.cb, V4.CoinbaseFeed)
+    assert isinstance(rec.evlog, V4.EventLog) and rec.evlog.current_path().parent == tmp_path / "legacy"
+    rec.raw.close()
+    rec.evlog.close()
+
+
+def test_m5_instance_runs_without_spot_trades_reference_or_legacy_log(tmp_path):
+    with patch.dict(os.environ, {}, clear=True):                      # the m5 unit has no credentials file
+        rec = V4.Recorder(_m5_args(tmp_path))
+    assert rec.bin is None and rec.cb is None and rec.trades is None and rec.ref is None
+    assert rec.latest_spot() is None and rec.mgr.span_min == 5
+    with patch.object(V4.WsFeed, "start", return_value=True), \
+            patch.object(V4.RollingManager, "tick", return_value=None), \
+            patch.object(V4, "_ntp_status", return_value={}), patch.dict(os.environ, {}, clear=True):
+        code = rec.run()
+    smf = json.loads((rec.raw.dir / "session_manifest.json").read_text())
+    assert code == 0 and smf["clean"] is True
+    assert rec.raw.dir.parent.name == "m5" and rec.raw.dir.name.startswith("session_")
+    assert smf["args"]["span_min"] == 5 and smf["args"]["spot"] is False and smf["args"]["legacy_log"] is False
+    assert not (tmp_path / "legacy").exists()                         # nothing written outside the raw tree
+    events = {json.loads(e["p"]).get("event") for e in stream(rec.raw, "ctrl")}
+    assert {"spot_feeds_disabled", "legacy_log_disabled", "reference_feed_disabled"} <= events
+    assert not any(e["st"] == "spot" for e in rr.iter_envelopes(rec.raw.dir, "spot"))
+
+
+def test_no_legacy_log_without_raw_capture_is_refused(tmp_path):
+    args = V4.build_argparser().parse_args(["--out-dir", str(tmp_path / "legacy"), "--no-legacy-log"])
+    with pytest.raises(RuntimeError, match="needs --raw-dir"):
+        V4.Recorder(args)
+    assert V4.main(["--out-dir", str(tmp_path / "legacy"), "--no-legacy-log"]) == 2
+    assert not (tmp_path / "legacy").exists()
+
+
+def test_drop_test_skips_spot_feeds_that_are_off():
+    tree = ast.parse((HERE / "recorder_v4_proposed.py").read_text(encoding="utf-8"))
+    node = next(n for n in ast.walk(tree) if isinstance(n, ast.If)
+                and any(isinstance(t, ast.Name) and t.id == "drop_done" for t in ast.walk(n.test)))
+    called = []
+    f = lambda name: SimpleNamespace(force_reconnect=lambda reason: called.append(name))  # noqa: E731
+    me = SimpleNamespace(log=lambda r: None, bin=None, cb=None, trades=None, ref=None,
+                         mgr=SimpleNamespace(feeds={"cid": f("PM")}, backups={}))
+    ns = {"self": me, "a": SimpleNamespace(drop_test_s=1), "drop_done": False, "now": 2, "anchor_wall": 0}
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[node], type_ignores=[])), "drop", "exec"), ns)
+    assert called == ["PM"]
+
+
+def test_m5_discovery_uses_the_5m_slug_on_5_minute_boundaries_and_names_the_feed():
+    seen = []
+    now = 1794783123.0                                                # inside the 22:50 UTC window of 2026-11-15
+    w = 1794783000
+
+    class Resp:
+        def __init__(self, body):
+            self.body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return self.body
+
+    def fake_urlopen(req, timeout=None):
+        url = req.full_url
+        seen.append(url)
+        slug = url.split("slug=")[1]
+        ts = int(slug.rsplit("-", 1)[1])
+        ev = [{"markets": [{"question": "Bitcoin Up or Down - November 15, 5:50PM-5:55PM ET", "closed": False,
+                            "acceptingOrders": True, "conditionId": f"0x{ts:x}", "clobTokenIds": json.dumps(["1", "2"]),
+                            "endDate": None}]}]
+        return Resp(json.dumps(ev).encode())
+
+    with patch("urllib.request.urlopen", fake_urlopen), patch.object(V4.time, "time", return_value=now):
+        m = V4.discover_active_market("btc", None, 5)
+    slugs = [u.split("slug=")[1] for u in seen]
+    assert slugs == [f"btc-updown-5m-{w + 300 * k}" for k in range(6)]
+    assert m["slug"] == f"btc-updown-5m-{w}" and m["window_ts"] == w and m["end_ts"] == w + 300 and m["span_min"] == 5
+    feed = V4.MarketBookFeed(mkt={**m, "up_token": "1", "dn_token": "2"}, log=lambda r: None, depth_n=999)
+    assert feed.name == f"PM:btc-updown-5m-{w}" and not feed.name.startswith("PM:btc-updown-15m-")
