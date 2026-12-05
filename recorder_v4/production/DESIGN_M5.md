@@ -136,3 +136,32 @@ hour after the service starts (the window running at the start is joined late).
   DropInPaths query and every hash; (3) the certificate's t0 must equal the declaration's.  Harness 22 checks
   (+ stale certificate, DropInPaths failure, failing m5 queries while running, rollback with nothing installed).
   Conditions kept: the harness and the staging run only after the certificate, reported before the install.
+
+## 7. Operator go without a certificate (2026-12-04)
+
+The operator gave the go ("You have the go", 2026-12-04) to install m5 now.  The situation differs from section 5:
+the soak of 2026-11-15 failed on the missed S4, so no certificate will exist, and the main and aux recorders have
+been stopped on the operator's order since 2026-11-27 17:36Z (they stay stopped until the operator says otherwise).
+Changes, everything else as approved at QMS #194 revision 1:
+
+- **`install_m5.sh --operator-go`**: skips the certificate gate (logged as "gate skipped on the operator's go").  The
+  guard accepts a main or aux unit that is known stopped (MainPID 0 and ActiveState inactive or failed; any other
+  state with MainPID 0 refuses) and records it; the before/after comparison is unchanged, so a main or aux start or
+  stop during the install is an INCIDENT (m5 rolled back, exit 2).  `--after-certificate` behaves as before.
+- **m5 records spot and Binance trades itself**: the unit drops `--no-spot --no-binance-trades` and adds
+  `--spot-throttle-ms 50` (the main recorder's value), so the m5 data stands alone while main and aux are stopped.
+  Both feeds are public; m5 still has no credentials file and no reference feed (the Chainlink settlement reference
+  is not recorded while main is stopped; outcomes are, by the outcome ledger).  If main runs again, spot is recorded
+  twice (harmless; can be switched off with a unit change).  Spot lifecycle rows go to the legacy log, which m5 does
+  not write; the spot data itself and its connection records are in the raw streams.
+- **Disk guard for m5**: rv4prod-watch guards only main and aux.  `m5_diskguard.py`, run every minute as root by
+  `/etc/cron.d/rv4-m5-diskguard`, stops m5 (`systemctl stop --no-block`) below 6 GB free unless it is known stopped,
+  logs to syslog, never deletes.  Installed before m5 starts (both modes); `--rollback` removes it only after m5 is
+  positively stopped.
+- **Harness**: 29 checks (+ E4 guard files; O1-O6 operator go: stopped main/aux accepted and recorded, rollback,
+  main starting during the install = INCIDENT, MainPID 0 but not known stopped = refused, certificate mode unchanged,
+  guard already present = refused).
+- **Staging**: with main and aux stopped there is nothing for m5 to disturb, so the 1-2 h staging run is the first
+  1-2 h of the real install, measured (CPU, memory, disk growth, upload) and reported; any problem -> `--rollback`.
+- **Load with spot and trades**: main's spot streams wrote 0.16 MB/s uncompressed (2026-10-15); with Binance trades
+  m5 is estimated at ~5-7 GB/day compressed (to be measured), kept on the box ~1-2 days by the nightly sync.

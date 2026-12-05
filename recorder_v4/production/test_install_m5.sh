@@ -14,8 +14,8 @@ NEW=1b01e9f42c66cc7591cc48b2d341498519a56cc42525e5ea52fa3dfd8c6bf428
 ID=e484d5b9a19e0000000000000000000000000000000000000000000000000000
 
 setup() {   # setup CLOSURE_OFFSET_S CERT(yes|no|wrongid|notcert) -> a fresh scratch tree
-  rm -rf "$T/w"; mkdir -p "$T/w"/{incoming,main,records,soak,q,units,gdrive,state}
-  cp "$SRC"/{recorder_v4_proposed.py,raw_capture.py,ref_meta_outcome.py,book_poller.py,recorder_v4_m5.service,sync_rv4raw.sh,m5_windows.py} "$T/w/incoming/"
+  rm -rf "$T/w"; mkdir -p "$T/w"/{incoming,main,records,soak,q,units,gdrive,state,guard,crond}
+  cp "$SRC"/{recorder_v4_proposed.py,raw_capture.py,ref_meta_outcome.py,book_poller.py,recorder_v4_m5.service,sync_rv4raw.sh,m5_windows.py,m5_diskguard.py,rv4-m5-diskguard} "$T/w/incoming/"
   cp "$REALMAIN"/{raw_capture.py,ref_meta_outcome.py,book_poller.py,recorder_v4_proposed.py,SHA256SUMS} "$T/w/main/"
   cp "$REALSYNC" "$T/w/gdrive/sync_rv4raw.sh"; chown ubuntu:ubuntu "$T/w/gdrive/sync_rv4raw.sh"
   for u in recorder_v4 recorder_v4_aux; do echo "unit $u" > "$T/w/units/$u.service"; echo "dropin $u" > "$T/w/units/$u-50.conf"; done
@@ -32,7 +32,7 @@ if cert != "no":
 PY
   echo 111 > "$T/w/state/main_pid"; echo 222 > "$T/w/state/aux_pid"; echo 0 > "$T/w/state/m5_active"
   echo 0 > "$T/w/state/flip_on_enable"; echo 1 > "$T/w/state/m5_stops"; echo 0 > "$T/w/state/m5_qfail"
-  echo 0 > "$T/w/state/dp_fail"
+  echo 0 > "$T/w/state/dp_fail"; echo active > "$T/w/state/main_state"; echo active > "$T/w/state/aux_state"
   cat > "$T/w/systemctl" <<EOF
 #!/bin/bash
 S=$T/w/state; U=$T/w/units
@@ -43,6 +43,8 @@ esac
 case "\$*" in
   "show -p MainPID --value recorder_v4") cat \$S/main_pid;;
   "show -p MainPID --value recorder_v4_aux") cat \$S/aux_pid;;
+  "show -p ActiveState --value recorder_v4") cat \$S/main_state;;
+  "show -p ActiveState --value recorder_v4_aux") cat \$S/aux_state;;
   "show -p MainPID --value recorder_v4_m5") [ "\$(cat \$S/m5_active)" = 1 ] && echo 4242 || echo 0;;
   "show -p ActiveState --value recorder_v4_m5") [ "\$(cat \$S/m5_active)" = 1 ] && echo active || echo inactive;;
   "show -p LoadState --value recorder_v4_m5") [ -e $T/w/unitdir_m5.service ] && echo loaded || echo not-found;;
@@ -62,9 +64,12 @@ run() {
   env HARNESS=1 I="$T/w/incoming" MAIN="$T/w/main" M5="$T/w/rv4m5" UNIT="$T/w/unitdir_m5.service" \
     RAW="$T/w/raw/m5" SEAL="$T/w/seal/m5" SYNC="$T/w/gdrive/sync_rv4raw.sh" SYNC_LOCK="$T/w/gdrive/sync.lock" \
     Q="$T/w/q" L="$T/w/records" SOAK="$T/w/soak" SYSTEMCTL="$T/w/systemctl" LOCK_WAIT=5 START_WAIT=0 \
+    GUARD_PY="$T/w/guard/m5_diskguard.py" GUARD_CRON="$T/w/crond/rv4-m5-diskguard" \
     bash "$SRC/install_m5.sh" "$@" > "$T/w/out.txt" 2>&1
 }
-unchanged() { [ ! -e "$T/w/unitdir_m5.service" ] && [ ! -e "$T/w/rv4m5" ] && [ "$(sha "$T/w/gdrive/sync_rv4raw.sh")" = $OLD ]; }
+unchanged() { [ ! -e "$T/w/unitdir_m5.service" ] && [ ! -e "$T/w/rv4m5" ] && [ "$(sha "$T/w/gdrive/sync_rv4raw.sh")" = $OLD ] \
+  && [ ! -e "$T/w/guard/m5_diskguard.py" ] && [ ! -e "$T/w/crond/rv4-m5-diskguard" ]; }
+stopped_both() { echo 0 > "$T/w/state/main_pid"; echo 0 > "$T/w/state/aux_pid"; echo inactive > "$T/w/state/main_state"; echo inactive > "$T/w/state/aux_state"; }
 
 setup -60 yes; rm "$T/w/soak"/*.json; run --after-certificate; rc=$?
 ok "A1 no declaration: refused, nothing changed" "[ $rc != 0 ] && unchanged && grep -q 'no soak declaration' $T/w/out.txt"
@@ -95,6 +100,7 @@ ok "D4 DropInPaths query fails: refused" "[ $rc != 0 ] && unchanged && grep -q '
 setup -60 yes; run --after-certificate; rc=$?
 ok "E1 happy path: installed, pinned, sync replaced" "[ $rc = 0 ] && [ -f $T/w/unitdir_m5.service ] && [ \$(sha $T/w/rv4m5/recorder_v4_proposed.py) = 879573c5b59706070de0cf911ed2e77d8039528d24239d9e3624e70d3205b3f5 ] && [ \$(sha $T/w/gdrive/sync_rv4raw.sh) = $NEW ]"
 ok "E2 directories and owners" "[ \$(stat -c %U $T/w/raw/m5) = rv4capture ] && [ \$(stat -c %U%a $T/w/seal/m5) = ubuntu775 ] && [ -f $T/w/q/m5_windows.py ] && [ \$(stat -c %U $T/w/gdrive/sync_rv4raw.sh) = ubuntu ]"
+ok "E4 disk guard installed as root 644 before the start" "[ \$(stat -c %U%a $T/w/guard/m5_diskguard.py) = root644 ] && [ \$(stat -c %U%a $T/w/crond/rv4-m5-diskguard) = root644 ] && [ \$(sha $T/w/crond/rv4-m5-diskguard) = \$(sha $SRC/rv4-m5-diskguard) ]"
 ok "E3 guard before == after (fragments, drop-ins, code, PIDs)" "cmp -s $T/w/records/guard_before.txt $T/w/records/guard_after.txt && [ \$(grep -c . $T/w/records/guard_after.txt) -ge 11 ] && grep -q 'gate ok' $T/w/out.txt"
 run --after-certificate; rc=$?
 ok "F second install refused (unit exists)" "[ $rc != 0 ] && grep -q 'exists already' $T/w/out.txt"
@@ -116,6 +122,20 @@ ok "K2 running m5 whose stop, state and PID queries fail: ROLLBACK INCOMPLETE, u
 
 setup -60 yes; run --rollback; rc=$?
 ok "K3 rollback with no m5 ever installed: done, nothing else touched" "[ $rc = 0 ] && unchanged && grep -q 'rollback done' $T/w/out.txt && ! grep -q 'disable --now' $T/w/systemctl.log"
+
+# ---- operator go (2026-12-04): no certificate; main and aux may be known stopped and must stay so
+setup -60 no; rm "$T/w/soak"/*.json; stopped_both; run --operator-go; rc=$?
+ok "O1 operator go, no declaration, main+aux stopped: installed, gate skipped, guard records both stopped" "[ $rc = 0 ] && [ -f $T/w/unitdir_m5.service ] && [ -f $T/w/guard/m5_diskguard.py ] && grep -q 'gate skipped' $T/w/out.txt && grep -q 'pid recorder_v4 0 inactive' $T/w/records/guard_after.txt && grep -q 'pid recorder_v4_aux 0 inactive' $T/w/records/guard_after.txt && cmp -s $T/w/records/guard_before.txt $T/w/records/guard_after.txt"
+touch "$T/w/raw/m5/data.jsonl.gz"; run --rollback; rc=$?
+ok "O2 rollback after an operator-go install: unit, code and disk guard gone, data kept" "[ $rc = 0 ] && unchanged && [ -f $T/w/raw/m5/data.jsonl.gz ]"
+setup -60 no; stopped_both; echo 1 > "$T/w/state/flip_on_enable"; run --operator-go; rc=$?
+ok "O3 operator go, main starts during the install: INCIDENT, m5 and guard removed, exit 2" "[ $rc = 2 ] && unchanged && grep -q 'INCIDENT' $T/w/out.txt"
+setup -60 no; stopped_both; echo activating > "$T/w/state/main_state"; run --operator-go; rc=$?
+ok "O4 operator go, main MainPID 0 but not known stopped: refused, nothing changed" "[ $rc != 0 ] && unchanged && grep -q \"ActiveState 'activating'\" $T/w/out.txt"
+setup -60 no; stopped_both; run --after-certificate; rc=$?
+ok "O5 certificate mode is unchanged: stopped recorders and no certificate refuse" "[ $rc != 0 ] && unchanged"
+setup -60 no; stopped_both; touch "$T/w/crond/rv4-m5-diskguard"; run --operator-go; rc=$?
+ok "O6 a disk guard already present: refused" "[ $rc != 0 ] && grep -q 'disk guard exists already' $T/w/out.txt && [ ! -e $T/w/unitdir_m5.service ]"
 
 echo "RESULT: $pass passed, $fail failed"
 [ $fail = 0 ] && echo "ALL PASS"

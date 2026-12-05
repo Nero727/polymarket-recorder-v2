@@ -1,0 +1,2 @@
+# m5 disk guard (operator go 2026-12-04): stops recorder_v4_m5 below 6 GB free on / (see m5_diskguard.py); installed and removed by install_m5.sh
+* * * * * root /usr/bin/python3 -I /usr/local/lib/rv4prod/m5_diskguard.py

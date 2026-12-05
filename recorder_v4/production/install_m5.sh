@@ -23,8 +23,15 @@
 # --rollback: stop and disable the m5 unit and verify it stopped before removing its unit and code; restore the sync
 # script; every step is checked, and a failure is reported as ROLLBACK INCOMPLETE.  The m5 data, its seals and
 # m5_windows.py stay (nothing recorded is ever deleted).
+# OPERATOR GO (2026-12-04, "You have the go"; main and aux stopped by the operator since 2026-11-27, the soak of
+# 11-15 failed on the missed S4, so no certificate will exist): --operator-go skips the certificate gate and lets the
+# guard accept a main or aux recorder that is known stopped (MainPID 0 and ActiveState inactive or failed); it must
+# still be in the same state after the install, otherwise INCIDENT as above.  Everything else is the same.
+# DISK GUARD (both modes): /usr/local/lib/rv4prod/m5_diskguard.py run every minute by /etc/cron.d/rv4-m5-diskguard
+# stops m5 below 6 GB free (rv4prod-watch guards only main and aux); installed before m5 starts, removed by
+# --rollback only after m5 is positively stopped.
 # The workstation first copies the files below and this script into /home/ubuntu/rv4_m5_incoming/.
-# Run as root: bash /home/ubuntu/rv4_m5_incoming/install_m5.sh --after-certificate | --rollback
+# Run as root: bash /home/ubuntu/rv4_m5_incoming/install_m5.sh --after-certificate | --operator-go | --rollback
 set -u -o pipefail
 umask 022
 I=${I:-/home/ubuntu/rv4_m5_incoming}
@@ -34,14 +41,18 @@ RAW=${RAW:-/srv/rv4prod/raw/m5}; SEAL=${SEAL:-/var/lib/rv4_seal/m5}
 SYNC=${SYNC:-/home/ubuntu/.config/gdrive/sync_rv4raw.sh}; SYNC_LOCK=${SYNC_LOCK:-/home/ubuntu/.config/gdrive/sync_rv4raw.lock}
 Q=${Q:-/home/ubuntu/rv4_quality}; L=${L:-/home/ubuntu/rv4prod_records/install_m5}
 SOAK=${SOAK:-/home/ubuntu/rv4prod_records/soak}
+GUARD_PY=${GUARD_PY:-/usr/local/lib/rv4prod/m5_diskguard.py}; GUARD_CRON=${GUARD_CRON:-/etc/cron.d/rv4-m5-diskguard}
 SYSTEMCTL=${SYSTEMCTL:-systemctl}; LOCK_WAIT=${LOCK_WAIT:-3600}
+MODE=${1:-}
 MODS="raw_capture.py ref_meta_outcome.py book_poller.py"
 pin() { case $1 in
   recorder_v4_proposed.py) echo 879573c5b59706070de0cf911ed2e77d8039528d24239d9e3624e70d3205b3f5;;
   raw_capture.py) echo 94afcf9b4c7ae31955cc2c51e617add3323c9035ba642bf855c59f290bd7ba12;;
   ref_meta_outcome.py) echo 72b08394b764673dcf0366f8fa3865e78b3a03fa1eab2665301404a60234810c;;
   book_poller.py) echo 63bae580e56bff69e0768cc95919036ab4fc9aba3099a36b21f8ef509fac3e6a;;
-  recorder_v4_m5.service) echo 0d4fd3b47303acf08f5e31b2f868c92981aff00c776c84adff21d8ee0cac7d36;;
+  recorder_v4_m5.service) echo 14257f06b62ee1a3e5e62765aca162a11c17c6b6bd7dc47621b7e977fde48e03;;
+  m5_diskguard.py) echo fbd4f98da6bf721478bfda91666209abac7408946dc158e5166f1c0b7ab5e60c;;
+  rv4-m5-diskguard) echo d40eaeabbe3225c2a435ce32a37b5b1da92c5012c5c2d47586c9100d41d38bef;;
   sync_rv4raw.sh) echo 1b01e9f42c66cc7591cc48b2d341498519a56cc42525e5ea52fa3dfd8c6bf428;;
   sync_rv4raw.sh.old) echo 1e90f4ebfbb55a3e9c1bfaa9feb04771e89b62947ee16f5cfe3c782d0c393266;;
   m5_windows.py) echo 380941360f3477408e42c4316f56bf8a44adc794d0435d059ce27e6c611b8459;;
@@ -57,11 +68,17 @@ hash_of() {              # a checked hash: non-zero unless sha256sum succeeded w
 say() { echo "[$(date -u +'%F %T UTC')] $*" | tee -a "$L/log.txt"; }
 die() { say "FAILED: $*"; exit 1; }
 guard_state() {          # stdout: the guarded state; non-zero (with a reason on stderr) when it cannot be read
-  local u p f h frag dps
+  local u p f h frag dps st
   for u in recorder_v4 recorder_v4_aux; do
     p=$($SYSTEMCTL show -p MainPID --value "$u") || { echo "guard: systemctl show $u failed" >&2; return 1; }
-    [[ "$p" =~ ^[1-9][0-9]*$ ]] || { echo "guard: $u is not running (MainPID '$p')" >&2; return 1; }
-    echo "pid $u $p"
+    if [ "$MODE" = --operator-go ] && [ "$p" = 0 ]; then         # operator go: a known-stopped unit is accepted
+      st=$($SYSTEMCTL show -p ActiveState --value "$u") || { echo "guard: ActiveState query of $u failed" >&2; return 1; }
+      case "$st" in inactive|failed) ;; *) echo "guard: $u has MainPID 0 but ActiveState '$st'" >&2; return 1;; esac
+      echo "pid $u 0 $st"
+    else
+      [[ "$p" =~ ^[1-9][0-9]*$ ]] || { echo "guard: $u is not running (MainPID '$p')" >&2; return 1; }
+      echo "pid $u $p"
+    fi
     frag=$($SYSTEMCTL show -p FragmentPath --value "$u") || { echo "guard: FragmentPath query of $u failed" >&2; return 1; }
     [ -n "$frag" ] || { echo "guard: $u has no unit fragment" >&2; return 1; }
     dps=$($SYSTEMCTL show -p DropInPaths --value "$u") || { echo "guard: DropInPaths query of $u failed" >&2; return 1; }
@@ -103,7 +120,8 @@ rollback() {             # 0 = m5 removed and the sync script restored; 1 = ROLL
   rm -f "$UNIT" || ok=0
   $SYSTEMCTL daemon-reload >> "$L/log.txt" 2>&1 || ok=0
   rm -rf "$M5" || ok=0
-  [ ! -e "$UNIT" ] && [ ! -e "$M5" ] || ok=0
+  rm -f "$GUARD_CRON" "$GUARD_PY" || ok=0                              # the disk guard goes only after m5 stopped
+  [ ! -e "$UNIT" ] && [ ! -e "$M5" ] && [ ! -e "$GUARD_CRON" ] && [ ! -e "$GUARD_PY" ] || ok=0
   if [ -f "$L/sync_rv4raw.sh.before" ] && [ "$(sha "$SYNC")" != "$(pin sync_rv4raw.sh.old)" ]; then
     if exec 7>>"$SYNC_LOCK" && flock -w "$LOCK_WAIT" 7; then
       install -o "$(stat -c %U "$SYNC")" -g "$(stat -c %G "$SYNC")" -m 755 "$L/sync_rv4raw.sh.before" "$SYNC" || ok=0
@@ -114,18 +132,27 @@ rollback() {             # 0 = m5 removed and the sync script restored; 1 = ROLL
   fi
   [ "$(sha "$SYNC")" = "$(pin sync_rv4raw.sh.old)" ] || ok=0
   if [ $ok = 1 ]; then
-    say "rollback done: m5 unit and code removed, sync script at its old pin (a rollback never touches main or aux)"
+    say "rollback done: m5 unit, code and disk guard removed, sync script at its old pin (a rollback never touches" \
+        "main or aux)"
     return 0
   fi
   say "ROLLBACK INCOMPLETE: unit present=$([ -e "$UNIT" ] && echo yes || echo no), code present=$([ -e "$M5" ] \
-&& echo yes || echo no), sync sha $(sha "$SYNC")"
+&& echo yes || echo no), disk guard present=$([ -e "$GUARD_CRON" ] || [ -e "$GUARD_PY" ] && echo yes || echo no), \
+sync sha $(sha "$SYNC")"
   return 1
 }
 
-if [ "${1:-}" = "--rollback" ]; then rollback; exit $?; fi
-[ "${1:-}" = "--after-certificate" ] || { echo "usage: install_m5.sh --after-certificate | --rollback" >&2; exit 1; }
+if [ "$MODE" = "--rollback" ]; then rollback; exit $?; fi
+case "$MODE" in
+  --after-certificate|--operator-go) ;;
+  *) echo "usage: install_m5.sh --after-certificate | --operator-go | --rollback" >&2; exit 1;;
+esac
 
 # ---- the gate (nothing changed yet)
+if [ "$MODE" = --operator-go ]; then
+  echo "gate skipped on the operator's go (2026-12-04): no soak certificate required; main/aux may be known stopped" \
+    > "$L/gate.txt"
+else
 python3 -I - "$SOAK" <<'PY' > "$L/gate.txt" 2>&1 || { cat "$L/gate.txt"; die "gate: $(tail -1 "$L/gate.txt") (nothing changed)"; }
 import glob, json, os, sys, time
 soak = sys.argv[1]
@@ -152,8 +179,10 @@ if not str(c.get("verdict", "")).startswith("certified"):
     sys.exit(f"certificate verdict {c.get('verdict')!r} does not start with 'certified'")
 print(f"gate ok: soak T0 {t0}, identity {ident[:12]}, {c.get('verdict')} ({c.get('certificate')})")
 PY
+fi
 say "$(tail -1 "$L/gate.txt")"
-for f in recorder_v4_proposed.py $MODS recorder_v4_m5.service sync_rv4raw.sh m5_windows.py; do
+for f in recorder_v4_proposed.py $MODS recorder_v4_m5.service sync_rv4raw.sh m5_windows.py m5_diskguard.py \
+         rv4-m5-diskguard; do
   [ "$(sha "$I/$f")" = "$(pin "$f")" ] || die "incoming $f does not match its pin (nothing changed)"
 done
 for f in $MODS; do
@@ -161,6 +190,7 @@ for f in $MODS; do
 done
 [ "$(sha "$SYNC")" = "$(pin sync_rv4raw.sh.old)" ] || die "the installed sync script is not the expected old version"
 [ ! -e "$UNIT" ] || die "$UNIT exists already (use --rollback first)"
+[ ! -e "$GUARD_CRON" ] && [ ! -e "$GUARD_PY" ] || die "the m5 disk guard exists already (use --rollback first)"
 guard_state > "$L/guard_before.txt" 2> "$L/guard_before.err" || die "$(cat "$L/guard_before.err") (nothing changed)"
 cp -p "$SYNC" "$L/sync_rv4raw.sh.before" || die "backing up the sync script"
 say "preconditions ok; installing"
@@ -176,6 +206,10 @@ install -d -o ubuntu -g ubuntu -m 775 "$SEAL"
 install -o ubuntu -g ubuntu -m 644 "$I/m5_windows.py" "$Q/m5_windows.py"
 install -o root -g root -m 644 "$I/recorder_v4_m5.service" "$UNIT"
 [ "$(sha "$UNIT")" = "$(pin recorder_v4_m5.service)" ]
+install -o root -g root -m 644 "$I/m5_diskguard.py" "$GUARD_PY"           # the guard is in place before m5 starts
+[ "$(sha "$GUARD_PY")" = "$(pin m5_diskguard.py)" ]
+install -o root -g root -m 644 "$I/rv4-m5-diskguard" "$GUARD_CRON"
+[ "$(sha "$GUARD_CRON")" = "$(pin rv4-m5-diskguard)" ]
 
 # ---- the sync script, under its own lock (no upload runs while it is replaced)
 exec 7>>"$SYNC_LOCK"

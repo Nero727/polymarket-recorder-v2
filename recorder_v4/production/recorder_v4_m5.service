@@ -1,5 +1,5 @@
 [Unit]
-Description=recorder_v4_m5 - raw Polymarket BTC Up/Down 5-minute market channel, metadata and outcomes into raw namespace "m5" (no spot, no reference, no legacy log; the main recorder records those)
+Description=recorder_v4_m5 - raw Polymarket BTC Up/Down 5-minute market channel, metadata and outcomes, Binance and Coinbase spot and Binance trades into raw namespace "m5" (no reference feed, no legacy log)
 After=network-online.target
 Wants=network-online.target
 
@@ -8,10 +8,12 @@ Type=simple
 User=rv4capture
 Group=rv4capture
 # No EnvironmentFile: this process never sees the POLY_API_* credentials (the reference feed stays in the main recorder).
+# Operator go 2026-12-04 (main and aux stopped since 2026-11-27): m5 records spot (as main: --spot-throttle-ms 50) and
+# Binance trades (as aux) itself, so its data stands alone; both feeds are public and need no credentials.
 Environment=PYTHONDONTWRITEBYTECODE=1
 WorkingDirectory=/home/ubuntu/rv4m5
 ExecCondition=/usr/bin/python3 -I -c "import shutil, sys; sys.exit(0 if shutil.disk_usage('/').free >= 2500000000 else 1)"
-ExecStart=/home/ubuntu/rv4/.venv/bin/python -B /home/ubuntu/rv4m5/recorder_v4_proposed.py --out-dir /var/lib/polybot_recorder/raw_v4_m5 --raw-dir /srv/rv4prod/raw --raw-namespace m5 --span-min 5 --no-spot --no-binance-trades --no-legacy-log --pm-throttle-ms 100 --depth-n 999 --book-keepalive-s 1 --staleness-s 30
+ExecStart=/home/ubuntu/rv4/.venv/bin/python -B /home/ubuntu/rv4m5/recorder_v4_proposed.py --out-dir /var/lib/polybot_recorder/raw_v4_m5 --raw-dir /srv/rv4prod/raw --raw-namespace m5 --span-min 5 --binance-trades --no-legacy-log --pm-throttle-ms 100 --spot-throttle-ms 50 --depth-n 999 --book-keepalive-s 1 --staleness-s 30
 Restart=always
 RestartSec=5
 TimeoutStopSec=180
