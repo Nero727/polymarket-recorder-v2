@@ -147,7 +147,13 @@ Changes, everything else as approved at QMS #194 revision 1:
 - **`install_m5.sh --operator-go`**: skips the certificate gate (logged as "gate skipped on the operator's go").  The
   guard accepts a main or aux unit that is known stopped (MainPID 0 and ActiveState inactive or failed; any other
   state with MainPID 0 refuses) and records it; the before/after comparison is unchanged, so a main or aux start or
-  stop during the install is an INCIDENT (m5 rolled back, exit 2).  `--after-certificate` behaves as before.
+  stop during the install that persists to the final snapshot is an INCIDENT (m5 rolled back, exit 2); a start
+  followed by a stop between the two snapshots is not detected (QMS #274 Q1).  `--after-certificate` behaves as
+  before.
+- **Waiver of #194r1's condition** ("harness and staging only after the soak certificate, reported before the
+  install"): the soak of T0 2026-11-15 missed its mandatory S4, so the certificate will never exist; on the
+  operator's go the harness ran on the box without it and the staging run is the first hours of the real install
+  (below).  Recorded here as an explicit replacement (QMS #274 Q4).
 - **m5 records spot and Binance trades itself**: the unit drops `--no-spot --no-binance-trades` and adds
   `--spot-throttle-ms 50` (the main recorder's value), so the m5 data stands alone while main and aux are stopped.
   Both feeds are public; m5 still has no credentials file and no reference feed (the Chainlink settlement reference
@@ -157,11 +163,23 @@ Changes, everything else as approved at QMS #194 revision 1:
 - **Disk guard for m5**: rv4prod-watch guards only main and aux.  `m5_diskguard.py`, run every minute as root by
   `/etc/cron.d/rv4-m5-diskguard`, stops m5 (`systemctl stop --no-block`) below 6 GB free unless it is known stopped,
   logs to syslog, never deletes.  Installed before m5 starts (both modes); `--rollback` removes it only after m5 is
-  positively stopped.
+  positively stopped.  It measures `/`; /srv/rv4prod/raw is on the same filesystem (findmnt 2026-12-05: both
+  /dev/nvme0n1p1 ext4).  If it fires, confirm the stop from systemd (the guard logs only the request).  If a preflight
+  refuses because a guard file already exists, establish who owns it before following the "use --rollback first"
+  hint: `--rollback` removes both guard paths without checking their hashes (QMS #274).
 - **Harness**: 29 checks (+ E4 guard files; O1-O6 operator go: stopped main/aux accepted and recorded, rollback,
   main starting during the install = INCIDENT, MainPID 0 but not known stopped = refused, certificate mode unchanged,
-  guard already present = refused).
-- **Staging**: with main and aux stopped there is nothing for m5 to disturb, so the 1-2 h staging run is the first
-  1-2 h of the real install, measured (CPU, memory, disk growth, upload) and reported; any problem -> `--rollback`.
+  guard already present = refused).  It stubs systemctl: it exercises neither cron nor a low-space stop.
+- **Staging**: main and aux are stopped, but the nightly sync, the quality jobs and the watch timer still share the
+  host.  The 1-2 h staging run is the first 1-2 h of the real install: CPU, memory and disk growth measured, the
+  control and manifest records inspected (raw frames of both spot venues and Binance trades, `reference_feed_disabled`),
+  the first complete UTC hour checked with m5_windows.py; acceptance stays open through the first md5-verified
+  nightly sync of namespace m5; any failure -> `--rollback` and a report.
 - **Load with spot and trades**: main's spot streams wrote 0.16 MB/s uncompressed (2026-10-15); with Binance trades
   m5 is estimated at ~5-7 GB/day compressed (to be measured), kept on the box ~1-2 days by the nightly sync.
+- **Review and install record**: QMS #274 (2026-12-05, fresh session, gpt-6.2-astra, static review of 1fd4025..b2173c4):
+  APPROVE WITH CHANGES; the changes were these notes (Q1 claim narrowed, the waiver recorded, the filesystem mapping
+  checked, the guard-ownership caution, acceptance open through the first nightly m5 sync).  Harness on the box
+  2026-12-05: 29/29.  Installed `install_m5.sh --operator-go` 2026-12-05 09:33:13 UTC (main and aux unchanged,
+  inactive; 21 guarded items); first session 1796463194_af076beb; m5 records PM btc-updown-5m, BIN, CB, BIN_TRADE;
+  ctrl states reference_feed_disabled and legacy_log_disabled.
