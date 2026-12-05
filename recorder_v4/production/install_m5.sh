@@ -188,9 +188,9 @@ done
 for f in $MODS; do
   [ "$(sha "$MAIN/$f")" = "$(pin "$f")" ] || die "the main recorder's $f differs from the pin; m5 would run other code"
 done
-[ "$(sha "$SYNC")" = "$(pin sync_rv4raw.sh.old)" ] || die "the installed sync script is not the expected old version"
-[ ! -e "$UNIT" ] || die "$UNIT exists already (use --rollback first)"
+[ ! -e "$UNIT" ] || die "$UNIT exists already (use --rollback first)"      # before the sync check: the clearer reason
 [ ! -e "$GUARD_CRON" ] && [ ! -e "$GUARD_PY" ] || die "the m5 disk guard exists already (use --rollback first)"
+[ "$(sha "$SYNC")" = "$(pin sync_rv4raw.sh.old)" ] || die "the installed sync script is not the expected old version"
 guard_state > "$L/guard_before.txt" 2> "$L/guard_before.err" || die "$(cat "$L/guard_before.err") (nothing changed)"
 cp -p "$SYNC" "$L/sync_rv4raw.sh.before" || die "backing up the sync script"
 say "preconditions ok; installing"
